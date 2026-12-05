@@ -9,8 +9,14 @@ use librespot::{
         cache::Cache,
         config::SessionConfig,
         session::Session,
+        spotify_id::SpotifyId,
+        SpotifyUri,
     },
-    metadata::audio::{AudioItem, UniqueFields},
+    metadata::{
+        audio::{AudioItem, UniqueFields},
+        Episode as LibrespotEpisode, Metadata, Playlist as LibrespotPlaylist,
+        Track as LibrespotTrack,
+    },
     oauth::OAuthClientBuilder,
     playback::{
         audio_backend,
@@ -19,24 +25,25 @@ use librespot::{
         player::{Player, PlayerEvent},
     },
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 const AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024; // 256 MB bounded disk cache
 const LIBRESPOT_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
+const MAX_TRACK_WINDOW: usize = 250;
 
 pub struct NativePlayer {
     spirc: Spirc,
+    session: Session,
     username: String,
     state: Arc<Mutex<PlaybackSnapshot>>,
 }
 
 impl NativePlayer {
-    pub async fn connect(
-        config: &AppConfig,
-        event_tx: Sender<CoreEvent>,
-    ) -> Result<Self> {
+    pub async fn connect(config: &AppConfig, event_tx: Sender<CoreEvent>) -> Result<Self> {
         let _ = event_tx
             .send(CoreEvent::PlayerConnectionChanged(ConnectionState::Connecting))
             .await;
@@ -68,7 +75,8 @@ impl NativePlayer {
             None => {
                 let _ = event_tx
                     .send(CoreEvent::StatusMessage(
-                        "Відкрито браузер для авторизації аудіо-плеєра Spotify (PKCE)...".to_string(),
+                        "Відкрито браузер для авторизації аудіо-плеєра Spotify (PKCE)..."
+                            .to_string(),
                     ))
                     .await;
 
@@ -202,6 +210,7 @@ impl NativePlayer {
 
         Ok(Self {
             spirc,
+            session,
             username,
             state,
         })
@@ -211,25 +220,68 @@ impl NativePlayer {
         &self.username
     }
 
-    pub async fn play_tracks(&self, tracks: Vec<Track>, start_index: usize) -> Result<()> {
+    pub fn session(&self) -> Session {
+        self.session.clone()
+    }
+
+    pub async fn play_tracks(
+        &self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        context_uri: Option<String>,
+    ) -> Result<()> {
         if tracks.is_empty() {
             return Ok(());
         }
         let idx = start_index.min(tracks.len() - 1);
-        let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
+        let selected_uri = tracks[idx].uri.clone();
+
+        // Direct playlist/album/artist context rows (e.g. from `-p` playlist search)
+        if selected_uri.starts_with("spotify:playlist:")
+            || selected_uri.starts_with("spotify:album:")
+            || selected_uri.starts_with("spotify:artist:")
+        {
+            return self.play_uri(&selected_uri);
+        }
 
         {
             let mut snap = self.state.lock().await;
-            snap.queue = tracks;
+            snap.queue = tracks.clone();
             snap.queue_index = Some(idx);
         }
 
         let _ = self.spirc.activate();
+
+        // If playing inside a playlist context, load the native Spotify playlist context
+        // starting at the selected track URI so full queue & shuffle work seamlessly.
+        if let Some(ctx) = context_uri {
+            let req = LoadRequest::from_context_uri(
+                ctx,
+                LoadRequestOptions {
+                    start_playing: true,
+                    playing_track: Some(PlayingTrack::Uri(selected_uri)),
+                    ..Default::default()
+                },
+            );
+            self.spirc
+                .load(req)
+                .map_err(|e| anyhow!("Failed to load playlist context into player: {e}"))?;
+            let _ = self.spirc.play();
+            return Ok(());
+        }
+
+        // Otherwise load a bounded window of tracks around `idx` so even 3,000+ Liked Songs
+        // start instantaneously with minimal payload size.
+        let end = (idx + MAX_TRACK_WINDOW).min(tracks.len());
+        let start = idx.saturating_sub(25);
+        let relative_idx = idx - start;
+        let uris: Vec<String> = tracks[start..end].iter().map(|t| t.uri.clone()).collect();
+
         let req = LoadRequest::from_tracks(
             uris,
             LoadRequestOptions {
                 start_playing: true,
-                playing_track: Some(PlayingTrack::Index(idx as u32)),
+                playing_track: Some(PlayingTrack::Index(relative_idx as u32)),
                 ..Default::default()
             },
         );
@@ -247,7 +299,7 @@ impl NativePlayer {
             start_playing: true,
             ..Default::default()
         };
-        let req = if uri.starts_with("spotify:track:") {
+        let req = if uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:") {
             LoadRequest::from_tracks(vec![uri], options)
         } else {
             LoadRequest::from_context_uri(uri, options)
@@ -297,6 +349,138 @@ impl NativePlayer {
 
     pub fn shutdown(&self) {
         let _ = self.spirc.shutdown();
+    }
+}
+
+/// Fetches ALL tracks of ANY playlist (including Spotify editorial / third-party 403 playlists)
+/// directly via librespot's authenticated `spclient` protocol, streaming chunks progressively.
+pub async fn fetch_playlist_via_librespot(
+    session: Session,
+    playlist_id: &str,
+    event_tx: &Sender<CoreEvent>,
+    cancel_gen: &Arc<AtomicU64>,
+    my_gen: u64,
+) -> Result<Vec<Track>> {
+    let sp_id = SpotifyId::from_base62(playlist_id)
+        .map_err(|e| anyhow!("Invalid playlist base62 ID: {e}"))?;
+    let pl_uri = SpotifyUri::Playlist {
+        user: None,
+        id: sp_id,
+    };
+
+    let pl = LibrespotPlaylist::get(&session, &pl_uri)
+        .await
+        .map_err(|e| anyhow!("librespot Playlist::get failed: {e}"))?;
+
+    let item_uris: Vec<SpotifyUri> = pl
+        .contents
+        .items
+        .iter()
+        .map(|it| it.id.clone())
+        .filter(|u| matches!(u, SpotifyUri::Track { .. } | SpotifyUri::Episode { .. }))
+        .collect();
+
+    let total = item_uris.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut all_tracks = Vec::with_capacity(total);
+    let mut first_batch = true;
+
+    // Resolve metadata concurrently in chunks of 20 while preserving exact playlist order
+    for chunk in item_uris.chunks(20) {
+        if cancel_gen.load(Ordering::Relaxed) != my_gen {
+            break;
+        }
+
+        let mut set = JoinSet::new();
+        for (idx, uri) in chunk.iter().cloned().enumerate() {
+            let sess = session.clone();
+            set.spawn(async move {
+                let resolved = resolve_single_uri(&sess, &uri).await;
+                (idx, resolved)
+            });
+        }
+
+        let mut ordered: Vec<(usize, Option<Track>)> = Vec::with_capacity(chunk.len());
+        while let Some(joined) = set.join_next().await {
+            if let Ok(pair) = joined {
+                ordered.push(pair);
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+
+        let batch: Vec<Track> = ordered.into_iter().filter_map(|(_, t)| t).collect();
+        if batch.is_empty() {
+            continue;
+        }
+
+        all_tracks.extend(batch.clone());
+        if cancel_gen.load(Ordering::Relaxed) != my_gen {
+            break;
+        }
+
+        if first_batch {
+            first_batch = false;
+            let _ = event_tx
+                .send(CoreEvent::PlaylistTracksLoaded {
+                    playlist_id: playlist_id.to_string(),
+                    tracks: batch,
+                    total,
+                })
+                .await;
+        } else {
+            let _ = event_tx
+                .send(CoreEvent::PlaylistTracksAppended {
+                    playlist_id: playlist_id.to_string(),
+                    tracks: batch,
+                    total,
+                })
+                .await;
+        }
+    }
+
+    Ok(all_tracks)
+}
+
+async fn resolve_single_uri(session: &Session, uri: &SpotifyUri) -> Option<Track> {
+    let uri_str = uri.to_uri().ok()?;
+    let id = uri.to_id().ok()?;
+
+    match uri {
+        SpotifyUri::Track { .. } => {
+            let meta = LibrespotTrack::get(session, uri).await.ok()?;
+            let artists = meta
+                .artists
+                .0
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(Track {
+                id,
+                uri: uri_str,
+                name: meta.name,
+                artists,
+                album: meta.album.name,
+                duration_ms: meta.duration.max(0) as u32,
+                cover_url: None,
+            })
+        }
+        SpotifyUri::Episode { .. } => {
+            let ep = LibrespotEpisode::get(session, uri).await.ok()?;
+            Some(Track {
+                id,
+                uri: uri_str,
+                name: ep.name,
+                artists: ep.show_name,
+                album: "Podcast".to_string(),
+                duration_ms: ep.duration.max(0) as u32,
+                cover_url: None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -354,7 +538,9 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
         if segments.len() >= 2 {
             let kind = segments[segments.len() - 2];
             let id = segments[segments.len() - 1];
-            if matches!(kind, "track" | "album" | "playlist" | "artist" | "episode") && !id.is_empty() {
+            if matches!(kind, "track" | "album" | "playlist" | "artist" | "episode")
+                && !id.is_empty()
+            {
                 return Ok(format!("spotify:{kind}:{id}"));
             }
         }

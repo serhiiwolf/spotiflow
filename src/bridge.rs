@@ -1,13 +1,19 @@
 use crate::cache::MetadataCache;
 use crate::config::AppConfig;
-use crate::models::{ConnectionState, CoreEvent, UiCommand};
-use crate::spotify::api::SpotifyWebApi;
+use crate::models::{ConnectionState, CoreEvent, Track, UiCommand};
+use crate::spotify::api::{PlaylistPageOutcome, SpotifyWebApi};
 use crate::spotify::auth;
-use crate::spotify::player::NativePlayer;
+use crate::spotify::player::{fetch_playlist_via_librespot, NativePlayer};
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
+use librespot::core::session::Session;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
+use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{error, info, warn};
+
+type SharedCache = Arc<StdMutex<Option<MetadataCache>>>;
 
 /// Bridge connecting the GPUI main UI thread with the background Tokio runtime.
 #[derive(Clone)]
@@ -51,30 +57,42 @@ async fn run_core_loop(
     mut cmd_rx: UnboundedReceiver<UiCommand>,
     event_tx: EventSender<CoreEvent>,
 ) {
-    let mut cache = match MetadataCache::open(&config.db_path()) {
+    let cache: SharedCache = Arc::new(StdMutex::new(match MetadataCache::open(&config.db_path()) {
         Ok(c) => Some(c),
         Err(e) => {
             warn!("SQLite cache unavailable: {e}");
             None
         }
-    };
+    }));
 
-    // Hydrate cached playlists & liked songs immediately for instant UI startup
-    if let Some(ref c) = cache {
-        if let Ok(playlists) = c.load_playlists() {
-            if !playlists.is_empty() {
-                let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
+    // Hydrate cached playlists & liked songs immediately for instant 0ms UI startup
+    if let Ok(guard) = cache.lock() {
+        if let Some(ref c) = *guard {
+            if let Ok(playlists) = c.load_playlists() {
+                if !playlists.is_empty() {
+                    let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
+                }
             }
-        }
-        if let Ok(liked) = c.load_tracks("liked") {
-            if !liked.is_empty() {
-                let _ = event_tx.send(CoreEvent::LikedSongsLoaded(liked)).await;
+            if let Ok(liked) = c.load_tracks("liked") {
+                if !liked.is_empty() {
+                    let total = liked.len();
+                    let _ = event_tx
+                        .send(CoreEvent::LikedSongsLoaded {
+                            tracks: liked,
+                            total,
+                        })
+                        .await;
+                }
             }
         }
     }
 
     let mut player: Option<NativePlayer> = None;
     let mut web_api: Option<SpotifyWebApi> = None;
+
+    // Cancellation generation counters so rapid tab switches cancel stale pagination tasks
+    let liked_gen = Arc::new(AtomicU64::new(0));
+    let playlist_gen = Arc::new(AtomicU64::new(0));
 
     // Auto-connect cached librespot credentials if already present
     let creds_file = config.librespot_cache_dir().join("credentials.json");
@@ -87,7 +105,9 @@ async fn run_core_loop(
             Err(e) => {
                 warn!("Cached librespot auto-connect failed: {e}");
                 let _ = event_tx
-                    .send(CoreEvent::PlayerConnectionChanged(ConnectionState::Disconnected))
+                    .send(CoreEvent::PlayerConnectionChanged(
+                        ConnectionState::Disconnected,
+                    ))
                     .await;
             }
         }
@@ -102,7 +122,13 @@ async fn run_core_loop(
                     let _ = event_tx
                         .send(CoreEvent::WebApiConnected { display_name: name })
                         .await;
-                    refresh_library(&api, &mut cache, &event_tx).await;
+                    spawn_playlists_refresh(api.clone(), cache.clone(), event_tx.clone());
+                    spawn_liked_pagination(
+                        api.clone(),
+                        cache.clone(),
+                        event_tx.clone(),
+                        liked_gen.clone(),
+                    );
                     web_api = Some(api);
                 } else {
                     let _ = event_tx
@@ -191,7 +217,17 @@ async fn run_core_loop(
                                         "Web API підключено ({name})"
                                     )))
                                     .await;
-                                refresh_library(&api, &mut cache, &event_tx).await;
+                                spawn_playlists_refresh(
+                                    api.clone(),
+                                    cache.clone(),
+                                    event_tx.clone(),
+                                );
+                                spawn_liked_pagination(
+                                    api.clone(),
+                                    cache.clone(),
+                                    event_tx.clone(),
+                                    liked_gen.clone(),
+                                );
                                 web_api = Some(api);
                             }
                             Err(e) => {
@@ -208,9 +244,10 @@ async fn run_core_loop(
             UiCommand::PlayTracks {
                 tracks,
                 start_index,
+                context_uri,
             } => {
                 if let Some(ref p) = player {
-                    if let Err(e) = p.play_tracks(tracks, start_index).await {
+                    if let Err(e) = p.play_tracks(tracks, start_index, context_uri).await {
                         let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
                     }
                 } else {
@@ -281,70 +318,79 @@ async fn run_core_loop(
             UiCommand::LoadLikedSongs => {
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
-                    match api.liked_songs(200).await {
-                        Ok(tracks) => {
-                            if let Some(ref mut c) = cache {
-                                let _ = c.save_tracks("liked", &tracks);
+                    spawn_liked_pagination(
+                        api.clone(),
+                        cache.clone(),
+                        event_tx.clone(),
+                        liked_gen.clone(),
+                    );
+                }
+            }
+
+            UiCommand::LoadRecentTracks => {
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.recently_played(50).await {
+                            Ok(tracks) => {
+                                let _ = tx.send(CoreEvent::RecentTracksLoaded(tracks)).await;
                             }
-                            let _ = event_tx.send(CoreEvent::LikedSongsLoaded(tracks)).await;
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
                         }
-                        Err(e) => {
-                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
-                        }
-                    }
+                    });
                 }
             }
 
             UiCommand::LoadPlaylists => {
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
-                    match api.playlists().await {
-                        Ok(playlists) => {
-                            if let Some(ref mut c) = cache {
-                                let _ = c.save_playlists(&playlists);
-                            }
-                            let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
-                        }
-                    }
+                    spawn_playlists_refresh(api.clone(), cache.clone(), event_tx.clone());
                 }
             }
 
             UiCommand::LoadPlaylistTracks(playlist_id) => {
                 let cache_key = format!("playlist:{playlist_id}");
-                if let Some(ref c) = cache {
-                    if let Ok(cached_tracks) = c.load_tracks(&cache_key) {
-                        if !cached_tracks.is_empty() {
-                            let _ = event_tx
-                                .send(CoreEvent::PlaylistTracksLoaded {
-                                    playlist_id: playlist_id.clone(),
-                                    tracks: cached_tracks,
-                                })
-                                .await;
+                if let Ok(guard) = cache.lock() {
+                    if let Some(ref c) = *guard {
+                        if let Ok(cached_tracks) = c.load_tracks(&cache_key) {
+                            if !cached_tracks.is_empty() {
+                                let total = cached_tracks.len();
+                                let _ = event_tx
+                                    .send(CoreEvent::PlaylistTracksLoaded {
+                                        playlist_id: playlist_id.clone(),
+                                        tracks: cached_tracks,
+                                        total,
+                                    })
+                                    .await;
+                            }
                         }
                     }
                 }
 
+                let session_opt = player.as_ref().map(|p| p.session());
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
-                    match api.playlist_tracks(&playlist_id, 250).await {
-                        Ok(tracks) => {
-                            if let Some(ref mut c) = cache {
-                                let _ = c.save_tracks(&cache_key, &tracks);
-                            }
-                            let _ = event_tx
-                                .send(CoreEvent::PlaylistTracksLoaded {
-                                    playlist_id,
-                                    tracks,
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
-                        }
-                    }
+                    spawn_playlist_tracks_pagination(
+                        playlist_id,
+                        Some(api.clone()),
+                        session_opt,
+                        cache.clone(),
+                        event_tx.clone(),
+                        playlist_gen.clone(),
+                    );
+                } else if session_opt.is_some() {
+                    spawn_playlist_tracks_pagination(
+                        playlist_id,
+                        None,
+                        session_opt,
+                        cache.clone(),
+                        event_tx.clone(),
+                        playlist_gen.clone(),
+                    );
                 }
             }
 
@@ -361,30 +407,35 @@ async fn run_core_loop(
                 }
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
-                    match api.search_tracks(&trimmed, 40).await {
-                        Ok(tracks) => {
-                            let _ = event_tx
-                                .send(CoreEvent::SearchResultsLoaded {
-                                    query: trimmed,
-                                    tracks,
-                                })
-                                .await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.search(&trimmed).await {
+                            Ok(tracks) => {
+                                let _ = tx
+                                    .send(CoreEvent::SearchResultsLoaded {
+                                        query: trimmed,
+                                        tracks,
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
                         }
-                        Err(e) => {
-                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
-                        }
-                    }
+                    });
                 } else {
                     let _ = event_tx
                         .send(CoreEvent::ErrorMessage(
-                            "Для пошуку підключіть Spotify Web API (потрібен SPOTIFY_CLIENT_ID у .env)."
-                                .to_string(),
+                            "Для пошуку підключіть Spotify Web API.".to_string(),
                         ))
                         .await;
                 }
             }
 
             UiCommand::Shutdown => {
+                liked_gen.fetch_add(1, Ordering::Relaxed);
+                playlist_gen.fetch_add(1, Ordering::Relaxed);
                 if let Some(p) = player.take() {
                     p.shutdown();
                 }
@@ -399,27 +450,262 @@ async fn ensure_fresh_token(config: &AppConfig, api: &mut SpotifyWebApi) {
         if let Ok(Some(token)) =
             auth::get_or_refresh_token(client_id, &config.web_api_token_path()).await
         {
-            api.set_token(token);
+            if token != api.token() {
+                api.set_token(token);
+            }
         }
     }
 }
 
-async fn refresh_library(
-    api: &SpotifyWebApi,
-    cache: &mut Option<MetadataCache>,
-    event_tx: &EventSender<CoreEvent>,
+fn spawn_playlists_refresh(
+    api: SpotifyWebApi,
+    cache: SharedCache,
+    event_tx: EventSender<CoreEvent>,
 ) {
-    if let Ok(playlists) = api.playlists().await {
-        if let Some(ref mut c) = cache {
-            let _ = c.save_playlists(&playlists);
+    tokio::spawn(async move {
+        match api.playlists().await {
+            Ok(playlists) => {
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let _ = c.save_playlists(&playlists);
+                    }
+                }
+                let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
+            }
+            Err(e) => {
+                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+            }
         }
-        let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
-    }
+    });
+}
 
-    if let Ok(liked) = api.liked_songs(100).await {
-        if let Some(ref mut c) = cache {
-            let _ = c.save_tracks("liked", &liked);
+/// Streams ALL Liked Songs across all pages (`offset = 0, 50, 100, ...` up to `total`)
+/// without blocking playback or UI commands.
+fn spawn_liked_pagination(
+    api: SpotifyWebApi,
+    cache: SharedCache,
+    event_tx: EventSender<CoreEvent>,
+    liked_gen: Arc<AtomicU64>,
+) {
+    let my_gen = liked_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+    tokio::spawn(async move {
+        let (first_batch, total) = match api.liked_songs_page(50, 0).await {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                return;
+            }
+        };
+
+        if liked_gen.load(Ordering::Relaxed) != my_gen {
+            return;
         }
-        let _ = event_tx.send(CoreEvent::LikedSongsLoaded(liked)).await;
+
+        let mut all_tracks = Vec::with_capacity(total);
+        all_tracks.extend(first_batch.clone());
+
+        let _ = event_tx
+            .send(CoreEvent::LikedSongsLoaded {
+                tracks: first_batch,
+                total,
+            })
+            .await;
+
+        let mut offset = all_tracks.len();
+        while offset < total {
+            if liked_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+
+            match api.liked_songs_page(50, offset).await {
+                Ok((batch, new_total)) => {
+                    if batch.is_empty() {
+                        break;
+                    }
+                    offset += batch.len();
+                    all_tracks.extend(batch.clone());
+                    if liked_gen.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let _ = event_tx
+                        .send(CoreEvent::LikedSongsAppended {
+                            tracks: batch,
+                            total: new_total,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    warn!("Liked songs pagination stopped at offset {offset}: {e}");
+                    break;
+                }
+            }
+        }
+
+        if liked_gen.load(Ordering::Relaxed) == my_gen && !all_tracks.is_empty() {
+            if let Ok(mut guard) = cache.lock() {
+                if let Some(ref mut c) = *guard {
+                    let _ = c.save_tracks("liked", &all_tracks);
+                }
+            }
+        }
+    });
+}
+
+/// Streams ALL playlist items via `/playlists/{id}/items` with automatic fallback
+/// to `librespot` native `spclient` and Spotify Embed JSON when Web API returns 403/404.
+fn spawn_playlist_tracks_pagination(
+    playlist_id: String,
+    api_opt: Option<SpotifyWebApi>,
+    session_opt: Option<Session>,
+    cache: SharedCache,
+    event_tx: EventSender<CoreEvent>,
+    playlist_gen: Arc<AtomicU64>,
+) {
+    let my_gen = playlist_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+    tokio::spawn(async move {
+        let cache_key = format!("playlist:{playlist_id}");
+
+        // 1. Try official 2026 `/playlists/{id}/items` endpoint with full pagination
+        if let Some(ref api) = api_opt {
+            match api.playlist_items_page(&playlist_id, 100, 0).await {
+                Ok(PlaylistPageOutcome::Page {
+                    tracks: first_batch,
+                    total,
+                }) => {
+                    if playlist_gen.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let mut all_tracks = Vec::with_capacity(total);
+                    all_tracks.extend(first_batch.clone());
+
+                    let _ = event_tx
+                        .send(CoreEvent::PlaylistTracksLoaded {
+                            playlist_id: playlist_id.clone(),
+                            tracks: first_batch,
+                            total,
+                        })
+                        .await;
+
+                    let mut offset = all_tracks.len();
+                    while offset < total {
+                        if playlist_gen.load(Ordering::Relaxed) != my_gen {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+
+                        match api.playlist_items_page(&playlist_id, 100, offset).await {
+                            Ok(PlaylistPageOutcome::Page {
+                                tracks: batch,
+                                total: new_total,
+                            }) => {
+                                if batch.is_empty() {
+                                    break;
+                                }
+                                offset += batch.len();
+                                all_tracks.extend(batch.clone());
+                                if playlist_gen.load(Ordering::Relaxed) != my_gen {
+                                    return;
+                                }
+                                let _ = event_tx
+                                    .send(CoreEvent::PlaylistTracksAppended {
+                                        playlist_id: playlist_id.clone(),
+                                        tracks: batch,
+                                        total: new_total,
+                                    })
+                                    .await;
+                            }
+                            _ => break,
+                        }
+                    }
+
+                    if playlist_gen.load(Ordering::Relaxed) == my_gen && !all_tracks.is_empty() {
+                        save_cached_tracks(&cache, &cache_key, &all_tracks);
+                    }
+                    return;
+                }
+                Ok(PlaylistPageOutcome::Restricted) => {
+                    info!(
+                        "Playlist {playlist_id} restricted in Web API Dev Mode (403/404); falling back to librespot / embed"
+                    );
+                }
+                Err(e) => {
+                    warn!("Web API playlist_items_page error for {playlist_id}: {e}");
+                }
+            }
+        }
+
+        // 2. Fallback A: Native librespot `spclient` protocol (gets ALL tracks with no 100-item cap!)
+        if let Some(session) = session_opt {
+            match fetch_playlist_via_librespot(
+                session,
+                &playlist_id,
+                &event_tx,
+                &playlist_gen,
+                my_gen,
+            )
+            .await
+            {
+                Ok(tracks) if !tracks.is_empty() => {
+                    if playlist_gen.load(Ordering::Relaxed) == my_gen {
+                        save_cached_tracks(&cache, &cache_key, &tracks);
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!("librespot playlist fallback failed for {playlist_id}: {e}");
+                }
+            }
+        }
+
+        // 3. Fallback B: Public Spotify Embed `__NEXT_DATA__` JSON (works even before connecting player)
+        if let Some(ref api) = api_opt {
+            if let Ok(tracks) = api.fetch_embed_playlist_tracks(&playlist_id).await {
+                if !tracks.is_empty() && playlist_gen.load(Ordering::Relaxed) == my_gen {
+                    let total = tracks.len();
+                    save_cached_tracks(&cache, &cache_key, &tracks);
+                    let _ = event_tx
+                        .send(CoreEvent::PlaylistTracksLoaded {
+                            playlist_id,
+                            tracks,
+                            total,
+                        })
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        // 4. Final fallback: Direct playable playlist context row
+        if playlist_gen.load(Ordering::Relaxed) == my_gen {
+            let fallback = vec![Track {
+                id: playlist_id.clone(),
+                uri: format!("spotify:playlist:{playlist_id}"),
+                name: "▶ Відтворити весь плейліст (Spotify Connect)".to_string(),
+                artists: "Підключіть аудіо-плеєр, щоб завантажити повний список треків"
+                    .to_string(),
+                album: "Spotify Playlist".to_string(),
+                duration_ms: 0,
+                cover_url: None,
+            }];
+            let _ = event_tx
+                .send(CoreEvent::PlaylistTracksLoaded {
+                    playlist_id,
+                    tracks: fallback,
+                    total: 1,
+                })
+                .await;
+        }
+    });
+}
+
+fn save_cached_tracks(cache: &SharedCache, key: &str, tracks: &[Track]) {
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(ref mut c) = *guard {
+            let _ = c.save_tracks(key, tracks);
+        }
     }
 }

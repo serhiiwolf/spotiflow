@@ -13,6 +13,9 @@ pub struct Track {
 
 impl Track {
     pub fn formatted_duration(&self) -> String {
+        if self.duration_ms == 0 {
+            return "--:--".to_string();
+        }
         format_ms(self.duration_ms)
     }
 }
@@ -30,6 +33,7 @@ pub struct Playlist {
 pub enum NavSection {
     Home,
     LikedSongs,
+    Recent,
     Search,
     Playlist { id: String, name: String },
 }
@@ -77,17 +81,22 @@ pub enum UiCommand {
     ConnectPlayer,
     /// Authenticate Spotify Web API (OAuth PKCE) for library/playlists/search
     ConnectWebApi,
-    /// Play a specific track list starting at index
-    PlayTracks { tracks: Vec<Track>, start_index: usize },
-    /// Play a raw Spotify URI or track ID directly (works even without Web API)
+    /// Play a track list starting at index, optionally within a Spotify context URI
+    PlayTracks {
+        tracks: Vec<Track>,
+        start_index: usize,
+        context_uri: Option<String>,
+    },
+    /// Play a raw Spotify URI or URL directly
     PlayUri(String),
     TogglePlayPause,
     NextTrack,
     PrevTrack,
     SeekMs(u32),
     SetVolume(f32),
-    /// Load library data
+    /// Load library data (with progressive pagination)
     LoadLikedSongs,
+    LoadRecentTracks,
     LoadPlaylists,
     LoadPlaylistTracks(String),
     Search(String),
@@ -104,9 +113,20 @@ pub enum CoreEvent {
     ErrorMessage(String),
     PlaybackUpdated(PlaybackSnapshot),
     PositionTick { position_ms: u32, duration_ms: u32 },
-    LikedSongsLoaded(Vec<Track>),
+    LikedSongsLoaded { tracks: Vec<Track>, total: usize },
+    LikedSongsAppended { tracks: Vec<Track>, total: usize },
+    RecentTracksLoaded(Vec<Track>),
     PlaylistsLoaded(Vec<Playlist>),
-    PlaylistTracksLoaded { playlist_id: String, tracks: Vec<Track> },
+    PlaylistTracksLoaded {
+        playlist_id: String,
+        tracks: Vec<Track>,
+        total: usize,
+    },
+    PlaylistTracksAppended {
+        playlist_id: String,
+        tracks: Vec<Track>,
+        total: usize,
+    },
     SearchResultsLoaded { query: String, tracks: Vec<Track> },
 }
 

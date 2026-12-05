@@ -1,9 +1,16 @@
 use crate::models::{Playlist, Track};
 use anyhow::{anyhow, Context, Result};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
 const API_BASE: &str = "https://api.spotify.com/v1";
+
+pub enum PlaylistPageOutcome {
+    Page { tracks: Vec<Track>, total: usize },
+    /// Spotify 2026 Development Mode returns 403/404 on `/playlists/{id}/items`
+    /// for playlists not owned/collaborated on by the user.
+    Restricted,
+}
 
 #[derive(Clone)]
 pub struct SpotifyWebApi {
@@ -14,17 +21,21 @@ pub struct SpotifyWebApi {
 impl SpotifyWebApi {
     pub fn new(access_token: String) -> Self {
         let http = Client::builder()
-            .user_agent("Spotiflow/0.1")
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Spotiflow/0.1")
             .build()
             .expect("Failed to build HTTP client");
         Self { http, access_token }
+    }
+
+    pub fn token(&self) -> &str {
+        &self.access_token
     }
 
     pub fn set_token(&mut self, token: String) {
         self.access_token = token;
     }
 
-    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+    async fn get_raw(&self, path: &str) -> Result<(StatusCode, String)> {
         let url = if path.starts_with("http") {
             path.to_string()
         } else {
@@ -40,14 +51,17 @@ impl SpotifyWebApi {
             .with_context(|| format!("GET {url} failed"))?;
 
         let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Ok((status, body))
+    }
+
+    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let (status, body) = self.get_raw(path).await?;
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(anyhow!("Spotify API HTTP {status}: {body}"));
         }
-
-        resp.json::<T>()
-            .await
-            .with_context(|| format!("Failed to decode JSON from {url}"))
+        serde_json::from_str::<T>(&body)
+            .with_context(|| format!("Failed to decode JSON from {path}"))
     }
 
     pub async fn current_user_name(&self) -> Result<String> {
@@ -60,33 +74,42 @@ impl SpotifyWebApi {
         Ok(me.display_name.unwrap_or(me.id))
     }
 
-    pub async fn liked_songs(&self, limit: usize) -> Result<Vec<Track>> {
-        let mut tracks = Vec::new();
-        let page_size = limit.min(50);
-        let mut next_url = Some(format!("/me/tracks?limit={page_size}"));
-
-        while let Some(url) = next_url {
-            let page: Paging<SavedTrackItem> = self.get_json(&url).await?;
-            for item in page.items {
-                if let Some(t) = item.track.into_track() {
-                    tracks.push(t);
-                    if tracks.len() >= limit {
-                        return Ok(tracks);
-                    }
-                }
+    /// Fetch a single page of Liked Songs (`/me/tracks`), returning `(tracks, total)`.
+    /// Supports both 2026 `"item"` and legacy `"track"` wrapper keys.
+    pub async fn liked_songs_page(&self, limit: usize, offset: usize) -> Result<(Vec<Track>, usize)> {
+        let page_size = limit.clamp(1, 50);
+        let path = format!("/me/tracks?limit={page_size}&offset={offset}");
+        let page: Paging<WrappedTrackItem> = self.get_json(&path).await?;
+        let mut tracks = Vec::with_capacity(page.items.len());
+        for wrapper in page.items {
+            if let Some(t) = wrapper.into_track() {
+                tracks.push(t);
             }
-            next_url = page.next;
         }
-        Ok(tracks)
+        let total = page.total.unwrap_or(offset + tracks.len());
+        Ok((tracks, total))
     }
 
+    /// Fetch ALL user playlists across all pages, supporting both 2026 `items.total` and legacy `tracks.total`.
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {
         let mut out = Vec::new();
-        let mut next_url = Some("/me/playlists?limit=50".to_string());
+        let mut offset = 0usize;
 
-        while let Some(url) = next_url {
-            let page: Paging<ApiPlaylist> = self.get_json(&url).await?;
+        loop {
+            let path = format!("/me/playlists?limit=50&offset={offset}");
+            let page: Paging<ApiPlaylist> = self.get_json(&path).await?;
+            let page_len = page.items.len();
+            if page_len == 0 {
+                break;
+            }
+
             for p in page.items {
+                let track_count = p
+                    .items
+                    .or(p.tracks)
+                    .and_then(|t| t.total)
+                    .unwrap_or(0);
+
                 out.push(Playlist {
                     id: p.id,
                     name: p.name,
@@ -94,72 +117,350 @@ impl SpotifyWebApi {
                         .owner
                         .and_then(|o| o.display_name)
                         .unwrap_or_else(|| "Spotify".to_string()),
-                    track_count: p.tracks.map(|t| t.total).unwrap_or(0),
-                    cover_url: p.images.and_then(|imgs| imgs.into_iter().next().map(|i| i.url)),
+                    track_count,
+                    cover_url: p
+                        .images
+                        .and_then(|imgs| imgs.into_iter().next().map(|i| i.url)),
                 });
             }
-            next_url = page.next;
+
+            offset += page_len;
+            let total = page.total.unwrap_or(offset);
+            if page.next.is_none() || offset >= total {
+                break;
+            }
         }
         Ok(out)
     }
 
-    pub async fn playlist_tracks(&self, playlist_id: &str, limit: usize) -> Result<Vec<Track>> {
-        let mut out = Vec::new();
-        let mut next_url = Some(format!("/playlists/{playlist_id}/tracks?limit=50"));
+    /// Fetch a single page of playlist items via 2026 `/playlists/{id}/items` endpoint.
+    /// Returns `PlaylistPageOutcome::Restricted` on HTTP 403/404 (third-party playlists in Dev Mode).
+    pub async fn playlist_items_page(
+        &self,
+        playlist_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<PlaylistPageOutcome> {
+        let page_size = limit.clamp(1, 100);
+        let path = format!(
+            "/playlists/{playlist_id}/items?limit={page_size}&offset={offset}&additional_types=track,episode"
+        );
+        let (status, body) = self.get_raw(&path).await?;
 
-        while let Some(url) = next_url {
-            let page: Paging<PlaylistTrackItem> = self.get_json(&url).await?;
-            for item in page.items {
-                if let Some(raw) = item.track {
-                    if let Some(t) = raw.into_track() {
-                        out.push(t);
-                        if out.len() >= limit {
-                            return Ok(out);
-                        }
-                    }
+        if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
+            return Ok(PlaylistPageOutcome::Restricted);
+        }
+        if !status.is_success() {
+            return Err(anyhow!("Spotify API HTTP {status}: {body}"));
+        }
+
+        let page: Paging<WrappedTrackItem> = serde_json::from_str(&body)
+            .with_context(|| format!("Failed to parse playlist items for {playlist_id}"))?;
+
+        let mut tracks = Vec::with_capacity(page.items.len());
+        for wrapper in page.items {
+            if let Some(t) = wrapper.into_track() {
+                tracks.push(t);
+            }
+        }
+        let total = page.total.unwrap_or(offset + tracks.len());
+        Ok(PlaylistPageOutcome::Page { tracks, total })
+    }
+
+    /// Fallback for third-party playlists when Web API is in Dev Mode (403) and librespot is disconnected.
+    pub async fn fetch_embed_playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
+        let url = format!("https://open.spotify.com/embed/playlist/{playlist_id}");
+        let html = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?
+            .text()
+            .await?;
+
+        Ok(parse_embed_next_data(&html, playlist_id))
+    }
+
+    pub async fn recently_played(&self, limit: usize) -> Result<Vec<Track>> {
+        let page_size = limit.clamp(1, 50);
+        let path = format!("/me/player/recently-played?limit={page_size}");
+        let page: Paging<WrappedTrackItem> = self.get_json(&path).await?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for wrapper in page.items {
+            if let Some(t) = wrapper.into_track() {
+                if seen.insert(t.uri.clone()) {
+                    out.push(t);
                 }
             }
-            next_url = page.next;
         }
         Ok(out)
     }
 
-    pub async fn search_tracks(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
-        let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
-        let path = format!("/search?q={encoded}&type=track&limit={}", limit.min(50));
-        let resp: SearchResponse = self.get_json(&path).await?;
-        let tracks = resp
-            .tracks
-            .map(|p| {
-                p.items
-                    .into_iter()
-                    .filter_map(ApiTrack::into_track)
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// Search respecting Spotify 2026 Dev Mode `limit=10` maximum per call,
+    /// plus SpotitUI-compatible modifiers: `-p` (playlist), `-s`/`-t` (track), `-a` (artist), `-b` (album).
+    pub async fn search(&self, raw_query: &str) -> Result<Vec<Track>> {
+        let parsed = parse_search_modifiers(raw_query);
+        if parsed.spotify_query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let encoded = url::form_urlencoded::byte_serialize(parsed.spotify_query.as_bytes())
+            .collect::<String>();
+
+        if parsed.playlist_mode {
+            let mut out = Vec::new();
+            for offset in [0usize, 10] {
+                let path = format!("/search?q={encoded}&type=playlist&limit=10&offset={offset}");
+                let Ok(resp) = self.get_json::<SearchResponse>(&path).await else {
+                    break;
+                };
+                let Some(pl_page) = resp.playlists else {
+                    break;
+                };
+                let count = pl_page.items.len();
+                for p in pl_page.items.into_iter().flatten() {
+                    let owner = p
+                        .owner
+                        .and_then(|o| o.display_name)
+                        .unwrap_or_else(|| "Spotify".to_string());
+                    let total = p.items.or(p.tracks).and_then(|t| t.total).unwrap_or(0);
+                    out.push(Track {
+                        id: p.id.clone(),
+                        uri: format!("spotify:playlist:{}", p.id),
+                        name: format!("▶ Плейліст: {}", p.name),
+                        artists: owner,
+                        album: if total > 0 {
+                            format!("{total} треків")
+                        } else {
+                            "Плейліст".to_string()
+                        },
+                        duration_ms: 0,
+                        cover_url: p
+                            .images
+                            .and_then(|imgs| imgs.into_iter().next().map(|i| i.url)),
+                    });
+                }
+                let total = pl_page.total.unwrap_or(0);
+                if count < 10 || offset + 10 >= total {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        // Track search: fetch up to 3 pages of 10 (30 results) respecting Dev Mode limit=10
+        let mut tracks = Vec::new();
+        for offset in [0usize, 10, 20] {
+            let path = format!("/search?q={encoded}&type=track&limit=10&offset={offset}");
+            let resp: SearchResponse = match self.get_json(&path).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if offset == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            let Some(tr_page) = resp.tracks else {
+                break;
+            };
+            let count = tr_page.items.len();
+            for item in tr_page.items.into_iter().flatten() {
+                if let Some(t) = item.into_track() {
+                    tracks.push(t);
+                }
+            }
+            let total = tr_page.total.unwrap_or(0);
+            if count < 10 || offset + 10 >= total {
+                break;
+            }
+        }
         Ok(tracks)
     }
 }
 
+struct ParsedSearch {
+    spotify_query: String,
+    playlist_mode: bool,
+}
+
+/// Parses SpotitUI-style modifiers: `-p` (playlist), `-s`/`-t` (song/track), `-a` (artist), `-b` (album).
+fn parse_search_modifiers(raw: &str) -> ParsedSearch {
+    let tokens = tokenize_quotes(raw);
+    let mut playlist_mode = false;
+    let mut track_part = Vec::new();
+    let mut artist_part = Vec::new();
+    let mut album_part = Vec::new();
+    let mut free_part = Vec::new();
+
+    let mut current_flag: Option<&str> = None;
+    for tok in &tokens {
+        match tok.as_str() {
+            "-p" | "--playlist" => {
+                playlist_mode = true;
+                current_flag = Some("p");
+            }
+            "-s" | "-t" | "--song" | "--track" => current_flag = Some("t"),
+            "-a" | "--artist" | "--author" => current_flag = Some("a"),
+            "-b" | "--album" => current_flag = Some("b"),
+            val => match current_flag {
+                Some("t") => track_part.push(val.to_string()),
+                Some("a") => artist_part.push(val.to_string()),
+                Some("b") => album_part.push(val.to_string()),
+                _ => free_part.push(val.to_string()),
+            },
+        }
+    }
+
+    let mut parts = Vec::new();
+    if !free_part.is_empty() {
+        parts.push(free_part.join(" "));
+    }
+    if !track_part.is_empty() {
+        parts.push(format!("track:\"{}\"", track_part.join(" ")));
+    }
+    if !artist_part.is_empty() {
+        parts.push(format!("artist:\"{}\"", artist_part.join(" ")));
+    }
+    if !album_part.is_empty() {
+        parts.push(format!("album:\"{}\"", album_part.join(" ")));
+    }
+
+    ParsedSearch {
+        spotify_query: if parts.is_empty() {
+            raw.trim().to_string()
+        } else {
+            parts.join(" ")
+        },
+        playlist_mode,
+    }
+}
+
+fn tokenize_quotes(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !buf.is_empty() {
+                    out.push(std::mem::take(&mut buf));
+                }
+            }
+            c => buf.push(c),
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+fn parse_embed_next_data(html: &str, playlist_id: &str) -> Vec<Track> {
+    let Some(marker_pos) = html.find("__NEXT_DATA__") else {
+        return Vec::new();
+    };
+    let after_marker = &html[marker_pos..];
+    let Some(gt_pos) = after_marker.find('>') else {
+        return Vec::new();
+    };
+    let json_start = &after_marker[gt_pos + 1..];
+    let Some(end_pos) = json_start.find("</script>") else {
+        return Vec::new();
+    };
+    let raw_json = &json_start[..end_pos];
+
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+
+    let Some(entity) = val
+        .pointer("/props/pageProps/state/data/entity")
+    else {
+        return Vec::new();
+    };
+
+    let pl_name = entity
+        .get("name")
+        .or_else(|| entity.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Playlist");
+
+    let Some(list) = entity.get("trackList").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut tracks = Vec::with_capacity(list.len());
+    for (idx, item) in list.iter().enumerate() {
+        let uri = item
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if uri.is_empty() {
+            continue;
+        }
+        let id = uri
+            .rsplit(':')
+            .next()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{playlist_id}_{idx}"));
+        let name = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown Track")
+            .to_string();
+        let artists = item
+            .get("subtitle")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .replace('\u{00a0}', " ");
+        let duration_ms = item
+            .get("duration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+
+        tracks.push(Track {
+            id,
+            uri,
+            name,
+            artists,
+            album: pl_name.to_string(),
+            duration_ms,
+            cover_url: None,
+        });
+    }
+    tracks
+}
+
 #[derive(Deserialize)]
 struct Paging<T> {
+    #[serde(default = "Vec::new")]
     items: Vec<T>,
     next: Option<String>,
+    total: Option<usize>,
 }
 
+/// Handles both Spotify 2026 `"item"` wrapper field and legacy `"track"` wrapper field.
 #[derive(Deserialize)]
-struct SavedTrackItem {
-    track: ApiTrack,
-}
-
-#[derive(Deserialize)]
-struct PlaylistTrackItem {
+struct WrappedTrackItem {
+    item: Option<ApiTrack>,
     track: Option<ApiTrack>,
+}
+
+impl WrappedTrackItem {
+    fn into_track(self) -> Option<Track> {
+        self.item.or(self.track).and_then(ApiTrack::into_track)
+    }
 }
 
 #[derive(Deserialize)]
 struct SearchResponse {
-    tracks: Option<Paging<ApiTrack>>,
+    tracks: Option<Paging<Option<ApiTrack>>>,
+    playlists: Option<Paging<Option<ApiPlaylist>>>,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +468,9 @@ struct ApiPlaylist {
     id: String,
     name: String,
     owner: Option<ApiOwner>,
+    /// New 2026 Spotify Web API field
+    items: Option<ApiTrackCount>,
+    /// Legacy Spotify Web API field
     tracks: Option<ApiTrackCount>,
     images: Option<Vec<ApiImage>>,
 }
@@ -178,7 +482,7 @@ struct ApiOwner {
 
 #[derive(Deserialize)]
 struct ApiTrackCount {
-    total: u32,
+    total: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -193,8 +497,13 @@ struct ApiArtist {
 
 #[derive(Deserialize)]
 struct ApiAlbum {
-    name: String,
+    name: Option<String>,
     images: Option<Vec<ApiImage>>,
+}
+
+#[derive(Deserialize)]
+struct ApiShow {
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,26 +514,41 @@ struct ApiTrack {
     duration_ms: Option<u32>,
     artists: Option<Vec<ApiArtist>>,
     album: Option<ApiAlbum>,
+    show: Option<ApiShow>,
 }
 
 impl ApiTrack {
     fn into_track(self) -> Option<Track> {
-        let id = self.id?;
+        let name = self.name?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let id = self.id.or_else(|| {
+            self.uri
+                .as_deref()
+                .and_then(|u| u.rsplit(':').next().map(|s| s.to_string()))
+        })?;
         let uri = self.uri.unwrap_or_else(|| format!("spotify:track:{id}"));
-        let name = self.name?;
-        let artists = self
+
+        let mut artists = self
             .artists
             .unwrap_or_default()
             .into_iter()
             .map(|a| a.name)
             .collect::<Vec<_>>()
             .join(", ");
+
+        let show_name = self.show.and_then(|s| s.name).unwrap_or_default();
+        if artists.is_empty() && !show_name.is_empty() {
+            artists = show_name.clone();
+        }
+
         let (album, cover_url) = match self.album {
             Some(a) => (
-                a.name,
+                a.name.unwrap_or(show_name),
                 a.images.and_then(|mut imgs| imgs.pop().map(|i| i.url)),
             ),
-            None => (String::new(), None),
+            None => (show_name, None),
         };
 
         Some(Track {
@@ -236,5 +560,58 @@ impl ApiTrack {
             duration_ms: self.duration_ms.unwrap_or(0),
             cover_url,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_new_2026_item_wrapper_and_legacy_track_wrapper() {
+        let json_2026 = r#"{
+            "items": [{
+                "added_at": "2026-10-01T00:00:00Z",
+                "item": {
+                    "id": "abc123",
+                    "uri": "spotify:track:abc123",
+                    "name": "Midnight City",
+                    "duration_ms": 243000,
+                    "artists": [{"name": "M83"}],
+                    "album": {"name": "Hurry Up, We're Dreaming"}
+                }
+            }],
+            "total": 542
+        }"#;
+        let page: Paging<WrappedTrackItem> = serde_json::from_str(json_2026).unwrap();
+        assert_eq!(page.total, Some(542));
+        let track = page.items.into_iter().next().unwrap().into_track().unwrap();
+        assert_eq!(track.name, "Midnight City");
+        assert_eq!(track.artists, "M83");
+    }
+
+    #[test]
+    fn parses_2026_playlist_items_total() {
+        let json_pl = r#"{
+            "id": "pl_1",
+            "name": "Synthwave",
+            "owner": {"display_name": "Serhii"},
+            "items": {"total": 128}
+        }"#;
+        let pl: ApiPlaylist = serde_json::from_str(json_pl).unwrap();
+        let count = pl.items.or(pl.tracks).and_then(|t| t.total).unwrap_or(0);
+        assert_eq!(count, 128);
+    }
+
+    #[test]
+    fn parses_search_modifiers() {
+        let m1 = parse_search_modifiers("-p \"Daily Mix\"");
+        assert!(m1.playlist_mode);
+        assert_eq!(m1.spotify_query, "Daily Mix");
+
+        let m2 = parse_search_modifiers("-a \"Daft Punk\" -s Veridis");
+        assert!(!m2.playlist_mode);
+        assert!(m2.spotify_query.contains("artist:\"Daft Punk\""));
+        assert!(m2.spotify_query.contains("track:\"Veridis\""));
     }
 }

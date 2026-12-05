@@ -24,8 +24,12 @@ pub struct SpotiflowApp {
     pub has_client_id: bool,
     pub playback: PlaybackSnapshot,
     pub liked_songs: Vec<Track>,
+    pub liked_total: usize,
+    pub recent_tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub active_playlist_tracks: Vec<Track>,
+    pub active_playlist_total: usize,
+    pub is_loading_collection: bool,
     pub search_results: Vec<Track>,
     pub active_input: ActiveInput,
     pub search_query: String,
@@ -71,8 +75,12 @@ impl SpotiflowApp {
             has_client_id: false,
             playback: PlaybackSnapshot::default(),
             liked_songs: Vec::new(),
+            liked_total: 0,
+            recent_tracks: Vec::new(),
             playlists: Vec::new(),
             active_playlist_tracks: Vec::new(),
+            active_playlist_total: 0,
+            is_loading_collection: false,
             search_results: Vec::new(),
             active_input: ActiveInput::None,
             search_query: String::new(),
@@ -87,7 +95,18 @@ impl SpotiflowApp {
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::PlayerConnectionChanged(state) => {
+                // If user is currently viewing an empty restricted playlist and player just connected,
+                // automatically reload playlist tracks via librespot!
+                let newly_connected = matches!(state, ConnectionState::Connected { .. })
+                    && !matches!(self.player_connection, ConnectionState::Connected { .. });
                 self.player_connection = state;
+                if newly_connected {
+                    if let NavSection::Playlist { id, .. } = &self.active_section {
+                        if self.active_playlist_tracks.len() <= 1 {
+                            self.bridge.send(UiCommand::LoadPlaylistTracks(id.clone()));
+                        }
+                    }
+                }
             }
             CoreEvent::WebApiConnected { display_name } => {
                 self.web_api_user = Some(display_name);
@@ -100,6 +119,7 @@ impl SpotiflowApp {
                 self.status_banner = Some((msg, false));
             }
             CoreEvent::ErrorMessage(err) => {
+                self.is_loading_collection = false;
                 self.status_banner = Some((err, true));
             }
             CoreEvent::PlaybackUpdated(snapshot) => {
@@ -114,8 +134,25 @@ impl SpotiflowApp {
                     self.playback.duration_ms = duration_ms;
                 }
             }
-            CoreEvent::LikedSongsLoaded(tracks) => {
+            CoreEvent::LikedSongsLoaded { tracks, total } => {
+                self.liked_total = total.max(tracks.len());
                 self.liked_songs = tracks;
+                if matches!(self.active_section, NavSection::LikedSongs) {
+                    self.is_loading_collection = self.liked_songs.len() < self.liked_total;
+                }
+            }
+            CoreEvent::LikedSongsAppended { tracks, total } => {
+                self.liked_songs.extend(tracks);
+                self.liked_total = total.max(self.liked_songs.len());
+                if matches!(self.active_section, NavSection::LikedSongs) {
+                    self.is_loading_collection = self.liked_songs.len() < self.liked_total;
+                }
+            }
+            CoreEvent::RecentTracksLoaded(tracks) => {
+                self.recent_tracks = tracks;
+                if matches!(self.active_section, NavSection::Recent) {
+                    self.is_loading_collection = false;
+                }
             }
             CoreEvent::PlaylistsLoaded(playlists) => {
                 self.playlists = playlists;
@@ -123,16 +160,36 @@ impl SpotiflowApp {
             CoreEvent::PlaylistTracksLoaded {
                 playlist_id,
                 tracks,
+                total,
             } => {
                 if let NavSection::Playlist { id, .. } = &self.active_section {
                     if id == &playlist_id {
+                        self.active_playlist_total = total.max(tracks.len());
                         self.active_playlist_tracks = tracks;
+                        self.is_loading_collection =
+                            self.active_playlist_tracks.len() < self.active_playlist_total;
+                    }
+                }
+            }
+            CoreEvent::PlaylistTracksAppended {
+                playlist_id,
+                tracks,
+                total,
+            } => {
+                if let NavSection::Playlist { id, .. } = &self.active_section {
+                    if id == &playlist_id {
+                        self.active_playlist_tracks.extend(tracks);
+                        self.active_playlist_total =
+                            total.max(self.active_playlist_tracks.len());
+                        self.is_loading_collection =
+                            self.active_playlist_tracks.len() < self.active_playlist_total;
                     }
                 }
             }
             CoreEvent::SearchResultsLoaded { query, tracks } => {
                 if query.is_empty() || query == self.search_query.trim() {
                     self.search_results = tracks;
+                    self.is_loading_collection = false;
                 }
             }
         }
@@ -142,9 +199,20 @@ impl SpotiflowApp {
     pub fn visible_tracks(&self) -> &[Track] {
         match &self.active_section {
             NavSection::LikedSongs => &self.liked_songs,
+            NavSection::Recent => &self.recent_tracks,
             NavSection::Playlist { .. } => &self.active_playlist_tracks,
             NavSection::Search => &self.search_results,
             NavSection::Home => &[],
+        }
+    }
+
+    pub fn visible_total(&self) -> usize {
+        match &self.active_section {
+            NavSection::LikedSongs => self.liked_total.max(self.liked_songs.len()),
+            NavSection::Playlist { .. } => self
+                .active_playlist_total
+                .max(self.active_playlist_tracks.len()),
+            _ => self.visible_tracks().len(),
         }
     }
 
@@ -153,36 +221,94 @@ impl SpotiflowApp {
             NavSection::Search => ActiveInput::Search,
             _ => ActiveInput::None,
         };
+        // Reset scroll when switching to a different collection
+        if self.active_section != section {
+            self.track_list_scroll = UniformListScrollHandle::new();
+        }
         match &section {
             NavSection::LikedSongs => {
                 if self.liked_songs.is_empty() {
+                    self.is_loading_collection = true;
                     self.bridge.send(UiCommand::LoadLikedSongs);
+                } else {
+                    self.is_loading_collection = self.liked_songs.len() < self.liked_total;
                 }
+            }
+            NavSection::Recent => {
+                self.is_loading_collection = self.recent_tracks.is_empty();
+                self.bridge.send(UiCommand::LoadRecentTracks);
             }
             NavSection::Playlist { id, .. } => {
                 self.active_playlist_tracks.clear();
+                self.active_playlist_total = 0;
+                self.is_loading_collection = true;
                 self.bridge.send(UiCommand::LoadPlaylistTracks(id.clone()));
             }
-            _ => {}
+            _ => {
+                self.is_loading_collection = false;
+            }
         }
         self.active_section = section;
         cx.notify();
     }
 
-    pub fn play_visible_track(&mut self, index: usize) {
-        let tracks = self.visible_tracks().to_vec();
-        if !tracks.is_empty() && index < tracks.len() {
-            self.bridge.send(UiCommand::PlayTracks {
-                tracks,
-                start_index: index,
-            });
+    pub fn reload_current_collection(&mut self, cx: &mut Context<Self>) {
+        match &self.active_section {
+            NavSection::LikedSongs => {
+                self.is_loading_collection = true;
+                self.bridge.send(UiCommand::LoadLikedSongs);
+            }
+            NavSection::Recent => {
+                self.is_loading_collection = true;
+                self.bridge.send(UiCommand::LoadRecentTracks);
+            }
+            NavSection::Playlist { id, .. } => {
+                self.is_loading_collection = true;
+                self.bridge.send(UiCommand::LoadPlaylistTracks(id.clone()));
+            }
+            _ => {}
         }
+        cx.notify();
     }
 
-    pub fn submit_search(&mut self) {
+    pub fn activate_visible_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let tracks = self.visible_tracks();
+        if index >= tracks.len() {
+            return;
+        }
+
+        // If user clicked a playlist result from `-p` search, open that playlist directly!
+        if matches!(self.active_section, NavSection::Search)
+            && tracks[index].uri.starts_with("spotify:playlist:")
+        {
+            let id = tracks[index].id.clone();
+            let name = tracks[index]
+                .name
+                .trim_start_matches("▶ Плейліст: ")
+                .to_string();
+            self.select_section(NavSection::Playlist { id, name }, cx);
+            return;
+        }
+
+        let context_uri = match &self.active_section {
+            NavSection::Playlist { id, .. } => Some(format!("spotify:playlist:{id}")),
+            _ => None,
+        };
+
+        self.bridge.send(UiCommand::PlayTracks {
+            tracks: tracks.to_vec(),
+            start_index: index,
+            context_uri,
+        });
+    }
+
+    pub fn submit_search(&mut self, cx: &mut Context<Self>) {
         let q = self.search_query.trim().to_string();
         if !q.is_empty() {
+            self.is_loading_collection = true;
+            self.track_list_scroll = UniformListScrollHandle::new();
             self.bridge.send(UiCommand::Search(q));
+            cx.notify();
         }
     }
 
@@ -211,28 +337,31 @@ impl SpotiflowApp {
         }
 
         if self.active_input != ActiveInput::None {
+            if key == "escape" {
+                self.active_input = ActiveInput::None;
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                match self.active_input {
+                    ActiveInput::Search => self.submit_search(cx),
+                    ActiveInput::QuickUri => {
+                        self.submit_quick_uri();
+                        cx.notify();
+                    }
+                    ActiveInput::None => {}
+                }
+                return;
+            }
+
             let target_buf = match self.active_input {
                 ActiveInput::Search => &mut self.search_query,
                 ActiveInput::QuickUri => &mut self.quick_uri_input,
                 ActiveInput::None => unreachable!(),
             };
 
-            if key == "escape" {
-                self.active_input = ActiveInput::None;
-                cx.notify();
-                return;
-            }
             if key == "backspace" {
                 target_buf.pop();
-                cx.notify();
-                return;
-            }
-            if key == "enter" {
-                match self.active_input {
-                    ActiveInput::Search => self.submit_search(),
-                    ActiveInput::QuickUri => self.submit_quick_uri(),
-                    ActiveInput::None => {}
-                }
                 cx.notify();
                 return;
             }

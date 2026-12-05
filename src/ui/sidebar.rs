@@ -11,11 +11,13 @@ impl SpotiflowApp {
             }
             ConnectionState::Connecting => (Theme::warning(), "Підключення...".to_string()),
             ConnectionState::Error(_) => (Theme::danger(), "Помилка плеєра".to_string()),
-            ConnectionState::Disconnected => (Theme::text_muted(), "Плеєр не підключено".to_string()),
+            ConnectionState::Disconnected => {
+                (Theme::text_muted(), "Плеєр не підключено".to_string())
+            }
         };
 
         let nav_item = |id: &'static str,
-                        label: &'static str,
+                        label: SharedString,
                         active: bool,
                         target: NavSection,
                         cx: &mut Context<Self>| {
@@ -36,11 +38,20 @@ impl SpotiflowApp {
                 } else {
                     Theme::text_secondary()
                 })
-                .hover(|s| s.bg(Theme::bg_surface_hover()).text_color(Theme::text_primary()))
+                .hover(|s| {
+                    s.bg(Theme::bg_surface_hover())
+                        .text_color(Theme::text_primary())
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_section(target.clone(), cx);
                 }))
                 .child(label)
+        };
+
+        let liked_label = if self.liked_total > 0 {
+            SharedString::from(format!("Улюблені ({})", self.liked_total))
+        } else {
+            SharedString::from("Улюблені треки")
         };
 
         let playlists_count = self.playlists.len();
@@ -48,7 +59,7 @@ impl SpotiflowApp {
         div()
             .flex()
             .flex_col()
-            .w(px(248.0))
+            .w(px(252.0))
             .h_full()
             .bg(Theme::bg_sidebar())
             .border_r_1()
@@ -103,21 +114,28 @@ impl SpotiflowApp {
                     .gap_1()
                     .child(nav_item(
                         "nav-home",
-                        "Головна / Підключення",
+                        SharedString::from("Головна / Підключення"),
                         self.active_section == NavSection::Home,
                         NavSection::Home,
                         cx,
                     ))
                     .child(nav_item(
                         "nav-liked",
-                        "Улюблені треки",
+                        liked_label,
                         self.active_section == NavSection::LikedSongs,
                         NavSection::LikedSongs,
                         cx,
                     ))
                     .child(nav_item(
+                        "nav-recent",
+                        SharedString::from("Нещодавні"),
+                        self.active_section == NavSection::Recent,
+                        NavSection::Recent,
+                        cx,
+                    ))
+                    .child(nav_item(
                         "nav-search",
-                        "Пошук  (/ або Ctrl+K)",
+                        SharedString::from("Пошук  (/ або Ctrl+K)"),
                         self.active_section == NavSection::Search,
                         NavSection::Search,
                         cx,
@@ -225,12 +243,12 @@ impl SpotiflowApp {
                                                     .whitespace_nowrap()
                                                     .child(label),
                                             )
-                                            .child(
+                                            .children((count > 0).then(|| {
                                                 div()
                                                     .text_xs()
                                                     .text_color(Theme::text_muted())
-                                                    .child(format!("{count}")),
-                                            )
+                                                    .child(format!("{count}"))
+                                            }))
                                     })
                                     .collect()
                             }),

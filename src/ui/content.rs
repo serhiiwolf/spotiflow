@@ -43,11 +43,15 @@ impl SpotiflowApp {
 
         let body = match &self.active_section {
             NavSection::Home => self.render_home(cx).into_any_element(),
-            NavSection::LikedSongs => {
-                self.render_track_collection("Улюблені треки", cx).into_any_element()
-            }
+            NavSection::LikedSongs => self
+                .render_track_collection("Улюблені треки", cx)
+                .into_any_element(),
+            NavSection::Recent => self
+                .render_track_collection("Нещодавно прослухані", cx)
+                .into_any_element(),
             NavSection::Playlist { name, .. } => {
-                self.render_track_collection(name, cx).into_any_element()
+                let title = name.clone();
+                self.render_track_collection(&title, cx).into_any_element()
             }
             NavSection::Search => self.render_search(cx).into_any_element(),
         };
@@ -229,7 +233,7 @@ impl SpotiflowApp {
                             ),
                     ),
             )
-            // Quick URI playback box (works right after connecting librespot, even without Web API)
+            // Quick URI playback box
             .child(
                 div()
                     .flex()
@@ -304,7 +308,8 @@ impl SpotiflowApp {
             if focused {
                 "|".to_string()
             } else {
-                "Введіть назву треку або виконавця та натисніть Enter...".to_string()
+                "Пошук треків або модифікатори: -p плейліст, -a автор, -s пісня, -b альбом..."
+                    .to_string()
             }
         } else if focused {
             format!("{}|", self.search_query)
@@ -318,7 +323,7 @@ impl SpotiflowApp {
             .flex_1()
             .min_h(px(0.0))
             .p_5()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -362,10 +367,14 @@ impl SpotiflowApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(|s| s.bg(Theme::accent_hover()))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.submit_search();
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_search(cx);
                             }))
-                            .child("Знайти"),
+                            .child(if self.is_loading_collection {
+                                "Пошук..."
+                            } else {
+                                "Знайти"
+                            }),
                     ),
             )
             .child(self.render_track_list(cx))
@@ -373,7 +382,16 @@ impl SpotiflowApp {
 
     fn render_track_collection(&self, title: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.visible_tracks().len();
+        let total = self.visible_total();
         let title_owned = SharedString::from(title.to_string());
+
+        let subtitle = if self.is_loading_collection && count == 0 {
+            "Завантаження треків...".to_string()
+        } else if count < total {
+            format!("{count} із {total} треків (довантаження у фоні...)")
+        } else {
+            format!("{count} треків")
+        };
 
         div()
             .flex()
@@ -401,26 +419,57 @@ impl SpotiflowApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(Theme::text_secondary())
-                                    .child(format!("{count} треків")),
+                                    .text_color(if self.is_loading_collection {
+                                        Theme::accent()
+                                    } else {
+                                        Theme::text_secondary()
+                                    })
+                                    .child(SharedString::from(subtitle)),
                             ),
                     )
                     .child(
                         div()
-                            .id("btn-play-all")
-                            .px_5()
-                            .py_2()
-                            .rounded_full()
-                            .bg(Theme::accent())
-                            .text_color(Theme::bg_base())
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Theme::accent_hover()))
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.play_visible_track(0);
-                            }))
-                            .child("▶  Грати"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-reload-collection")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(Theme::bg_surface())
+                                    .border_1()
+                                    .border_color(Theme::border())
+                                    .text_color(Theme::text_secondary())
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.border_color(Theme::accent())
+                                            .text_color(Theme::text_primary())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reload_current_collection(cx);
+                                    }))
+                                    .child("↻ Оновити"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-play-all")
+                                    .px_5()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(Theme::accent())
+                                    .text_color(Theme::bg_base())
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Theme::accent_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.activate_visible_row(0, cx);
+                                    }))
+                                    .child("▶  Грати"),
+                            ),
                     ),
             )
             .child(self.render_track_list(cx))
@@ -445,7 +494,7 @@ impl SpotiflowApp {
                     .border_color(Theme::border())
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child(div().w(px(36.0)).child("#"))
+                    .child(div().w(px(44.0)).child("#"))
                     .child(div().flex_1().child("НАЗВА / ВИКОНАВЕЦЬ"))
                     .child(div().w(px(220.0)).child("АЛЬБОМ"))
                     .child(div().w(px(56.0)).flex().justify_end().child("ЧАС")),
@@ -461,7 +510,11 @@ impl SpotiflowApp {
                             .p_6()
                             .text_sm()
                             .text_color(Theme::text_muted())
-                            .child("Список порожній. Підключіть Web API або виконайте пошук.")
+                            .child(if self.is_loading_collection {
+                                "Завантаження..."
+                            } else {
+                                "Список порожній."
+                            })
                             .into_any_element()
                     } else {
                         uniform_list(
@@ -499,12 +552,12 @@ impl SpotiflowApp {
                                                 Theme::bg_base()
                                             })
                                             .hover(|s| s.bg(Theme::bg_surface_hover()))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                this.play_visible_track(ix);
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.activate_visible_row(ix, cx);
                                             }))
                                             .child(
                                                 div()
-                                                    .w(px(36.0))
+                                                    .w(px(44.0))
                                                     .text_xs()
                                                     .text_color(if is_playing_row {
                                                         Theme::accent()
