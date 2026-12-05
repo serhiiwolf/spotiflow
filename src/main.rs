@@ -39,10 +39,13 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1260.0), px(780.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.0), px(620.0))),
+                window_min_size: Some(size(px(780.0), px(500.0))),
+                is_resizable: true,
+                is_movable: true,
+                is_minimizable: true,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Spotiflow".into()),
                     // Hides system titlebar on Windows while keeping Aero Snap, taskbar title & resize frame!

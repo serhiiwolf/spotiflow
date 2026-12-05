@@ -6,8 +6,8 @@ use crate::ui::components::UI_FONT;
 use crate::ui::image_cache::BoundedLruImageCache;
 use crate::ui::theme::{load_saved_theme, save_theme_pref, ThemeKind, ThemePalette};
 use gpui::{
-    div, image_cache, prelude::*, px, AsyncApp, Context, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, Render, ScrollStrategy, UniformListScrollHandle, WeakEntity, Window,
+    div, image_cache, prelude::*, px, AsyncApp, Context, Entity, FocusHandle, KeyDownEvent, Render,
+    ScrollStrategy, UniformListScrollHandle, WeakEntity, Window,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -585,6 +585,9 @@ impl SpotiflowApp {
                     self.bridge.send(UiCommand::PlayUri(rest));
                 }
             }
+            "fullscreen" | "fs" => {
+                window.toggle_fullscreen();
+            }
             "quit" | "exit" => {
                 self.bridge.send(UiCommand::Shutdown);
                 window.remove_window();
@@ -612,6 +615,10 @@ impl SpotiflowApp {
         }
         if ctrl && key.eq_ignore_ascii_case("k") {
             self.open_search_focus(cx);
+            return;
+        }
+        if key == "f11" {
+            window.toggle_fullscreen();
             return;
         }
 
@@ -693,11 +700,17 @@ impl SpotiflowApp {
             return;
         }
 
-        // Close theme burger menu on Esc
-        if key == "escape" && self.overlay != OverlayKind::None {
-            self.overlay = OverlayKind::None;
-            cx.notify();
-            return;
+        // Close theme burger menu on Esc, or exit fullscreen if active
+        if key == "escape" {
+            if self.overlay != OverlayKind::None {
+                self.overlay = OverlayKind::None;
+                cx.notify();
+                return;
+            }
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+                return;
+            }
         }
 
         // 3. NORMAL TUI-hybrid mode (`SpotitUI` + Figma shortcuts)
@@ -825,42 +838,44 @@ impl SpotiflowApp {
 }
 
 impl Render for SpotiflowApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus_handle = self.focus_handle.clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        let is_maximized = window.is_maximized() || window.is_fullscreen();
         let overlay = self.render_overlay(cx);
 
-        image_cache(self.cover_image_cache.clone())
+        let mut root = div()
+            .id("spotiflow-root")
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
+            .flex()
+            .flex_col()
             .size_full()
-            .child(
-                div()
-                    .id("spotiflow-root")
-                    .track_focus(&self.focus_handle)
-                    .on_key_down(cx.listener(Self::handle_key_down))
-                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                        focus_handle.focus(window);
-                    })
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .font_family(UI_FONT)
-                    .bg(theme.surface_canvas)
-                    .text_color(theme.text_primary)
-                    .border_1()
-                    .border_color(theme.border_default)
-                    .child(self.render_topbar(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_hidden()
-                            .child(self.render_sidebar(cx))
-                            .child(self.render_content(cx)),
-                    )
-                    .child(self.render_bottom_chrome(cx))
-                    .children(overlay),
-            )
+            .font_family(UI_FONT)
+            .bg(theme.surface_canvas)
+            .text_color(theme.text_primary);
+
+        if !is_maximized {
+            root = root.border_1().border_color(theme.border_default);
+        }
+
+        image_cache(self.cover_image_cache.clone()).size_full().child(
+            root.child(self.render_topbar(is_maximized, cx))
+                .child(
+                    // Keep `.track_focus` strictly on the middle content workspace so it never
+                    // calls `window.prevent_default()` on Win32 non-client events (HTCAPTION,
+                    // HTMAXBUTTON, HTMINBUTTON, HTCLOSE, HTTOP) in the top or bottom bars.
+                    div()
+                        .id("spotiflow-workspace")
+                        .track_focus(&self.focus_handle)
+                        .flex()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(self.render_sidebar(cx))
+                        .child(self.render_content(cx)),
+                )
+                .child(self.render_bottom_chrome(is_maximized, cx))
+                .children(overlay),
+        )
     }
 }

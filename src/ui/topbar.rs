@@ -5,10 +5,13 @@ use gpui::{div, prelude::*, px, rgb, svg, Context, FontWeight, SharedString, Win
 
 impl SpotiflowApp {
     /// Figma `TopBar` (`6:3`, 48px height):
-    /// Custom frameless window controls + `♬ spotiflow` + draggable spacers +
+    /// Custom frameless window controls + `♬ spotiflow` + draggable empty spaces +
     /// centered `QuickSearchCommand` (`/` & `:`) + `DevicePill` + `ThemeBurgerButton` + `SettingsButton`.
-    pub fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_topbar(&self, is_maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        // Reserve 6px along top/left/right edges when windowed so Win32 resize handles
+        // (`HTTOP`, `HTLEFT`, `HTRIGHT`, `HTTOPLEFT`, `HTTOPRIGHT`) work cleanly.
+        let edge_inset = if is_maximized { px(0.0) } else { px(6.0) };
 
         let (device_text, device_color) = match &self.player_connection {
             ConnectionState::Connected { .. } => {
@@ -41,6 +44,7 @@ impl SpotiflowApp {
             .w_full()
             .child(
                 div()
+                    .relative()
                     .flex()
                     .items_center()
                     .h(px(48.0))
@@ -48,64 +52,82 @@ impl SpotiflowApp {
                     .px(px(16.0))
                     .gap(px(12.0))
                     .bg(theme.surface_chrome)
-                    // Left: Custom Window Controls (Close / Minimize / Maximize) + Brand Logo
+                    // Background caption drag layer across all empty spaces in TopBar
+                    // (supports native Win32 drag, Aero Snap, and double-click maximize/restore)
+                    .child(
+                        div()
+                            .id("topbar-drag-region")
+                            .window_control_area(WindowControlArea::Drag)
+                            .absolute()
+                            .top(edge_inset)
+                            .left(edge_inset)
+                            .right(edge_inset)
+                            .bottom(px(0.0)),
+                    )
+                    // Left: Custom Window Controls (Close / Minimize / Maximize-Restore) + Brand Logo
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(14.0))
+                            .gap(px(11.0))
                             .child(
                                 div()
+                                    .ml(px(-3.0))
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.0))
-                                    // Red = Close window
+                                    .gap(px(1.0))
+                                    // Red = Close window (native Win32 HTCLOSE -> WM_CLOSE)
                                     .child(
                                         div()
                                             .id("win-btn-close")
                                             .window_control_area(WindowControlArea::Close)
-                                            .size(px(12.0))
-                                            .rounded_full()
-                                            .bg(rgb(0xEA6962))
+                                            .occlude()
+                                            .size(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.8))
-                                            .on_click(|_, window, _| {
-                                                window.remove_window();
-                                            }),
+                                            .child(
+                                                div().size(px(12.0)).rounded_full().bg(rgb(0xEA6962)),
+                                            ),
                                     )
-                                    // Yellow = Minimize window
+                                    // Yellow = Minimize window (native Win32 HTMINBUTTON -> SW_MINIMIZE)
                                     .child(
                                         div()
                                             .id("win-btn-min")
                                             .window_control_area(WindowControlArea::Min)
-                                            .size(px(12.0))
-                                            .rounded_full()
-                                            .bg(rgb(0xD8A657))
+                                            .occlude()
+                                            .size(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.8))
-                                            .on_click(|_, window, _| {
-                                                window.minimize_window();
-                                            }),
+                                            .child(
+                                                div().size(px(12.0)).rounded_full().bg(rgb(0xD8A657)),
+                                            ),
                                     )
-                                    // Green = Maximize / Restore (supports Win11 Snap Layouts)
+                                    // Green = Maximize / Restore toggle (native Win32 HTMAXBUTTON:
+                                    // toggles SW_MAXIMIZE <-> SW_NORMAL + Win11 Snap Layouts on hover)
                                     .child(
                                         div()
                                             .id("win-btn-max")
                                             .window_control_area(WindowControlArea::Max)
-                                            .size(px(12.0))
-                                            .rounded_full()
-                                            .bg(rgb(0xA9B665))
+                                            .occlude()
+                                            .size(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.8))
-                                            .on_click(|_, window, _| {
-                                                window.zoom_window();
-                                            }),
+                                            .child(
+                                                div().size(px(12.0)).rounded_full().bg(rgb(0xA9B665)),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .id("brand-logo")
-                                    .window_control_area(WindowControlArea::Drag)
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -128,19 +150,16 @@ impl SpotiflowApp {
                                     ),
                             ),
                     )
-                    // Draggable left spacer (native Win32 caption drag & double-click zoom)
-                    .child(
-                        div()
-                            .id("topbar-drag-left")
-                            .window_control_area(WindowControlArea::Drag)
-                            .flex_1()
-                            .h_full(),
-                    )
-                    // Center: QuickSearchCommand (460×32)
+                    // Left flexible spacer (empty space drags via `topbar-drag-region`)
+                    .child(div().flex_1().min_w(px(8.0)))
+                    // Center: QuickSearchCommand (460×32, shrinks gracefully on compact windows)
                     .child(
                         div()
                             .id("topbar-quick-search")
+                            .occlude()
                             .w(px(460.0))
+                            .min_w(px(180.0))
+                            .flex_shrink()
                             .h(px(32.0))
                             .pl(px(12.0))
                             .pr(px(10.0))
@@ -156,7 +175,8 @@ impl SpotiflowApp {
                             .items_center()
                             .gap(px(10.0))
                             .cursor_text()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_handle.focus(window);
                                 this.open_search_focus(cx);
                             }))
                             .child(
@@ -185,21 +205,16 @@ impl SpotiflowApp {
                                 div()
                                     .id("topbar-cmd-badge")
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         cx.stop_propagation();
+                                        this.focus_handle.focus(window);
                                         this.open_command_palette(cx);
                                     }))
                                     .child(chrome_kbd_badge(":", &theme)),
                             ),
                     )
-                    // Draggable right spacer
-                    .child(
-                        div()
-                            .id("topbar-drag-right")
-                            .window_control_area(WindowControlArea::Drag)
-                            .flex_1()
-                            .h_full(),
-                    )
+                    // Right flexible spacer (empty space drags via `topbar-drag-region`)
+                    .child(div().flex_1().min_w(px(8.0)))
                     // Right: DevicePill + ThemeBurgerButton + SettingsButton
                     .child(
                         div()
@@ -209,6 +224,7 @@ impl SpotiflowApp {
                             .child(
                                 div()
                                     .id("topbar-device-pill")
+                                    .occlude()
                                     .px(px(10.0))
                                     .py(px(5.0))
                                     .h(px(28.0))
@@ -221,7 +237,8 @@ impl SpotiflowApp {
                                     .gap(px(6.0))
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(theme.accent_connected))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
                                         if matches!(
                                             this.player_connection,
                                             ConnectionState::Connected { .. }
@@ -249,6 +266,7 @@ impl SpotiflowApp {
                             .child(
                                 div()
                                     .id("topbar-theme-burger")
+                                    .occlude()
                                     .size(px(30.0))
                                     .rounded(px(6.0))
                                     .bg(theme.chrome_elevated)
@@ -263,7 +281,8 @@ impl SpotiflowApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(theme.accent_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
                                         this.overlay = if this.overlay == OverlayKind::ThemeMenu {
                                             OverlayKind::None
                                         } else {
@@ -281,6 +300,7 @@ impl SpotiflowApp {
                             .child(
                                 div()
                                     .id("topbar-settings-btn")
+                                    .occlude()
                                     .size(px(30.0))
                                     .rounded(px(6.0))
                                     .bg(theme.chrome_elevated)
@@ -295,7 +315,8 @@ impl SpotiflowApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(theme.accent_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
                                         this.select_section(NavSection::Settings, cx);
                                     }))
                                     .child(
@@ -307,7 +328,7 @@ impl SpotiflowApp {
                             ),
                     ),
             )
-            // TopDivider (1px subtle or 2px crimson accent on Red Bull Suzuka)
+            // TopDivider (1px subtle or accent border)
             .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
     }
 }

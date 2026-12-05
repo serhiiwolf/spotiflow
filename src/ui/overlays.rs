@@ -95,6 +95,7 @@ impl SpotiflowApp {
 
         div()
             .id("overlay-backdrop-theme")
+            .occlude()
             .absolute()
             .inset_0()
             .on_click(cx.listener(|this, _, _, cx| {
@@ -236,6 +237,7 @@ impl SpotiflowApp {
 
         div()
             .id("overlay-backdrop-cmd")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000078))
