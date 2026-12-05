@@ -1,0 +1,44 @@
+[package]
+name = "spotiflow"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native Spotify desktop client built with Rust and GPUI"
+
+[dependencies]
+# Native GPU-accelerated UI (DirectX 11 + DirectWrite on Windows)
+gpui = "0.2.2"
+
+# Native Spotify audio streaming & Spotify Connect (WASAPI via rodio + SChannel native-tls)
+librespot = "0.8.0"
+
+# Async runtime & Tokio <-> GPUI channels
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+async-channel = "2"
+
+# Lightweight HTTP / Web API client
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+# OAuth 2.0 PKCE helpers & browser launch
+base64 = "0.22"
+rand = "0.8"
+sha2 = "0.10"
+open = "5"
+
+# Local SQLite cache (bundled: no external sqlite3.dll needed)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Config, logging & error handling
+anyhow = "1"
+directories = "6"
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
