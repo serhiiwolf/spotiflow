@@ -2,41 +2,62 @@ use crate::bridge::CoreBridge;
 use crate::models::{
     ConnectionState, CoreEvent, NavSection, PlaybackSnapshot, Playlist, Track, UiCommand,
 };
-use crate::ui::theme::Theme;
+use crate::ui::components::UI_FONT;
+use crate::ui::image_cache::BoundedLruImageCache;
+use crate::ui::theme::{load_saved_theme, save_theme_pref, ThemeKind, ThemePalette};
 use gpui::{
-    div, prelude::*, px, AsyncApp, Context, FocusHandle, KeyDownEvent, MouseButton, Render,
-    UniformListScrollHandle, WeakEntity, Window,
+    div, image_cache, prelude::*, px, AsyncApp, Context, Entity, FocusHandle, KeyDownEvent,
+    MouseButton, Render, ScrollStrategy, UniformListScrollHandle, WeakEntity, Window,
 };
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveInput {
-    None,
+pub enum InputMode {
+    Normal,
     Search,
-    QuickUri,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    None,
+    ThemeMenu,
+    CommandPalette,
 }
 
 pub struct SpotiflowApp {
     pub bridge: CoreBridge,
     pub focus_handle: FocusHandle,
+    pub theme_kind: ThemeKind,
+    pub ui_prefs_path: PathBuf,
     pub active_section: NavSection,
+    pub overlay: OverlayKind,
+    pub input_mode: InputMode,
     pub player_connection: ConnectionState,
     pub web_api_user: Option<String>,
     pub has_client_id: bool,
     pub playback: PlaybackSnapshot,
     pub liked_songs: Vec<Track>,
     pub liked_total: usize,
+    pub liked_uris: HashSet<String>,
     pub recent_tracks: Vec<Track>,
+    pub top_tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub active_playlist_tracks: Vec<Track>,
     pub active_playlist_total: usize,
     pub is_loading_collection: bool,
     pub search_results: Vec<Track>,
-    pub active_input: ActiveInput,
     pub search_query: String,
-    pub quick_uri_input: String,
+    pub command_input: String,
+    pub last_command_hint: String,
+    pub selected_row: Option<usize>,
     pub status_banner: Option<(String, bool)>,
     pub track_list_scroll: UniformListScrollHandle,
     pub playlist_scroll: UniformListScrollHandle,
+    pub cover_paths: HashMap<String, Arc<Path>>,
+    pub requested_covers: HashSet<String>,
+    pub cover_image_cache: Entity<BoundedLruImageCache>,
     pub device_name: String,
 }
 
@@ -44,14 +65,16 @@ impl SpotiflowApp {
     pub fn new(
         bridge: CoreBridge,
         device_name: String,
+        ui_prefs_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+        let theme_kind = load_saved_theme(&ui_prefs_path);
+        let cover_image_cache = BoundedLruImageCache::new(128, cx);
 
         let event_rx = bridge.events();
-        // Event-driven subscription: wakes GPUI only when Core emits an event (0% idle CPU)
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(event) = event_rx.recv().await {
                 let alive = this
@@ -69,34 +92,74 @@ impl SpotiflowApp {
         Self {
             bridge,
             focus_handle,
-            active_section: NavSection::Home,
+            theme_kind,
+            ui_prefs_path,
+            active_section: NavSection::LikedSongs,
+            overlay: OverlayKind::None,
+            input_mode: InputMode::Normal,
             player_connection: ConnectionState::Disconnected,
             web_api_user: None,
             has_client_id: false,
             playback: PlaybackSnapshot::default(),
             liked_songs: Vec::new(),
             liked_total: 0,
+            liked_uris: HashSet::new(),
             recent_tracks: Vec::new(),
+            top_tracks: Vec::new(),
             playlists: Vec::new(),
             active_playlist_tracks: Vec::new(),
             active_playlist_total: 0,
-            is_loading_collection: false,
+            is_loading_collection: true,
             search_results: Vec::new(),
-            active_input: ActiveInput::None,
             search_query: String::new(),
-            quick_uri_input: String::new(),
+            command_input: String::new(),
+            last_command_hint: "pl synthwave".to_string(),
+            selected_row: Some(0),
             status_banner: None,
             track_list_scroll: UniformListScrollHandle::new(),
             playlist_scroll: UniformListScrollHandle::new(),
+            cover_paths: HashMap::new(),
+            requested_covers: HashSet::new(),
+            cover_image_cache,
             device_name,
         }
+    }
+
+    pub fn theme(&self) -> ThemePalette {
+        self.theme_kind.palette()
+    }
+
+    pub fn set_theme(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
+        self.theme_kind = kind;
+        save_theme_pref(&self.ui_prefs_path, kind);
+        self.last_command_hint = format!("theme {}", kind.slug());
+        self.status_banner = None;
+        cx.notify();
+    }
+
+    pub fn open_search_focus(&mut self, cx: &mut Context<Self>) {
+        self.overlay = OverlayKind::None;
+        self.active_section = NavSection::Search;
+        self.input_mode = InputMode::Search;
+        cx.notify();
+    }
+
+    pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.input_mode = InputMode::Normal;
+        self.overlay = OverlayKind::CommandPalette;
+        self.command_input.clear();
+        cx.notify();
+    }
+
+    pub fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        self.overlay = OverlayKind::None;
+        self.input_mode = InputMode::Normal;
+        cx.notify();
     }
 
     fn handle_core_event(&mut self, event: CoreEvent, cx: &mut Context<Self>) {
         match event {
             CoreEvent::PlayerConnectionChanged(state) => {
-                // If user is currently viewing an empty restricted playlist and player just connected,
-                // automatically reload playlist tracks via librespot!
                 let newly_connected = matches!(state, ConnectionState::Connected { .. })
                     && !matches!(self.player_connection, ConnectionState::Connected { .. });
                 self.player_connection = state;
@@ -114,6 +177,10 @@ impl SpotiflowApp {
             }
             CoreEvent::WebApiAuthRequired { has_client_id } => {
                 self.has_client_id = has_client_id;
+                self.is_loading_collection = false;
+                if !has_client_id {
+                    self.active_section = NavSection::Settings;
+                }
             }
             CoreEvent::StatusMessage(msg) => {
                 self.status_banner = Some((msg, false));
@@ -123,6 +190,18 @@ impl SpotiflowApp {
                 self.status_banner = Some((err, true));
             }
             CoreEvent::PlaybackUpdated(snapshot) => {
+                if let Some(url) = snapshot
+                    .current_track
+                    .as_ref()
+                    .and_then(|t| t.cover_url.as_ref())
+                {
+                    if !self.cover_paths.contains_key(url)
+                        && self.requested_covers.insert(url.clone())
+                    {
+                        self.bridge
+                            .send(UiCommand::PrefetchCovers(vec![url.clone()]));
+                    }
+                }
                 self.playback = snapshot;
             }
             CoreEvent::PositionTick {
@@ -135,6 +214,7 @@ impl SpotiflowApp {
                 }
             }
             CoreEvent::LikedSongsLoaded { tracks, total } => {
+                self.liked_uris = tracks.iter().map(|t| t.uri.clone()).collect();
                 self.liked_total = total.max(tracks.len());
                 self.liked_songs = tracks;
                 if matches!(self.active_section, NavSection::LikedSongs) {
@@ -142,6 +222,9 @@ impl SpotiflowApp {
                 }
             }
             CoreEvent::LikedSongsAppended { tracks, total } => {
+                for t in &tracks {
+                    self.liked_uris.insert(t.uri.clone());
+                }
                 self.liked_songs.extend(tracks);
                 self.liked_total = total.max(self.liked_songs.len());
                 if matches!(self.active_section, NavSection::LikedSongs) {
@@ -154,8 +237,22 @@ impl SpotiflowApp {
                     self.is_loading_collection = false;
                 }
             }
+            CoreEvent::TopTracksLoaded(tracks) => {
+                self.top_tracks = tracks;
+                if matches!(self.active_section, NavSection::TopTracks) {
+                    self.is_loading_collection = false;
+                }
+            }
             CoreEvent::PlaylistsLoaded(playlists) => {
+                let first_pl = playlists.first().map(|p| (p.id.clone(), p.name.clone()));
                 self.playlists = playlists;
+                // Auto-open first playlist if user hasn't loaded liked songs yet and is on PlaylistsOverview
+                if self.active_section == NavSection::PlaylistsOverview {
+                    if let Some((id, name)) = first_pl {
+                        self.select_section(NavSection::Playlist { id, name }, cx);
+                        return;
+                    }
+                }
             }
             CoreEvent::PlaylistTracksLoaded {
                 playlist_id,
@@ -192,6 +289,32 @@ impl SpotiflowApp {
                     self.is_loading_collection = false;
                 }
             }
+            CoreEvent::SimilarTracksReady { seed_name, tracks } => {
+                let added = tracks.len();
+                self.playback.queue.extend(tracks.clone());
+                self.bridge.send(UiCommand::PlayTracks {
+                    tracks,
+                    start_index: 0,
+                    context_uri: None,
+                    shuffle: false,
+                });
+                self.status_banner = Some((
+                    format!("Started radio ({added} similar tracks to '{seed_name}')"),
+                    false,
+                ));
+            }
+            CoreEvent::TrackLikeUpdated { uri, liked } => {
+                if liked {
+                    self.liked_uris.insert(uri);
+                } else {
+                    self.liked_uris.remove(&uri);
+                }
+            }
+            CoreEvent::CoversCached(entries) => {
+                for (url, path) in entries {
+                    self.cover_paths.insert(url, Arc::from(path.as_path()));
+                }
+            }
         }
         cx.notify();
     }
@@ -200,9 +323,11 @@ impl SpotiflowApp {
         match &self.active_section {
             NavSection::LikedSongs => &self.liked_songs,
             NavSection::Recent => &self.recent_tracks,
+            NavSection::TopTracks => &self.top_tracks,
+            NavSection::Queue => &self.playback.queue,
             NavSection::Playlist { .. } => &self.active_playlist_tracks,
             NavSection::Search => &self.search_results,
-            NavSection::Home => &[],
+            NavSection::PlaylistsOverview | NavSection::Settings => &[],
         }
     }
 
@@ -217,16 +342,19 @@ impl SpotiflowApp {
     }
 
     pub fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
-        self.active_input = match section {
-            NavSection::Search => ActiveInput::Search,
-            _ => ActiveInput::None,
+        self.overlay = OverlayKind::None;
+        self.input_mode = match section {
+            NavSection::Search => InputMode::Search,
+            _ => InputMode::Normal,
         };
-        // Reset scroll when switching to a different collection
         if self.active_section != section {
             self.track_list_scroll = UniformListScrollHandle::new();
+            self.selected_row = Some(0);
         }
+
         match &section {
             NavSection::LikedSongs => {
+                self.last_command_hint = "liked".to_string();
                 if self.liked_songs.is_empty() {
                     self.is_loading_collection = true;
                     self.bridge.send(UiCommand::LoadLikedSongs);
@@ -235,16 +363,36 @@ impl SpotiflowApp {
                 }
             }
             NavSection::Recent => {
+                self.last_command_hint = "recent".to_string();
                 self.is_loading_collection = self.recent_tracks.is_empty();
                 self.bridge.send(UiCommand::LoadRecentTracks);
             }
-            NavSection::Playlist { id, .. } => {
+            NavSection::TopTracks => {
+                self.last_command_hint = "top".to_string();
+                self.is_loading_collection = self.top_tracks.is_empty();
+                self.bridge.send(UiCommand::LoadTopTracks);
+            }
+            NavSection::Queue => {
+                self.last_command_hint = "queue".to_string();
+                self.is_loading_collection = false;
+            }
+            NavSection::Playlist { id, name } => {
+                self.last_command_hint = format!("pl {}", name.to_lowercase());
                 self.active_playlist_tracks.clear();
                 self.active_playlist_total = 0;
                 self.is_loading_collection = true;
                 self.bridge.send(UiCommand::LoadPlaylistTracks(id.clone()));
             }
-            _ => {
+            NavSection::PlaylistsOverview => {
+                self.last_command_hint = "playlist".to_string();
+                self.is_loading_collection = false;
+            }
+            NavSection::Search => {
+                self.last_command_hint = "search".to_string();
+                self.is_loading_collection = false;
+            }
+            NavSection::Settings => {
+                self.last_command_hint = "settings".to_string();
                 self.is_loading_collection = false;
             }
         }
@@ -252,39 +400,21 @@ impl SpotiflowApp {
         cx.notify();
     }
 
-    pub fn reload_current_collection(&mut self, cx: &mut Context<Self>) {
-        match &self.active_section {
-            NavSection::LikedSongs => {
-                self.is_loading_collection = true;
-                self.bridge.send(UiCommand::LoadLikedSongs);
-            }
-            NavSection::Recent => {
-                self.is_loading_collection = true;
-                self.bridge.send(UiCommand::LoadRecentTracks);
-            }
-            NavSection::Playlist { id, .. } => {
-                self.is_loading_collection = true;
-                self.bridge.send(UiCommand::LoadPlaylistTracks(id.clone()));
-            }
-            _ => {}
-        }
-        cx.notify();
-    }
-
-    pub fn activate_visible_row(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn activate_visible_row(&mut self, index: usize, shuffle: bool, cx: &mut Context<Self>) {
         let tracks = self.visible_tracks();
-        if index >= tracks.len() {
+        if tracks.is_empty() {
             return;
         }
+        let ix = index.min(tracks.len() - 1);
 
-        // If user clicked a playlist result from `-p` search, open that playlist directly!
         if matches!(self.active_section, NavSection::Search)
-            && tracks[index].uri.starts_with("spotify:playlist:")
+            && tracks[ix].uri.starts_with("spotify:playlist:")
         {
-            let id = tracks[index].id.clone();
-            let name = tracks[index]
+            let id = tracks[ix].id.clone();
+            let name = tracks[ix]
                 .name
                 .trim_start_matches("▶ Плейліст: ")
+                .trim_start_matches("▶ Playlist: ")
                 .to_string();
             self.select_section(NavSection::Playlist { id, name }, cx);
             return;
@@ -297,154 +427,440 @@ impl SpotiflowApp {
 
         self.bridge.send(UiCommand::PlayTracks {
             tracks: tracks.to_vec(),
-            start_index: index,
+            start_index: ix,
             context_uri,
+            shuffle,
         });
+    }
+
+    pub fn toggle_like_uri(&mut self, uri: &str, cx: &mut Context<Self>) {
+        let save = !self.liked_uris.contains(uri);
+        if save {
+            self.liked_uris.insert(uri.to_string());
+        } else {
+            self.liked_uris.remove(uri);
+        }
+        self.bridge.send(UiCommand::ToggleLikeTrack {
+            uri: uri.to_string(),
+            save,
+        });
+        cx.notify();
+    }
+
+    pub fn trigger_radio_similar(&mut self, count: usize, cx: &mut Context<Self>) {
+        let seed = self
+            .selected_row
+            .and_then(|ix| self.visible_tracks().get(ix).cloned())
+            .or_else(|| self.playback.current_track.clone())
+            .or_else(|| self.visible_tracks().first().cloned());
+
+        if let Some(track) = seed {
+            self.last_command_hint = format!("similar {count}");
+            self.status_banner = Some((
+                format!("Finding {count} tracks similar to '{}'...", track.name),
+                false,
+            ));
+            self.bridge.send(UiCommand::QueueSimilar { seed: track, count });
+            cx.notify();
+        }
     }
 
     pub fn submit_search(&mut self, cx: &mut Context<Self>) {
         let q = self.search_query.trim().to_string();
         if !q.is_empty() {
+            self.last_command_hint = format!("search {q}");
             self.is_loading_collection = true;
             self.track_list_scroll = UniformListScrollHandle::new();
+            self.selected_row = Some(0);
             self.bridge.send(UiCommand::Search(q));
             cx.notify();
         }
     }
 
-    pub fn submit_quick_uri(&mut self) {
-        let uri = self.quick_uri_input.trim().to_string();
-        if !uri.is_empty() {
-            self.bridge.send(UiCommand::PlayUri(uri));
+    fn execute_colon_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.command_input.trim().trim_start_matches(':').trim().to_string();
+        self.overlay = OverlayKind::None;
+        if raw.is_empty() {
+            cx.notify();
+            return;
         }
+        self.last_command_hint = raw.clone();
+
+        let (cmd, rest) = match raw.split_once(char::is_whitespace) {
+            Some((a, b)) => (a.to_ascii_lowercase(), b.trim().to_string()),
+            None => (raw.to_ascii_lowercase(), String::new()),
+        };
+
+        match cmd.as_str() {
+            "theme" | "colorscheme" => {
+                if let Some(kind) = ThemeKind::from_name(&rest) {
+                    self.set_theme(kind, cx);
+                } else {
+                    self.status_banner = Some((
+                        "Themes: gruvbox-dark, gruvbox-light, redbull-suzuka".to_string(),
+                        true,
+                    ));
+                }
+            }
+            "pl" | "playlist" | "playlists" => {
+                if rest.is_empty() {
+                    self.select_section(NavSection::PlaylistsOverview, cx);
+                } else {
+                    let needle = rest.to_lowercase();
+                    if let Some(p) = self
+                        .playlists
+                        .iter()
+                        .find(|p| p.name.to_lowercase().contains(&needle))
+                        .cloned()
+                    {
+                        self.select_section(
+                            NavSection::Playlist {
+                                id: p.id,
+                                name: p.name,
+                            },
+                            cx,
+                        );
+                    } else {
+                        self.status_banner = Some((format!("Playlist '{rest}' not found"), true));
+                    }
+                }
+            }
+            "liked" | "fav" => self.select_section(NavSection::LikedSongs, cx),
+            "recent" => self.select_section(NavSection::Recent, cx),
+            "top" => self.select_section(NavSection::TopTracks, cx),
+            "q" | "queue" => self.select_section(NavSection::Queue, cx),
+            "settings" | "config" => self.select_section(NavSection::Settings, cx),
+            "s" | "search" => {
+                self.active_section = NavSection::Search;
+                if rest.is_empty() {
+                    self.input_mode = InputMode::Search;
+                } else {
+                    self.search_query = rest;
+                    self.input_mode = InputMode::Normal;
+                    self.submit_search(cx);
+                }
+            }
+            "similar" | "radio" => {
+                let n = rest.parse::<usize>().unwrap_or(5).clamp(1, 20);
+                self.trigger_radio_similar(n, cx);
+            }
+            "v" | "vol" | "volume" => {
+                if let Some(delta) = rest.strip_prefix('+') {
+                    if let Ok(d) = delta.parse::<f32>() {
+                        let next = (self.playback.volume + d / 100.0).clamp(0.0, 1.0);
+                        self.playback.volume = next;
+                        self.bridge.send(UiCommand::SetVolume(next));
+                    }
+                } else if let Some(delta) = rest.strip_prefix('-') {
+                    if let Ok(d) = delta.parse::<f32>() {
+                        let next = (self.playback.volume - d / 100.0).clamp(0.0, 1.0);
+                        self.playback.volume = next;
+                        self.bridge.send(UiCommand::SetVolume(next));
+                    }
+                } else if let Ok(pct) = rest.parse::<f32>() {
+                    let next = (pct / 100.0).clamp(0.0, 1.0);
+                    self.playback.volume = next;
+                    self.bridge.send(UiCommand::SetVolume(next));
+                }
+            }
+            "player" | "cmdplayer" => match rest.as_str() {
+                "stop" => self.bridge.send(UiCommand::StopPlayer),
+                _ => self.bridge.send(UiCommand::ConnectPlayer),
+            },
+            "play" | "pause" => self.bridge.send(UiCommand::TogglePlayPause),
+            "n" | "next" => self.bridge.send(UiCommand::NextTrack),
+            "prev" | "previous" => self.bridge.send(UiCommand::PrevTrack),
+            "shuffle" => {
+                let next = !self.playback.shuffle;
+                self.playback.shuffle = next;
+                self.bridge.send(UiCommand::SetShuffle(next));
+            }
+            "repeat" => {
+                let next = self.playback.repeat_mode.next();
+                self.playback.repeat_mode = next;
+                self.bridge.send(UiCommand::SetRepeat(next));
+            }
+            "uri" => {
+                if !rest.is_empty() {
+                    self.bridge.send(UiCommand::PlayUri(rest));
+                }
+            }
+            "quit" | "exit" => {
+                self.bridge.send(UiCommand::Shutdown);
+                window.remove_window();
+            }
+            _ => {
+                self.status_banner = Some((format!("Unknown command :{cmd}"), true));
+            }
+        }
+        cx.notify();
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
 
-        // Global shortcuts that work anywhere
+        if ctrl && key.eq_ignore_ascii_case("q") {
+            self.bridge.send(UiCommand::Shutdown);
+            window.remove_window();
+            return;
+        }
         if ctrl && key.eq_ignore_ascii_case("k") {
-            self.active_section = NavSection::Search;
-            self.active_input = ActiveInput::Search;
-            cx.notify();
+            self.open_search_focus(cx);
             return;
         }
 
-        if self.active_input != ActiveInput::None {
+        // 1. Command Palette mode
+        if self.overlay == OverlayKind::CommandPalette {
             if key == "escape" {
-                self.active_input = ActiveInput::None;
-                cx.notify();
+                self.close_overlays(cx);
                 return;
             }
             if key == "enter" {
-                match self.active_input {
-                    ActiveInput::Search => self.submit_search(cx),
-                    ActiveInput::QuickUri => {
-                        self.submit_quick_uri();
-                        cx.notify();
-                    }
-                    ActiveInput::None => {}
-                }
+                self.execute_colon_command(window, cx);
                 return;
             }
-
-            let target_buf = match self.active_input {
-                ActiveInput::Search => &mut self.search_query,
-                ActiveInput::QuickUri => &mut self.quick_uri_input,
-                ActiveInput::None => unreachable!(),
-            };
-
             if key == "backspace" {
-                target_buf.pop();
+                self.command_input.pop();
                 cx.notify();
                 return;
             }
             if ctrl && key.eq_ignore_ascii_case("v") {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let clean = text.replace(['\r', '\n'], "");
-                    target_buf.push_str(&clean);
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.command_input.push_str(&text.replace(['\r', '\n'], ""));
                     cx.notify();
                 }
-                return;
-            }
-            if ctrl && key.eq_ignore_ascii_case("u") {
-                target_buf.clear();
-                cx.notify();
                 return;
             }
             if !ctrl && !event.keystroke.modifiers.alt {
                 if let Some(ch) = &event.keystroke.key_char {
                     if !ch.chars().any(|c| c.is_control()) {
-                        target_buf.push_str(ch);
+                        self.command_input.push_str(ch);
                         cx.notify();
                     }
                 } else if key == "space" {
-                    target_buf.push(' ');
+                    self.command_input.push(' ');
                     cx.notify();
                 }
             }
             return;
         }
 
-        // Player shortcuts when no input field is focused
+        // 2. Search input mode
+        if self.input_mode == InputMode::Search {
+            if key == "escape" {
+                self.input_mode = InputMode::Normal;
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                self.input_mode = InputMode::Normal;
+                self.submit_search(cx);
+                return;
+            }
+            if key == "backspace" {
+                self.search_query.pop();
+                cx.notify();
+                return;
+            }
+            if ctrl && key.eq_ignore_ascii_case("v") {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.search_query.push_str(&text.replace(['\r', '\n'], ""));
+                    cx.notify();
+                }
+                return;
+            }
+            if !ctrl && !event.keystroke.modifiers.alt {
+                if let Some(ch) = &event.keystroke.key_char {
+                    if ch == ":" && self.search_query.is_empty() {
+                        self.open_command_palette(cx);
+                        return;
+                    }
+                    if !ch.chars().any(|c| c.is_control()) {
+                        self.search_query.push_str(ch);
+                        cx.notify();
+                    }
+                } else if key == "space" {
+                    self.search_query.push(' ');
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        // Close theme burger menu on Esc
+        if key == "escape" && self.overlay != OverlayKind::None {
+            self.overlay = OverlayKind::None;
+            cx.notify();
+            return;
+        }
+
+        // 3. NORMAL TUI-hybrid mode (`SpotitUI` + Figma shortcuts)
+        if let Some(ch) = &event.keystroke.key_char {
+            match ch.as_str() {
+                ":" => {
+                    self.open_command_palette(cx);
+                    return;
+                }
+                "/" => {
+                    self.open_search_focus(cx);
+                    return;
+                }
+                "1" => {
+                    self.select_section(NavSection::LikedSongs, cx);
+                    return;
+                }
+                "2" => {
+                    if let Some(first) = self.playlists.first().cloned() {
+                        self.select_section(
+                            NavSection::Playlist {
+                                id: first.id,
+                                name: first.name,
+                            },
+                            cx,
+                        );
+                    } else {
+                        self.select_section(NavSection::PlaylistsOverview, cx);
+                    }
+                    return;
+                }
+                "3" => {
+                    self.select_section(NavSection::Search, cx);
+                    return;
+                }
+                "4" => {
+                    self.select_section(NavSection::Recent, cx);
+                    return;
+                }
+                "5" => {
+                    self.select_section(NavSection::TopTracks, cx);
+                    return;
+                }
+                "6" => {
+                    self.select_section(NavSection::Queue, cx);
+                    return;
+                }
+                "j" => {
+                    self.move_cursor(1, cx);
+                    return;
+                }
+                "k" => {
+                    self.move_cursor(-1, cx);
+                    return;
+                }
+                "s" => {
+                    let next = !self.playback.shuffle;
+                    self.playback.shuffle = next;
+                    self.bridge.send(UiCommand::SetShuffle(next));
+                    cx.notify();
+                    return;
+                }
+                "r" => {
+                    let next = self.playback.repeat_mode.next();
+                    self.playback.repeat_mode = next;
+                    self.bridge.send(UiCommand::SetRepeat(next));
+                    cx.notify();
+                    return;
+                }
+                "R" => {
+                    self.trigger_radio_similar(5, cx);
+                    return;
+                }
+                "n" | ">" => {
+                    self.bridge.send(UiCommand::NextTrack);
+                    return;
+                }
+                "p" | "<" => {
+                    self.bridge.send(UiCommand::PrevTrack);
+                    return;
+                }
+                "+" | "=" => {
+                    let next = (self.playback.volume + 0.05).min(1.0);
+                    self.playback.volume = next;
+                    self.bridge.send(UiCommand::SetVolume(next));
+                    cx.notify();
+                    return;
+                }
+                "-" => {
+                    let next = (self.playback.volume - 0.05).max(0.0);
+                    self.playback.volume = next;
+                    self.bridge.send(UiCommand::SetVolume(next));
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key {
             "space" => self.bridge.send(UiCommand::TogglePlayPause),
-            "/" => {
-                self.active_section = NavSection::Search;
-                self.active_input = ActiveInput::Search;
-                cx.notify();
-            }
-            "right" if ctrl => self.bridge.send(UiCommand::NextTrack),
-            "left" if ctrl => self.bridge.send(UiCommand::PrevTrack),
-            "up" if ctrl => {
-                let next = (self.playback.volume + 0.05).min(1.0);
-                self.playback.volume = next;
-                self.bridge.send(UiCommand::SetVolume(next));
-                cx.notify();
-            }
-            "down" if ctrl => {
-                let next = (self.playback.volume - 0.05).max(0.0);
-                self.playback.volume = next;
-                self.bridge.send(UiCommand::SetVolume(next));
-                cx.notify();
+            "down" => self.move_cursor(1, cx),
+            "up" => self.move_cursor(-1, cx),
+            "enter" => {
+                if let Some(ix) = self.selected_row {
+                    self.activate_visible_row(ix, false, cx);
+                }
             }
             _ => {}
         }
+    }
+
+    fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.visible_tracks().len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.selected_row.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+        self.selected_row = Some(next);
+        self.track_list_scroll
+            .scroll_to_item(next, ScrollStrategy::Center);
+        cx.notify();
     }
 }
 
 impl Render for SpotiflowApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
+        let theme = self.theme();
+        let overlay = self.render_overlay(cx);
 
-        div()
-            .id("spotiflow-root")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                focus_handle.focus(window);
-            })
-            .flex()
-            .flex_col()
+        image_cache(self.cover_image_cache.clone())
             .size_full()
-            .bg(Theme::bg_base())
-            .text_color(Theme::text_primary())
             .child(
-                // Top workspace: Sidebar + Main Content
                 div()
+                    .id("spotiflow-root")
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(Self::handle_key_down))
+                    .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                        focus_handle.focus(window);
+                    })
+                    .relative()
                     .flex()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .child(self.render_sidebar(cx))
-                    .child(self.render_content(cx)),
+                    .flex_col()
+                    .size_full()
+                    .font_family(UI_FONT)
+                    .bg(theme.surface_canvas)
+                    .text_color(theme.text_primary)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .child(self.render_topbar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .child(self.render_sidebar(cx))
+                            .child(self.render_content(cx)),
+                    )
+                    .child(self.render_bottom_chrome(cx))
+                    .children(overlay),
             )
-            .child(self.render_player_bar(cx))
     }
 }

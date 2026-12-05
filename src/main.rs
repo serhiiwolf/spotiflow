@@ -11,6 +11,7 @@ use crate::bridge::CoreBridge;
 use crate::config::AppConfig;
 use crate::models::UiCommand;
 use crate::ui::app::SpotiflowApp;
+use crate::ui::assets::SpotiflowAssets;
 use gpui::{
     px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
 };
@@ -23,36 +24,42 @@ fn main() {
 
     let config = AppConfig::load().expect("Failed to initialize Spotiflow configuration");
     let device_name = config.device_name.clone();
+    let ui_prefs_path = config.ui_prefs_path();
     let bridge = CoreBridge::spawn(config);
     let shutdown_bridge = bridge.clone();
 
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(move |cx| {
-            if cx.windows().is_empty() {
-                shutdown_bridge.send(UiCommand::Shutdown);
-                cx.quit();
-            }
-        })
-        .detach();
+    Application::new()
+        .with_assets(SpotiflowAssets::new())
+        .run(move |cx: &mut App| {
+            cx.on_window_closed(move |cx| {
+                if cx.windows().is_empty() {
+                    shutdown_bridge.send(UiCommand::Shutdown);
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        let bounds = Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(860.0), px(560.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Spotiflow".into()),
+            let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.0), px(620.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Spotiflow".into()),
+                    // Hides system titlebar on Windows while keeping Aero Snap, taskbar title & resize frame!
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            };
 
-        let ui_bridge = bridge.clone();
-        let ui_device_name = device_name.clone();
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| SpotiflowApp::new(ui_bridge, ui_device_name, window, cx))
-        })
-        .expect("Failed to open Spotiflow window");
+            let ui_bridge = bridge.clone();
+            let ui_device_name = device_name.clone();
+            let prefs = ui_prefs_path.clone();
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| SpotiflowApp::new(ui_bridge, ui_device_name, prefs, window, cx))
+            })
+            .expect("Failed to open Spotiflow window");
 
-        cx.activate(true);
-    });
+            cx.activate(true);
+        });
 }

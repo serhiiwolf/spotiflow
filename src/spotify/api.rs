@@ -118,9 +118,11 @@ impl SpotifyWebApi {
                         .and_then(|o| o.display_name)
                         .unwrap_or_else(|| "Spotify".to_string()),
                     track_count,
-                    cover_url: p
-                        .images
-                        .and_then(|imgs| imgs.into_iter().next().map(|i| i.url)),
+                    cover_url: p.images.and_then(|imgs| {
+                        imgs.get(1)
+                            .or_else(|| imgs.first())
+                            .map(|i| i.url.clone())
+                    }),
                 });
             }
 
@@ -128,6 +130,69 @@ impl SpotifyWebApi {
             let total = page.total.unwrap_or(offset);
             if page.next.is_none() || offset >= total {
                 break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn top_tracks(&self, limit: usize) -> Result<Vec<Track>> {
+        let page_size = limit.clamp(1, 50);
+        let path = format!("/me/top/tracks?limit={page_size}");
+        let (status, body) = self.get_raw(&path).await?;
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Для Top Tracks натисніть «Re-authorize Spotify» у Settings (⚙), щоб додати дозвіл user-top-read."
+            ));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("Spotify API HTTP {status}: {body}"));
+        }
+        let page: Paging<ApiTrack> = serde_json::from_str(&body)?;
+        Ok(page.items.into_iter().filter_map(ApiTrack::into_track).collect())
+    }
+
+    /// Save or remove a track in Liked Songs using Spotify's unified 2026 `/me/library` endpoint.
+    pub async fn set_track_liked(&self, track_uri: &str, save: bool) -> Result<()> {
+        let encoded = url::form_urlencoded::byte_serialize(track_uri.as_bytes()).collect::<String>();
+        let url = format!("{API_BASE}/me/library?uris={encoded}");
+        let req = if save {
+            self.http.put(&url)
+        } else {
+            self.http.delete(&url)
+        };
+        let resp = req.bearer_auth(&self.access_token).send().await?;
+        if resp.status() == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Натисніть «Re-authorize Spotify» у Settings (⚙), щоб додати дозвіл user-library-modify."
+            ));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Library update failed ({status}): {text}"));
+        }
+        Ok(())
+    }
+
+    /// Fetch similar tracks by the primary artist (SpotitUI `:similar` / `R` radio helper).
+    pub async fn similar_tracks(&self, seed: &Track, count: usize) -> Result<Vec<Track>> {
+        let primary_artist = seed
+            .artists
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&seed.name);
+        let q = format!("-a \"{primary_artist}\"");
+        let candidates = self.search(&q).await?;
+        let seed_lower = seed.name.to_lowercase();
+        let mut out = Vec::new();
+        for t in candidates {
+            if t.uri != seed.uri && t.name.to_lowercase() != seed_lower {
+                out.push(t);
+                if out.len() >= count {
+                    break;
+                }
             }
         }
         Ok(out)

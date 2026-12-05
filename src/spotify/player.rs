@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::models::{ConnectionState, CoreEvent, PlaybackSnapshot, Track};
+use crate::models::{ConnectionState, CoreEvent, PlaybackSnapshot, RepeatMode, Track};
 use anyhow::{anyhow, Result};
 use async_channel::Sender;
 use librespot::{
@@ -194,6 +194,22 @@ impl NativePlayer {
                         snap.volume = (volume as f32 / u16::MAX as f32).clamp(0.0, 1.0);
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
+                    PlayerEvent::ShuffleChanged { shuffle } => {
+                        let mut snap = state_clone.lock().await;
+                        snap.shuffle = shuffle;
+                        let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
+                    }
+                    PlayerEvent::RepeatChanged { context, track } => {
+                        let mut snap = state_clone.lock().await;
+                        snap.repeat_mode = if track {
+                            RepeatMode::Track
+                        } else if context {
+                            RepeatMode::Context
+                        } else {
+                            RepeatMode::Off
+                        };
+                        let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
+                    }
                     _ => {}
                 }
             }
@@ -229,6 +245,7 @@ impl NativePlayer {
         tracks: Vec<Track>,
         start_index: usize,
         context_uri: Option<String>,
+        shuffle: bool,
     ) -> Result<()> {
         if tracks.is_empty() {
             return Ok(());
@@ -248,6 +265,7 @@ impl NativePlayer {
             let mut snap = self.state.lock().await;
             snap.queue = tracks.clone();
             snap.queue_index = Some(idx);
+            snap.shuffle = shuffle;
         }
 
         let _ = self.spirc.activate();
@@ -255,17 +273,25 @@ impl NativePlayer {
         // If playing inside a playlist context, load the native Spotify playlist context
         // starting at the selected track URI so full queue & shuffle work seamlessly.
         if let Some(ctx) = context_uri {
+            let playing_track = if shuffle {
+                None
+            } else {
+                Some(PlayingTrack::Uri(selected_uri))
+            };
             let req = LoadRequest::from_context_uri(
                 ctx,
                 LoadRequestOptions {
                     start_playing: true,
-                    playing_track: Some(PlayingTrack::Uri(selected_uri)),
+                    playing_track,
                     ..Default::default()
                 },
             );
             self.spirc
                 .load(req)
                 .map_err(|e| anyhow!("Failed to load playlist context into player: {e}"))?;
+            if shuffle {
+                let _ = self.spirc.shuffle(true);
+            }
             let _ = self.spirc.play();
             return Ok(());
         }
@@ -288,8 +314,48 @@ impl NativePlayer {
         self.spirc
             .load(req)
             .map_err(|e| anyhow!("Failed to load tracks into player: {e}"))?;
+        if shuffle {
+            let _ = self.spirc.shuffle(true);
+        }
         let _ = self.spirc.play();
         Ok(())
+    }
+
+    pub async fn set_shuffle(&self, shuffle: bool) -> Result<()> {
+        {
+            let mut snap = self.state.lock().await;
+            snap.shuffle = shuffle;
+        }
+        self.spirc
+            .shuffle(shuffle)
+            .map_err(|e| anyhow!("shuffle failed: {e}"))
+    }
+
+    pub async fn set_repeat(&self, mode: RepeatMode) -> Result<()> {
+        {
+            let mut snap = self.state.lock().await;
+            snap.repeat_mode = mode;
+        }
+        match mode {
+            RepeatMode::Off => {
+                let _ = self.spirc.repeat_track(false);
+                self.spirc
+                    .repeat(false)
+                    .map_err(|e| anyhow!("repeat failed: {e}"))
+            }
+            RepeatMode::Context => {
+                let _ = self.spirc.repeat_track(false);
+                self.spirc
+                    .repeat(true)
+                    .map_err(|e| anyhow!("repeat failed: {e}"))
+            }
+            RepeatMode::Track => {
+                let _ = self.spirc.repeat(true);
+                self.spirc
+                    .repeat_track(true)
+                    .map_err(|e| anyhow!("repeat_track failed: {e}"))
+            }
+        }
     }
 
     pub fn play_uri(&self, raw: &str) -> Result<()> {
@@ -458,6 +524,10 @@ async fn resolve_single_uri(session: &Session, uri: &SpotifyUri) -> Option<Track
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            let cover_url = meta.album.covers.last().and_then(|c| {
+                let hex = c.id.to_string();
+                (!hex.is_empty()).then(|| format!("https://i.scdn.co/image/{hex}"))
+            });
             Some(Track {
                 id,
                 uri: uri_str,
@@ -465,7 +535,7 @@ async fn resolve_single_uri(session: &Session, uri: &SpotifyUri) -> Option<Track
                 artists,
                 album: meta.album.name,
                 duration_ms: meta.duration.max(0) as u32,
-                cover_url: None,
+                cover_url,
             })
         }
         SpotifyUri::Episode { .. } => {

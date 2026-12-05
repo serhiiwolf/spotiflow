@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
@@ -31,11 +32,31 @@ pub struct Playlist {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavSection {
-    Home,
     LikedSongs,
-    Recent,
+    PlaylistsOverview,
     Search,
+    Recent,
+    TopTracks,
+    Queue,
+    Settings,
     Playlist { id: String, name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    Context,
+    Track,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::Context,
+            RepeatMode::Context => RepeatMode::Track,
+            RepeatMode::Track => RepeatMode::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +76,8 @@ pub struct PlaybackSnapshot {
     pub duration_ms: u32,
     /// Normalized volume 0.0..=1.0
     pub volume: f32,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
     pub queue: Vec<Track>,
     pub queue_index: Option<usize>,
 }
@@ -67,7 +90,9 @@ impl Default for PlaybackSnapshot {
             is_loading: false,
             position_ms: 0,
             duration_ms: 0,
-            volume: 0.7,
+            volume: 0.78,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
             queue: Vec::new(),
             queue_index: None,
         }
@@ -77,29 +102,38 @@ impl Default for PlaybackSnapshot {
 /// Commands sent from GPUI UI thread -> Tokio background runtime
 #[derive(Debug, Clone)]
 pub enum UiCommand {
-    /// Authenticate native librespot audio session (OAuth PKCE / cached credentials)
     ConnectPlayer,
-    /// Authenticate Spotify Web API (OAuth PKCE) for library/playlists/search
+    StopPlayer,
     ConnectWebApi,
-    /// Play a track list starting at index, optionally within a Spotify context URI
     PlayTracks {
         tracks: Vec<Track>,
         start_index: usize,
         context_uri: Option<String>,
+        shuffle: bool,
     },
-    /// Play a raw Spotify URI or URL directly
     PlayUri(String),
     TogglePlayPause,
     NextTrack,
     PrevTrack,
     SeekMs(u32),
     SetVolume(f32),
-    /// Load library data (with progressive pagination)
+    SetShuffle(bool),
+    SetRepeat(RepeatMode),
+    QueueSimilar {
+        seed: Track,
+        count: usize,
+    },
+    ToggleLikeTrack {
+        uri: String,
+        save: bool,
+    },
     LoadLikedSongs,
     LoadRecentTracks,
+    LoadTopTracks,
     LoadPlaylists,
     LoadPlaylistTracks(String),
     Search(String),
+    PrefetchCovers(Vec<String>),
     Shutdown,
 }
 
@@ -116,6 +150,7 @@ pub enum CoreEvent {
     LikedSongsLoaded { tracks: Vec<Track>, total: usize },
     LikedSongsAppended { tracks: Vec<Track>, total: usize },
     RecentTracksLoaded(Vec<Track>),
+    TopTracksLoaded(Vec<Track>),
     PlaylistsLoaded(Vec<Playlist>),
     PlaylistTracksLoaded {
         playlist_id: String,
@@ -128,11 +163,25 @@ pub enum CoreEvent {
         total: usize,
     },
     SearchResultsLoaded { query: String, tracks: Vec<Track> },
+    SimilarTracksReady { seed_name: String, tracks: Vec<Track> },
+    TrackLikeUpdated { uri: String, liked: bool },
+    CoversCached(Vec<(String, PathBuf)>),
 }
 
 pub fn format_ms(ms: u32) -> String {
     let total_secs = ms / 1000;
     let mins = total_secs / 60;
     let secs = total_secs % 60;
-    format!("{mins}:{secs:02}")
+    format!("{mins:02}:{secs:02}")
+}
+
+pub fn format_total_duration(tracks: &[Track]) -> String {
+    let total_secs: u64 = tracks.iter().map(|t| t.duration_ms as u64 / 1000).sum();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
 }

@@ -6,14 +6,22 @@ use crate::spotify::auth;
 use crate::spotify::player::{fetch_playlist_via_librespot, NativePlayer};
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use librespot::core::session::Session;
+use reqwest::Client;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
 use std::time::Duration;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
+    Semaphore,
+};
 use tracing::{error, info, warn};
 
 type SharedCache = Arc<StdMutex<Option<MetadataCache>>>;
+const MAX_CACHED_COVER_FILES: usize = 280;
 
 /// Bridge connecting the GPUI main UI thread with the background Tokio runtime.
 #[derive(Clone)]
@@ -65,11 +73,30 @@ async fn run_core_loop(
         }
     }));
 
+    let cover_http = Client::builder()
+        .user_agent("Spotiflow/0.1")
+        .build()
+        .expect("Failed to build cover HTTP client");
+    let cover_sem = Arc::new(Semaphore::new(6));
+    let in_flight_covers: Arc<StdMutex<HashSet<String>>> = Arc::new(StdMutex::new(HashSet::new()));
+
     // Hydrate cached playlists & liked songs immediately for instant 0ms UI startup
     if let Ok(guard) = cache.lock() {
         if let Some(ref c) = *guard {
             if let Ok(playlists) = c.load_playlists() {
                 if !playlists.is_empty() {
+                    let urls: Vec<String> = playlists
+                        .iter()
+                        .filter_map(|p| p.cover_url.clone())
+                        .collect();
+                    spawn_cover_prefetch(
+                        urls,
+                        config.covers_cache_dir(),
+                        cover_http.clone(),
+                        cover_sem.clone(),
+                        in_flight_covers.clone(),
+                        event_tx.clone(),
+                    );
                     let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
                 }
             }
@@ -90,7 +117,6 @@ async fn run_core_loop(
     let mut player: Option<NativePlayer> = None;
     let mut web_api: Option<SpotifyWebApi> = None;
 
-    // Cancellation generation counters so rapid tab switches cancel stale pagination tasks
     let liked_gen = Arc::new(AtomicU64::new(0));
     let playlist_gen = Arc::new(AtomicU64::new(0));
 
@@ -122,7 +148,15 @@ async fn run_core_loop(
                     let _ = event_tx
                         .send(CoreEvent::WebApiConnected { display_name: name })
                         .await;
-                    spawn_playlists_refresh(api.clone(), cache.clone(), event_tx.clone());
+                    spawn_playlists_refresh(
+                        api.clone(),
+                        cache.clone(),
+                        config.covers_cache_dir(),
+                        cover_http.clone(),
+                        cover_sem.clone(),
+                        in_flight_covers.clone(),
+                        event_tx.clone(),
+                    );
                     spawn_liked_pagination(
                         api.clone(),
                         cache.clone(),
@@ -160,9 +194,9 @@ async fn run_core_loop(
                     Ok(p) => {
                         let _ = event_tx
                             .send(CoreEvent::StatusMessage(format!(
-                                "Аудіо-плеєр підключено як '{}' (Spotify Connect: {})",
-                                p.username(),
-                                config.device_name
+                                "{} · connected as {}",
+                                config.device_name,
+                                p.username()
                             )))
                             .await;
                         player = Some(p);
@@ -179,12 +213,25 @@ async fn run_core_loop(
                 }
             }
 
+            UiCommand::StopPlayer => {
+                if let Some(old) = player.take() {
+                    old.shutdown();
+                    let _ = event_tx
+                        .send(CoreEvent::PlayerConnectionChanged(
+                            ConnectionState::Disconnected,
+                        ))
+                        .await;
+                    let _ = event_tx
+                        .send(CoreEvent::StatusMessage("Player stopped.".to_string()))
+                        .await;
+                }
+            }
+
             UiCommand::ConnectWebApi => {
                 let Some(ref client_id) = config.client_id else {
                     let _ = event_tx
                         .send(CoreEvent::ErrorMessage(
-                            "Додайте SPOTIFY_CLIENT_ID у файл .env (див. .env.example), щоб підключити бібліотеку та пошук."
-                                .to_string(),
+                            "SPOTIFY_CLIENT_ID missing in .env (see .env.example).".to_string(),
                         ))
                         .await;
                     continue;
@@ -192,7 +239,7 @@ async fn run_core_loop(
 
                 let _ = event_tx
                     .send(CoreEvent::StatusMessage(
-                        "Відкрито браузер для авторизації Spotify Web API...".to_string(),
+                        "Opening browser for Spotify OAuth PKCE...".to_string(),
                     ))
                     .await;
 
@@ -214,12 +261,16 @@ async fn run_core_loop(
                                     .await;
                                 let _ = event_tx
                                     .send(CoreEvent::StatusMessage(format!(
-                                        "Web API підключено ({name})"
+                                        "Spotify OAuth connected ({name})"
                                     )))
                                     .await;
                                 spawn_playlists_refresh(
                                     api.clone(),
                                     cache.clone(),
+                                    config.covers_cache_dir(),
+                                    cover_http.clone(),
+                                    cover_sem.clone(),
+                                    in_flight_covers.clone(),
                                     event_tx.clone(),
                                 );
                                 spawn_liked_pagination(
@@ -245,15 +296,19 @@ async fn run_core_loop(
                 tracks,
                 start_index,
                 context_uri,
+                shuffle,
             } => {
                 if let Some(ref p) = player {
-                    if let Err(e) = p.play_tracks(tracks, start_index, context_uri).await {
+                    if let Err(e) = p
+                        .play_tracks(tracks, start_index, context_uri, shuffle)
+                        .await
+                    {
                         let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
                     }
                 } else {
                     let _ = event_tx
                         .send(CoreEvent::ErrorMessage(
-                            "Спочатку підключіть аудіо-плеєр (кнопка «Підключити плеєр»)."
+                            "Connect built-in player first (:player start or click device pill)."
                                 .to_string(),
                         ))
                         .await;
@@ -268,8 +323,7 @@ async fn run_core_loop(
                 } else {
                     let _ = event_tx
                         .send(CoreEvent::ErrorMessage(
-                            "Спочатку підключіть аудіо-плеєр (кнопка «Підключити плеєр»)."
-                                .to_string(),
+                            "Connect built-in player first (:player start).".to_string(),
                         ))
                         .await;
                 }
@@ -315,6 +369,73 @@ async fn run_core_loop(
                 }
             }
 
+            UiCommand::SetShuffle(shuffle) => {
+                if let Some(ref p) = player {
+                    if let Err(e) = p.set_shuffle(shuffle).await {
+                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    }
+                }
+            }
+
+            UiCommand::SetRepeat(mode) => {
+                if let Some(ref p) = player {
+                    if let Err(e) = p.set_repeat(mode).await {
+                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    }
+                }
+            }
+
+            UiCommand::QueueSimilar { seed, count } => {
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.similar_tracks(&seed, count).await {
+                            Ok(tracks) if !tracks.is_empty() => {
+                                let _ = tx
+                                    .send(CoreEvent::SimilarTracksReady {
+                                        seed_name: seed.name,
+                                        tracks,
+                                    })
+                                    .await;
+                            }
+                            Ok(_) => {
+                                let _ = tx
+                                    .send(CoreEvent::ErrorMessage(format!(
+                                        "No similar tracks found for '{}'",
+                                        seed.name
+                                    )))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        }
+                    });
+                }
+            }
+
+            UiCommand::ToggleLikeTrack { uri, save } => {
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.set_track_liked(&uri, save).await {
+                            Ok(()) => {
+                                let _ = tx
+                                    .send(CoreEvent::TrackLikeUpdated { uri, liked: save })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        }
+                    });
+                }
+            }
+
             UiCommand::LoadLikedSongs => {
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
@@ -345,10 +466,36 @@ async fn run_core_loop(
                 }
             }
 
+            UiCommand::LoadTopTracks => {
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.top_tracks(50).await {
+                            Ok(tracks) => {
+                                let _ = tx.send(CoreEvent::TopTracksLoaded(tracks)).await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        }
+                    });
+                }
+            }
+
             UiCommand::LoadPlaylists => {
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
-                    spawn_playlists_refresh(api.clone(), cache.clone(), event_tx.clone());
+                    spawn_playlists_refresh(
+                        api.clone(),
+                        cache.clone(),
+                        config.covers_cache_dir(),
+                        cover_http.clone(),
+                        cover_sem.clone(),
+                        in_flight_covers.clone(),
+                        event_tx.clone(),
+                    );
                 }
             }
 
@@ -427,10 +574,21 @@ async fn run_core_loop(
                 } else {
                     let _ = event_tx
                         .send(CoreEvent::ErrorMessage(
-                            "Для пошуку підключіть Spotify Web API.".to_string(),
+                            "Connect Spotify Web API first (⚙ Settings).".to_string(),
                         ))
                         .await;
                 }
+            }
+
+            UiCommand::PrefetchCovers(urls) => {
+                spawn_cover_prefetch(
+                    urls,
+                    config.covers_cache_dir(),
+                    cover_http.clone(),
+                    cover_sem.clone(),
+                    in_flight_covers.clone(),
+                    event_tx.clone(),
+                );
             }
 
             UiCommand::Shutdown => {
@@ -460,6 +618,10 @@ async fn ensure_fresh_token(config: &AppConfig, api: &mut SpotifyWebApi) {
 fn spawn_playlists_refresh(
     api: SpotifyWebApi,
     cache: SharedCache,
+    covers_dir: PathBuf,
+    http: Client,
+    sem: Arc<Semaphore>,
+    in_flight: Arc<StdMutex<HashSet<String>>>,
     event_tx: EventSender<CoreEvent>,
 ) {
     tokio::spawn(async move {
@@ -470,6 +632,11 @@ fn spawn_playlists_refresh(
                         let _ = c.save_playlists(&playlists);
                     }
                 }
+                let urls: Vec<String> = playlists
+                    .iter()
+                    .filter_map(|p| p.cover_url.clone())
+                    .collect();
+                spawn_cover_prefetch(urls, covers_dir, http, sem, in_flight, event_tx.clone());
                 let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
             }
             Err(e) => {
@@ -479,8 +646,116 @@ fn spawn_playlists_refresh(
     });
 }
 
-/// Streams ALL Liked Songs across all pages (`offset = 0, 50, 100, ...` up to `total`)
-/// without blocking playback or UI commands.
+fn spawn_cover_prefetch(
+    urls: Vec<String>,
+    covers_dir: PathBuf,
+    http: Client,
+    sem: Arc<Semaphore>,
+    in_flight: Arc<StdMutex<HashSet<String>>>,
+    event_tx: EventSender<CoreEvent>,
+) {
+    if urls.is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut immediate = Vec::new();
+        let mut to_download = Vec::new();
+
+        for url in urls {
+            if url.is_empty() {
+                continue;
+            }
+            let file_path = cover_path_for_url(&covers_dir, &url);
+            if file_path.exists() {
+                immediate.push((url, file_path));
+                continue;
+            }
+            if let Ok(mut guard) = in_flight.lock() {
+                if guard.insert(url.clone()) {
+                    to_download.push((url, file_path));
+                }
+            }
+        }
+
+        if !immediate.is_empty() {
+            let _ = event_tx.send(CoreEvent::CoversCached(immediate)).await;
+        }
+
+        if to_download.is_empty() {
+            return;
+        }
+
+        let mut handles = Vec::with_capacity(to_download.len());
+        for (url, path) in to_download {
+            let http_c = http.clone();
+            let sem_c = sem.clone();
+            let inflight_c = in_flight.clone();
+            let tx_c = event_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                if let Ok(resp) = http_c.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if std::fs::write(&path, &bytes).is_ok() {
+                                let _ = tx_c
+                                    .send(CoreEvent::CoversCached(vec![(url.clone(), path)]))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut guard) = inflight_c.lock() {
+                    guard.remove(&url);
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+
+        prune_cover_disk_cache(&covers_dir);
+    });
+}
+
+fn cover_path_for_url(dir: &Path, url: &str) -> PathBuf {
+    let digest = Sha256::digest(url.as_bytes());
+    let mut hex = String::with_capacity(24);
+    for b in &digest[..12] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    dir.join(format!("{hex}.jpg"))
+}
+
+fn prune_cover_disk_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            let path = entry.path();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((path, mtime))
+        })
+        .collect();
+
+    if files.len() <= MAX_CACHED_COVER_FILES {
+        return;
+    }
+    files.sort_by_key(|(_, t)| *t);
+    let remove_count = files.len() - MAX_CACHED_COVER_FILES;
+    for (path, _) in files.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn spawn_liked_pagination(
     api: SpotifyWebApi,
     cache: SharedCache,
@@ -544,17 +819,11 @@ fn spawn_liked_pagination(
         }
 
         if liked_gen.load(Ordering::Relaxed) == my_gen && !all_tracks.is_empty() {
-            if let Ok(mut guard) = cache.lock() {
-                if let Some(ref mut c) = *guard {
-                    let _ = c.save_tracks("liked", &all_tracks);
-                }
-            }
+            save_cached_tracks(&cache, "liked", &all_tracks);
         }
     });
 }
 
-/// Streams ALL playlist items via `/playlists/{id}/items` with automatic fallback
-/// to `librespot` native `spclient` and Spotify Embed JSON when Web API returns 403/404.
 fn spawn_playlist_tracks_pagination(
     playlist_id: String,
     api_opt: Option<SpotifyWebApi>,
@@ -568,7 +837,6 @@ fn spawn_playlist_tracks_pagination(
     tokio::spawn(async move {
         let cache_key = format!("playlist:{playlist_id}");
 
-        // 1. Try official 2026 `/playlists/{id}/items` endpoint with full pagination
         if let Some(ref api) = api_opt {
             match api.playlist_items_page(&playlist_id, 100, 0).await {
                 Ok(PlaylistPageOutcome::Page {
@@ -637,7 +905,6 @@ fn spawn_playlist_tracks_pagination(
             }
         }
 
-        // 2. Fallback A: Native librespot `spclient` protocol (gets ALL tracks with no 100-item cap!)
         if let Some(session) = session_opt {
             match fetch_playlist_via_librespot(
                 session,
@@ -661,7 +928,6 @@ fn spawn_playlist_tracks_pagination(
             }
         }
 
-        // 3. Fallback B: Public Spotify Embed `__NEXT_DATA__` JSON (works even before connecting player)
         if let Some(ref api) = api_opt {
             if let Ok(tracks) = api.fetch_embed_playlist_tracks(&playlist_id).await {
                 if !tracks.is_empty() && playlist_gen.load(Ordering::Relaxed) == my_gen {
@@ -679,14 +945,12 @@ fn spawn_playlist_tracks_pagination(
             }
         }
 
-        // 4. Final fallback: Direct playable playlist context row
         if playlist_gen.load(Ordering::Relaxed) == my_gen {
             let fallback = vec![Track {
                 id: playlist_id.clone(),
                 uri: format!("spotify:playlist:{playlist_id}"),
-                name: "▶ Відтворити весь плейліст (Spotify Connect)".to_string(),
-                artists: "Підключіть аудіо-плеєр, щоб завантажити повний список треків"
-                    .to_string(),
+                name: "▶ Play Full Playlist (Spotify Connect)".to_string(),
+                artists: "Connect built-in player to stream full tracklist".to_string(),
                 album: "Spotify Playlist".to_string(),
                 duration_ms: 0,
                 cover_url: None,

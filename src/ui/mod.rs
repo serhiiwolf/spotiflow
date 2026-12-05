@@ -1,5 +1,10 @@
 pub mod app;
+pub mod assets;
+pub mod components;
 pub mod content;
+pub mod image_cache;
+pub mod overlays;
 pub mod player_bar;
 pub mod sidebar;
 pub mod theme;
+pub mod topbar;

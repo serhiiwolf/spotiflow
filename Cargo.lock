@@ -6380,6 +6380,7 @@ dependencies = [
  "base64 0.22.1",
  "directories",
  "dotenvy",
+ "futures-util",
  "gpui",
  "librespot",
  "open",
