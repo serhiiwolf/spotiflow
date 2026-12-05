@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::models::{ConnectionState, CoreEvent, PlaybackSnapshot, RepeatMode, Track};
+use crate::models::{
+    ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, Track,
+};
 use anyhow::{anyhow, Result};
 use async_channel::Sender;
 use librespot::{
@@ -418,6 +420,176 @@ impl NativePlayer {
     }
 }
 
+/// Resolves an official personalized Spotify Radio / Inspired-By Mix playlist for `seed`
+/// using librespot's authenticated `spclient.get_radio_for_track` (`/inspiredby-mix/v2/seed_to_playlist/...`)
+/// and enriches its title, description, track count, and cover image via `Playlist::get`.
+pub async fn resolve_radio_mix_via_librespot(
+    session: &Session,
+    seed: &Track,
+    seed_badge: String,
+    tag_label: String,
+    monogram: String,
+    source: HomeMixSource,
+) -> Option<HomeMix> {
+    let sp_id = SpotifyId::from_base62(&seed.id).ok()?;
+    let sp_uri = if seed.uri.starts_with("spotify:episode:") {
+        SpotifyUri::Episode { id: sp_id }
+    } else {
+        SpotifyUri::Track { id: sp_id }
+    };
+    let raw_bytes = session.spclient().get_radio_for_track(&sp_uri).await.ok()?;
+    let raw_json = std::str::from_utf8(&raw_bytes).ok()?;
+    let playlist_id = extract_first_playlist_id(raw_json)?;
+    let playlist_uri = format!("spotify:playlist:{playlist_id}");
+
+    let primary_artist = seed
+        .artists
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Spotify");
+    let fallback_title = format!("{} Radio", seed.name);
+    let fallback_subtitle = format!("Seed: {primary_artist} · {}", seed.name);
+
+    let Ok(pl_sp_id) = SpotifyId::from_base62(&playlist_id) else {
+        return Some(HomeMix {
+            playlist_id,
+            playlist_uri,
+            title: fallback_title,
+            subtitle: fallback_subtitle,
+            seed_badge,
+            tag_label,
+            monogram,
+            track_count: 50,
+            cover_url: seed.cover_url.clone(),
+            source,
+        });
+    };
+
+    let pl_uri = SpotifyUri::Playlist {
+        user: None,
+        id: pl_sp_id,
+    };
+
+    if let Ok(pl) = LibrespotPlaylist::get(session, &pl_uri).await {
+        let title = if pl.attributes.name.trim().is_empty() {
+            fallback_title
+        } else {
+            pl.attributes.name.trim().to_string()
+        };
+
+        let cleaned_desc = strip_html_entities(&pl.attributes.description);
+        let subtitle = if cleaned_desc.is_empty() {
+            fallback_subtitle
+        } else {
+            format!("Seed: {primary_artist} · {cleaned_desc}")
+        };
+
+        let track_count = (pl.contents.items.len() as u32)
+            .max(pl.length.max(0) as u32)
+            .max(1);
+
+        let cover_url = extract_playlist_cover_url(&pl).or_else(|| seed.cover_url.clone());
+
+        return Some(HomeMix {
+            playlist_id,
+            playlist_uri,
+            title,
+            subtitle,
+            seed_badge,
+            tag_label,
+            monogram,
+            track_count,
+            cover_url,
+            source,
+        });
+    }
+
+    Some(HomeMix {
+        playlist_id,
+        playlist_uri,
+        title: fallback_title,
+        subtitle: fallback_subtitle,
+        seed_badge,
+        tag_label,
+        monogram,
+        track_count: 50,
+        cover_url: seed.cover_url.clone(),
+        source,
+    })
+}
+
+fn extract_playlist_cover_url(pl: &LibrespotPlaylist) -> Option<String> {
+    for ps in pl.attributes.picture_sizes.iter() {
+        let u = ps.url.trim();
+        if u.starts_with("https://") {
+            return Some(u.to_string());
+        }
+        if let Some(hex) = u.strip_prefix("spotify:image:") {
+            if !hex.is_empty() {
+                return Some(format!("https://i.scdn.co/image/{hex}"));
+            }
+        }
+    }
+    if let Some(u) = pl.attributes.format_attributes.get("image_url") {
+        let u = u.trim();
+        if u.starts_with("https://") {
+            return Some(u.to_string());
+        }
+        if let Some(hex) = u.strip_prefix("spotify:image:") {
+            if !hex.is_empty() {
+                return Some(format!("https://i.scdn.co/image/{hex}"));
+            }
+        }
+    }
+    if pl.attributes.picture.len() == 16 || pl.attributes.picture.len() == 20 {
+        let mut hex = String::with_capacity(pl.attributes.picture.len() * 2);
+        for b in &pl.attributes.picture {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return Some(format!("https://i.scdn.co/image/{hex}"));
+    }
+    None
+}
+
+fn extract_first_playlist_id(raw_json: &str) -> Option<String> {
+    const PREFIX: &str = "spotify:playlist:";
+    let mut rest = raw_json;
+    while let Some(pos) = rest.find(PREFIX) {
+        let after = &rest[pos + PREFIX.len()..];
+        let id: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if id.len() >= 16 {
+            return Some(id);
+        }
+        rest = after;
+    }
+    None
+}
+
+fn strip_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .trim()
+        .to_string()
+}
+
 /// Fetches ALL tracks of ANY playlist (including Spotify editorial / third-party 403 playlists)
 /// directly via librespot's authenticated `spclient` protocol, streaming chunks progressively.
 pub async fn fetch_playlist_via_librespot(
@@ -625,7 +797,20 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_spotify_uri;
+    use super::{extract_first_playlist_id, normalize_spotify_uri, strip_html_entities};
+
+    #[test]
+    fn extracts_inspiredby_mix_playlist_id() {
+        let sample = r#"{"total":1,"mediaItems":[{"uri":"spotify:playlist:37i9dQZF1E8N9v7xKq2LmP"}]}"#;
+        assert_eq!(
+            extract_first_playlist_id(sample).as_deref(),
+            Some("37i9dQZF1E8N9v7xKq2LmP")
+        );
+        assert_eq!(
+            strip_html_entities("With <a href=\"spotify:artist:1\">Kavinsky</a> &amp; M83"),
+            "With Kavinsky & M83"
+        );
+    }
 
     #[test]
     fn normalizes_urls_uris_and_ids() {

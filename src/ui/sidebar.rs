@@ -5,21 +5,19 @@ use gpui::{div, prelude::*, px, svg, uniform_list, Context, FontWeight, SharedSt
 
 impl SpotiflowApp {
     /// Figma `Sidebar` (`6:40`, 260px width):
-    /// `LIBRARY` items with shortcut badges `1..6` + `PLAYLISTS` `46px` rows with 30×30 covers.
+    /// `LIBRARY` items (`1 — Home`, `2 — Liked Songs`, `3 — Playlists`) with distinct SVG icons +
+    /// `PLAYLISTS` `46px` rows with 30×30 covers.
     pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
 
         let nav_row = |id: &'static str,
+                       icon_path: &'static str,
+                       active_icon_color: gpui::Rgba,
                        label: &'static str,
                        shortcut: &'static str,
                        active: bool,
                        target: NavSection,
                        cx: &mut Context<Self>| {
-            let icon = if active {
-                "icons/nav_note_active.svg"
-            } else {
-                "icons/nav_note.svg"
-            };
             let base = div()
                 .id(id)
                 .h(px(36.0))
@@ -43,10 +41,10 @@ impl SpotiflowApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_section(target.clone(), cx);
                 }))
-                .child(svg().path(icon).size(px(16.0)).text_color(if active {
-                    theme.accent_primary
+                .child(svg().path(icon_path).size(px(16.0)).text_color(if active {
+                    active_icon_color
                 } else {
-                    theme.text_secondary
+                    theme.text_muted
                 }))
                 .child(
                     div()
@@ -89,7 +87,7 @@ impl SpotiflowApp {
                     .pt(px(16.0))
                     .pb(px(14.0))
                     .gap(px(16.0))
-                    // LIBRARY section (1..6)
+                    // LIBRARY section (1..3)
                     .child(
                         div()
                             .flex()
@@ -106,51 +104,33 @@ impl SpotiflowApp {
                                     .child("LIBRARY"),
                             )
                             .child(nav_row(
-                                "nav-1-liked",
-                                "Liked Songs",
+                                "nav-1-home",
+                                "icons/nav_home.svg",
+                                theme.accent_primary,
+                                "Home",
                                 "1",
+                                self.active_section == NavSection::Home,
+                                NavSection::Home,
+                                cx,
+                            ))
+                            .child(nav_row(
+                                "nav-2-liked",
+                                "icons/nav_liked.svg",
+                                theme.accent_liked,
+                                "Liked Songs",
+                                "2",
                                 self.active_section == NavSection::LikedSongs,
                                 NavSection::LikedSongs,
                                 cx,
                             ))
                             .child(nav_row(
-                                "nav-2-playlists",
+                                "nav-3-playlists",
+                                "icons/nav_playlists.svg",
+                                theme.accent_primary,
                                 "Playlists",
-                                "2",
+                                "3",
                                 is_playlists_active,
                                 NavSection::PlaylistsOverview,
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-3-search",
-                                "Search",
-                                "3",
-                                self.active_section == NavSection::Search,
-                                NavSection::Search,
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-4-recent",
-                                "Recently Played",
-                                "4",
-                                self.active_section == NavSection::Recent,
-                                NavSection::Recent,
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-5-top",
-                                "Top Tracks",
-                                "5",
-                                self.active_section == NavSection::TopTracks,
-                                NavSection::TopTracks,
-                                cx,
-                            ))
-                            .child(nav_row(
-                                "nav-6-queue",
-                                "Queue",
-                                "6",
-                                self.active_section == NavSection::Queue,
-                                NavSection::Queue,
                                 cx,
                             )),
                     )

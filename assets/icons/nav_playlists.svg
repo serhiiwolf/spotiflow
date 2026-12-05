@@ -1,0 +1,7 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="NavPlaylists">
+<path d="M2 3.6H10.2M2 7.4H8.2M2 11.2H6.4" stroke="#928374" stroke-width="1.35" stroke-linecap="round"/>
+<path d="M11.2 11.8V4.6L14.2 3.8V10.8" stroke="#928374" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="9.8" cy="11.8" r="1.5" stroke="#928374" stroke-width="1.35"/>
+</g>
+</svg>

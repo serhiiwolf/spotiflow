@@ -1,4 +1,4 @@
-use crate::models::{Playlist, Track};
+use crate::models::{HomeMix, HomeMixSource, Playlist, Track};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
@@ -38,6 +38,21 @@ impl MetadataCache {
                 duration_ms INTEGER NOT NULL,
                 cover_url TEXT,
                 PRIMARY KEY (collection_key, position)
+            );
+
+            CREATE TABLE IF NOT EXISTS home_mixes (
+                sort_order INTEGER PRIMARY KEY,
+                playlist_id TEXT NOT NULL,
+                playlist_uri TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                seed_badge TEXT NOT NULL,
+                tag_label TEXT NOT NULL,
+                monogram TEXT NOT NULL,
+                track_count INTEGER NOT NULL,
+                cover_url TEXT,
+                source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -144,12 +159,77 @@ impl MetadataCache {
         }
         Ok(out)
     }
+
+    pub fn save_home_mixes(&mut self, mixes: &[HomeMix], updated_at: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM home_mixes", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO home_mixes
+                 (sort_order, playlist_id, playlist_uri, title, subtitle, seed_badge, tag_label, monogram, track_count, cover_url, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for (idx, m) in mixes.iter().enumerate() {
+                stmt.execute(params![
+                    idx as i64,
+                    m.playlist_id,
+                    m.playlist_uri,
+                    m.title,
+                    m.subtitle,
+                    m.seed_badge,
+                    m.tag_label,
+                    m.monogram,
+                    m.track_count,
+                    m.cover_url,
+                    m.source.as_str(),
+                    updated_at
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_home_mixes(&self) -> Result<(Vec<HomeMix>, Option<i64>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT playlist_id, playlist_uri, title, subtitle, seed_badge, tag_label, monogram, track_count, cover_url, source, updated_at
+             FROM home_mixes
+             ORDER BY sort_order ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let source_raw: String = row.get(9)?;
+            let ts: i64 = row.get(10)?;
+            Ok((
+                HomeMix {
+                    playlist_id: row.get(0)?,
+                    playlist_uri: row.get(1)?,
+                    title: row.get(2)?,
+                    subtitle: row.get(3)?,
+                    seed_badge: row.get(4)?,
+                    tag_label: row.get(5)?,
+                    monogram: row.get(6)?,
+                    track_count: row.get(7)?,
+                    cover_url: row.get(8)?,
+                    source: HomeMixSource::from_str(&source_raw),
+                },
+                ts,
+            ))
+        })?;
+        let mut out = Vec::new();
+        let mut latest_ts = None;
+        for r in rows {
+            let (mix, ts) = r?;
+            latest_ts = Some(ts);
+            out.push(mix);
+        }
+        Ok((out, latest_ts))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::MetadataCache;
-    use crate::models::{Playlist, Track};
+    use crate::models::{HomeMix, HomeMixSource, Playlist, Track};
 
     #[test]
     fn round_trips_playlists_and_tracks() {
@@ -179,6 +259,23 @@ mod tests {
         }];
         cache.save_tracks("liked", &tracks).unwrap();
         assert_eq!(cache.load_tracks("liked").unwrap(), tracks);
+
+        let mixes = vec![HomeMix {
+            playlist_id: "37i9dQZF1E8abc".into(),
+            playlist_uri: "spotify:playlist:37i9dQZF1E8abc".into(),
+            title: "Midnight City Radio".into(),
+            subtitle: "Seed: M83 · Kavinsky".into(),
+            seed_badge: "◉ Top #1".into(),
+            tag_label: "TOP MIX · 01".into(),
+            monogram: "M83 · 01".into(),
+            track_count: 50,
+            cover_url: None,
+            source: HomeMixSource::TopTrack,
+        }];
+        cache.save_home_mixes(&mixes, 1_700_000_000).unwrap();
+        let (loaded_mixes, ts) = cache.load_home_mixes().unwrap();
+        assert_eq!(loaded_mixes, mixes);
+        assert_eq!(ts, Some(1_700_000_000));
 
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,9 +1,11 @@
 use crate::cache::MetadataCache;
 use crate::config::AppConfig;
-use crate::models::{ConnectionState, CoreEvent, Track, UiCommand};
+use crate::models::{ConnectionState, CoreEvent, HomeMix, HomeMixSource, Track, UiCommand};
 use crate::spotify::api::{PlaylistPageOutcome, SpotifyWebApi};
 use crate::spotify::auth;
-use crate::spotify::player::{fetch_playlist_via_librespot, NativePlayer};
+use crate::spotify::player::{
+    fetch_playlist_via_librespot, resolve_radio_mix_via_librespot, NativePlayer,
+};
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use librespot::core::session::Session;
 use reqwest::Client;
@@ -80,9 +82,33 @@ async fn run_core_loop(
     let cover_sem = Arc::new(Semaphore::new(6));
     let in_flight_covers: Arc<StdMutex<HashSet<String>>> = Arc::new(StdMutex::new(HashSet::new()));
 
-    // Hydrate cached playlists & liked songs immediately for instant 0ms UI startup
+    // Hydrate cached playlists, home mixes & liked songs immediately for instant 0ms UI startup
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut home_cache_fresh = false;
+
     if let Ok(guard) = cache.lock() {
         if let Some(ref c) = *guard {
+            if let Ok((mixes, Some(updated_at))) = c.load_home_mixes() {
+                if !mixes.is_empty() {
+                    home_cache_fresh = (now_unix - updated_at) < 14_400; // 4h TTL
+                    let urls: Vec<String> =
+                        mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
+                    spawn_cover_prefetch(
+                        urls,
+                        config.covers_cache_dir(),
+                        cover_http.clone(),
+                        cover_sem.clone(),
+                        in_flight_covers.clone(),
+                        event_tx.clone(),
+                    );
+                    let _ = event_tx
+                        .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
+                        .await;
+                }
+            }
             if let Ok(playlists) = c.load_playlists() {
                 if !playlists.is_empty() {
                     let urls: Vec<String> = playlists
@@ -119,6 +145,7 @@ async fn run_core_loop(
 
     let liked_gen = Arc::new(AtomicU64::new(0));
     let playlist_gen = Arc::new(AtomicU64::new(0));
+    let home_gen = Arc::new(AtomicU64::new(0));
 
     // Auto-connect cached librespot credentials if already present
     let creds_file = config.librespot_cache_dir().join("credentials.json");
@@ -163,6 +190,19 @@ async fn run_core_loop(
                         event_tx.clone(),
                         liked_gen.clone(),
                     );
+                    if !home_cache_fresh {
+                        spawn_home_mixes_refresh(
+                            api.clone(),
+                            player.as_ref().map(|p| p.session()),
+                            cache.clone(),
+                            config.covers_cache_dir(),
+                            cover_http.clone(),
+                            cover_sem.clone(),
+                            in_flight_covers.clone(),
+                            event_tx.clone(),
+                            home_gen.clone(),
+                        );
+                    }
                     web_api = Some(api);
                 } else {
                     let _ = event_tx
@@ -199,7 +239,22 @@ async fn run_core_loop(
                                 p.username()
                             )))
                             .await;
+                        let session_clone = p.session();
                         player = Some(p);
+                        if let Some(ref mut api) = web_api {
+                            ensure_fresh_token(&config, api).await;
+                            spawn_home_mixes_refresh(
+                                api.clone(),
+                                Some(session_clone),
+                                cache.clone(),
+                                config.covers_cache_dir(),
+                                cover_http.clone(),
+                                cover_sem.clone(),
+                                in_flight_covers.clone(),
+                                event_tx.clone(),
+                                home_gen.clone(),
+                            );
+                        }
                     }
                     Err(e) => {
                         error!("ConnectPlayer failed: {e}");
@@ -278,6 +333,17 @@ async fn run_core_loop(
                                     cache.clone(),
                                     event_tx.clone(),
                                     liked_gen.clone(),
+                                );
+                                spawn_home_mixes_refresh(
+                                    api.clone(),
+                                    player.as_ref().map(|p| p.session()),
+                                    cache.clone(),
+                                    config.covers_cache_dir(),
+                                    cover_http.clone(),
+                                    cover_sem.clone(),
+                                    in_flight_covers.clone(),
+                                    event_tx.clone(),
+                                    home_gen.clone(),
                                 );
                                 web_api = Some(api);
                             }
@@ -541,6 +607,43 @@ async fn run_core_loop(
                 }
             }
 
+            UiCommand::LoadHomeMixes { force_refresh } => {
+                if !force_refresh {
+                    if let Ok(guard) = cache.lock() {
+                        if let Some(ref c) = *guard {
+                            if let Ok((mixes, Some(updated_at))) = c.load_home_mixes() {
+                                if !mixes.is_empty() {
+                                    let _ = event_tx
+                                        .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
+                                        .await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    spawn_home_mixes_refresh(
+                        api.clone(),
+                        player.as_ref().map(|p| p.session()),
+                        cache.clone(),
+                        config.covers_cache_dir(),
+                        cover_http.clone(),
+                        cover_sem.clone(),
+                        in_flight_covers.clone(),
+                        event_tx.clone(),
+                        home_gen.clone(),
+                    );
+                } else {
+                    let _ = event_tx
+                        .send(CoreEvent::ErrorMessage(
+                            "Connect Spotify Web API first (⚙ Settings).".to_string(),
+                        ))
+                        .await;
+                }
+            }
+
             UiCommand::Search(query) => {
                 let trimmed = query.trim().to_string();
                 if trimmed.is_empty() {
@@ -594,6 +697,7 @@ async fn run_core_loop(
             UiCommand::Shutdown => {
                 liked_gen.fetch_add(1, Ordering::Relaxed);
                 playlist_gen.fetch_add(1, Ordering::Relaxed);
+                home_gen.fetch_add(1, Ordering::Relaxed);
                 if let Some(p) = player.take() {
                     p.shutdown();
                 }
@@ -972,4 +1076,218 @@ fn save_cached_tracks(cache: &SharedCache, key: &str, tracks: &[Track]) {
             let _ = c.save_tracks(key, tracks);
         }
     }
+}
+
+struct SeedSpec {
+    track: Track,
+    seed_badge: String,
+    tag_label: String,
+    monogram: String,
+    source: HomeMixSource,
+}
+
+fn primary_artist_key(track: &Track) -> String {
+    track
+        .artists
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or(&track.artists)
+        .to_lowercase()
+}
+
+fn monogram_for_track(track: &Track, idx_1_based: usize) -> String {
+    let artist = track
+        .artists
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or("MIX");
+    let clean: String = artist
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .next()
+        .unwrap_or("MIX")
+        .chars()
+        .take(7)
+        .collect::<String>()
+        .to_uppercase();
+    let tag = if clean.is_empty() { "MIX" } else { &clean };
+    format!("{tag} · {idx_1_based:02}")
+}
+
+fn spawn_home_mixes_refresh(
+    api: SpotifyWebApi,
+    session_opt: Option<Session>,
+    cache: SharedCache,
+    covers_dir: PathBuf,
+    http: Client,
+    sem: Arc<Semaphore>,
+    in_flight: Arc<StdMutex<HashSet<String>>>,
+    event_tx: EventSender<CoreEvent>,
+    home_gen: Arc<AtomicU64>,
+) {
+    let my_gen = home_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+    tokio::spawn(async move {
+        let mut seen_artists = HashSet::new();
+        let mut seeds: Vec<SeedSpec> = Vec::with_capacity(10);
+
+        // 1. Gather up to 5 Top Track seeds (with automatic fallback to Liked Songs if user-top-read isn't granted yet)
+        let (top_candidates, used_top_scope) = match api.top_tracks(25).await {
+            Ok(list) if !list.is_empty() => (list, true),
+            _ => match api.liked_songs_page(30, 0).await {
+                Ok((liked, _)) => (liked, false),
+                Err(_) => (Vec::new(), false),
+            },
+        };
+
+        for t in &top_candidates {
+            if seeds.len() >= 5 {
+                break;
+            }
+            let key = primary_artist_key(t);
+            if !key.is_empty() && seen_artists.insert(key) {
+                let rank = seeds.len() + 1;
+                seeds.push(SeedSpec {
+                    track: t.clone(),
+                    seed_badge: if used_top_scope {
+                        format!("◉ Top #{rank}")
+                    } else {
+                        format!("◉ Library #{rank}")
+                    },
+                    tag_label: format!("TOP MIX · {rank:02}"),
+                    monogram: monogram_for_track(t, rank),
+                    source: HomeMixSource::TopTrack,
+                });
+            }
+        }
+
+        // 2. Gather up to 5 Recently Played seeds from distinct artists
+        let recent_candidates = api.recently_played(35).await.unwrap_or_default();
+        let mut recent_count = 0usize;
+        for t in recent_candidates.iter().chain(top_candidates.iter()) {
+            if recent_count >= 5 {
+                break;
+            }
+            let key = primary_artist_key(t);
+            if !key.is_empty() && seen_artists.insert(key) {
+                recent_count += 1;
+                let global_idx = seeds.len() + 1;
+                seeds.push(SeedSpec {
+                    track: t.clone(),
+                    seed_badge: format!("↺ Recent #{recent_count}"),
+                    tag_label: "RECENT MIX".to_string(),
+                    monogram: monogram_for_track(t, global_idx),
+                    source: HomeMixSource::RecentTrack,
+                });
+            }
+        }
+
+        if seeds.is_empty() || home_gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+
+        // Resolve all seeds with bounded concurrency (4 in parallel)
+        let resolve_sem = Arc::new(Semaphore::new(4));
+        let mut handles = Vec::with_capacity(seeds.len());
+
+        for (order_idx, spec) in seeds.into_iter().enumerate() {
+            let sess = session_opt.clone();
+            let api_c = api.clone();
+            let r_sem = resolve_sem.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = r_sem.acquire().await.ok();
+                if let Some(ref s) = sess {
+                    if let Some(mix) = resolve_radio_mix_via_librespot(
+                        s,
+                        &spec.track,
+                        spec.seed_badge.clone(),
+                        spec.tag_label.clone(),
+                        spec.monogram.clone(),
+                        spec.source,
+                    )
+                    .await
+                    {
+                        return (order_idx, Some(mix));
+                    }
+                }
+
+                // Fallback: Web API playlist search for "<Artist> Mix"
+                let primary_artist = spec
+                    .track
+                    .artists
+                    .split(',')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&spec.track.name);
+                let query = format!("{primary_artist} Mix");
+                if let Some(pl) = api_c.search_first_playlist(&query).await {
+                    let mix = HomeMix {
+                        playlist_uri: format!("spotify:playlist:{}", pl.id),
+                        playlist_id: pl.id,
+                        title: pl.name,
+                        subtitle: format!("Seed: {primary_artist} · {}", spec.track.name),
+                        seed_badge: spec.seed_badge,
+                        tag_label: spec.tag_label,
+                        monogram: spec.monogram,
+                        track_count: pl.track_count.max(20),
+                        cover_url: pl.cover_url.or(spec.track.cover_url),
+                        source: spec.source,
+                    };
+                    return (order_idx, Some(mix));
+                }
+
+                (order_idx, None)
+            }));
+        }
+
+        let mut resolved = Vec::with_capacity(handles.len());
+        for h in handles {
+            if let Ok(pair) = h.await {
+                resolved.push(pair);
+            }
+        }
+        resolved.sort_by_key(|(idx, _)| *idx);
+
+        if home_gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+
+        let mut seen_playlists = HashSet::new();
+        let mut mixes = Vec::new();
+        for (_, maybe_mix) in resolved {
+            if let Some(mix) = maybe_mix {
+                if seen_playlists.insert(mix.playlist_id.clone()) {
+                    mixes.push(mix);
+                }
+            }
+        }
+
+        if mixes.is_empty() {
+            return;
+        }
+
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(ref mut c) = *guard {
+                let _ = c.save_home_mixes(&mixes, updated_at);
+            }
+        }
+
+        let urls: Vec<String> = mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
+        spawn_cover_prefetch(urls, covers_dir, http, sem, in_flight, event_tx.clone());
+
+        let _ = event_tx
+            .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
+            .await;
+    });
 }

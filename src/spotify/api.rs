@@ -344,6 +344,38 @@ impl SpotifyWebApi {
         }
         Ok(tracks)
     }
+
+    /// Lightweight playlist lookup (used as fallback for Home mixes if `librespot` session is offline).
+    pub async fn search_first_playlist(&self, query: &str) -> Option<Playlist> {
+        let encoded = url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect::<String>();
+        if encoded.is_empty() {
+            return None;
+        }
+        let path = format!("/search?q={encoded}&type=playlist&limit=5");
+        let resp: SearchResponse = self.get_json(&path).await.ok()?;
+        let pl_page = resp.playlists?;
+        for p in pl_page.items.into_iter().flatten() {
+            if p.id.is_empty() || p.name.trim().is_empty() {
+                continue;
+            }
+            let owner = p
+                .owner
+                .and_then(|o| o.display_name)
+                .unwrap_or_else(|| "Spotify".to_string());
+            let track_count = p.items.or(p.tracks).and_then(|t| t.total).unwrap_or(50);
+            let cover_url = p
+                .images
+                .and_then(|imgs| imgs.into_iter().next().map(|i| i.url));
+            return Some(Playlist {
+                id: p.id,
+                name: p.name,
+                owner,
+                track_count,
+                cover_url,
+            });
+        }
+        None
+    }
 }
 
 struct ParsedSearch {

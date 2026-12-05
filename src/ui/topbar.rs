@@ -128,13 +128,37 @@ impl SpotiflowApp {
                             )
                             .child(
                                 div()
+                                    .id("topbar-brand-menu")
+                                    .occlude()
+                                    .pl(px(8.0))
+                                    .pr(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.chrome_surface)
+                                    .border_1()
+                                    .border_color(if self.overlay == OverlayKind::BrandMenu {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.chrome_border
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.overlay = if this.overlay == OverlayKind::BrandMenu {
+                                            OverlayKind::None
+                                        } else {
+                                            OverlayKind::BrandMenu
+                                        };
+                                        cx.notify();
+                                    }))
                                     .child(
                                         div()
                                             .text_size(px(16.0))
-                                            .line_height(px(22.0))
+                                            .line_height(px(20.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.accent_primary)
                                             .child("♬"),
@@ -147,6 +171,12 @@ impl SpotiflowApp {
                                             .line_height(px(18.0))
                                             .text_color(theme.chrome_text)
                                             .child("spotiflow"),
+                                    )
+                                    .child(
+                                        svg()
+                                            .path("icons/chevron_down.svg")
+                                            .size(px(10.0))
+                                            .text_color(theme.chrome_subtle),
                                     ),
                             ),
                     )

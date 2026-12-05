@@ -2,26 +2,201 @@ use crate::models::NavSection;
 use crate::ui::app::{OverlayKind, SpotiflowApp};
 use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
-use gpui::{div, prelude::*, px, rgba, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
-const COMMAND_HINTS: [(&str, &str, &str); 6] = [
+const COMMAND_HINTS: [(&str, &str, &str); 7] = [
     (":theme <scheme>", "Switch color scheme (gruvbox-dark | gruvbox-light | redbull-suzuka)", "theme "),
     (":pl <query>", "Jump to playlist by name or open Playlists", "pl "),
+    (":recently", "Open Recently Played tracks history", "recently"),
+    (":top", "Open your Top Tracks ranking", "top"),
     (":similar <count>", "Queue radio tracks matching current song", "similar 5"),
     (":v <0-100 | +10>", "Set or adjust playback volume", "v "),
     (":player start|stop", "Connect or stop built-in librespot audio engine", "player start"),
-    (":search <query>", "Search tracks or playlists (-p, -a, -s, -b)", "search "),
 ];
 
 impl SpotiflowApp {
     pub fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.overlay {
             OverlayKind::None => None,
+            OverlayKind::BrandMenu => Some(self.render_brand_menu_overlay(cx).into_any_element()),
             OverlayKind::ThemeMenu => Some(self.render_theme_burger_overlay(cx).into_any_element()),
             OverlayKind::CommandPalette => {
                 Some(self.render_command_palette_overlay(cx).into_any_element())
             }
         }
+    }
+
+    /// Figma `Overlay — Spotiflow Title Menu` (`43:1147`, 256px width anchored top-left under `♬ spotiflow ▾`)
+    fn render_brand_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let recent_active = self.active_section == NavSection::Recent;
+        let top_active = self.active_section == NavSection::TopTracks;
+
+        let menu_row = |id: &'static str,
+                        icon_path: &'static str,
+                        icon_color: gpui::Rgba,
+                        label: &'static str,
+                        cmd_hint: &'static str,
+                        active: bool,
+                        target: NavSection,
+                        cx: &mut Context<Self>| {
+            let base = div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(9.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer();
+
+            let styled = if active {
+                base.bg(theme.surface_selected)
+                    .border_1()
+                    .border_color(theme.accent_primary)
+            } else {
+                base.hover(|s| s.bg(theme.surface_elevated))
+            };
+
+            styled
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    this.select_section(target.clone(), cx);
+                }))
+                .child(svg().path(icon_path).size(px(15.0)).text_color(icon_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            theme.text_bright
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .font_family(MONO_FONT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(theme.accent_command)
+                        .child(cmd_hint),
+                )
+        };
+
+        div()
+            .id("overlay-backdrop-brand")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.overlay = OverlayKind::None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("spotiflow-brand-menu-card")
+                    .absolute()
+                    .top(px(52.0))
+                    .left(px(68.0))
+                    .w(px(256.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(6.0))
+                            .pb(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_secondary)
+                                    .child("SPOTIFLOW MENU"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_subtle)
+                                    .child("♬ title ▾"),
+                            ),
+                    )
+                    .child(menu_row(
+                        "brand-menu-recent",
+                        "icons/clock.svg",
+                        theme.accent_connected,
+                        "Recently Played",
+                        ":recently",
+                        recent_active,
+                        NavSection::Recent,
+                        cx,
+                    ))
+                    .child(menu_row(
+                        "brand-menu-top",
+                        "icons/star.svg",
+                        theme.accent_secondary,
+                        "Top Tracks",
+                        ":top",
+                        top_active,
+                        NavSection::TopTracks,
+                        cx,
+                    ))
+                    .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .pt(px(4.0))
+                            .pb(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Click ♬ spotiflow ▾ anytime"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_subtle)
+                                    .child("Esc"),
+                            ),
+                    ),
+            )
     }
 
     /// Figma `Overlay — Theme Burger Menu` (`14:1037`, 280px width anchored top-right)

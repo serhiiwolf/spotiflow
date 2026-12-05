@@ -1,16 +1,23 @@
-use crate::models::{format_total_duration, ConnectionState, NavSection, UiCommand};
+use crate::models::{
+    format_total_duration, ConnectionState, HomeMix, HomeMixFilter, HomeMixSource, NavSection,
+    UiCommand,
+};
 use crate::ui::app::{InputMode, SpotiflowApp};
 use crate::ui::components::{
     cover_thumbnail, hero_cover_art, kbd_badge, play_circle_icon, MONO_FONT,
 };
 use crate::ui::theme::ThemeKind;
-use gpui::{div, prelude::*, px, svg, uniform_list, Context, FontWeight, SharedString};
+use gpui::{
+    div, img, prelude::*, px, rgb, rgba, svg, uniform_list, AnyElement, Context, FontWeight,
+    ObjectFit, SharedString,
+};
 
 impl SpotiflowApp {
     pub fn render_content(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
 
         let body = match &self.active_section {
+            NavSection::Home => self.render_home_screen(cx).into_any_element(),
             NavSection::Search => self.render_search_screen(cx).into_any_element(),
             NavSection::Settings => self.render_settings_screen(cx).into_any_element(),
             NavSection::PlaylistsOverview => {
@@ -85,11 +92,593 @@ impl SpotiflowApp {
             .min_w(px(0.0))
             .h_full()
             .bg(theme.surface_canvas)
-            .px(px(28.0))
-            .pt(px(24.0))
-            .pb(px(20.0))
+            .px(px(24.0))
+            .pt(px(20.0))
+            .pb(px(18.0))
             .overflow_hidden()
             .child(body)
+    }
+
+    /// Figma `Spotiflow — 00 Home (Gruvbox Material Dark)` (`37:976`) + `MixCard` (`36:1005`):
+    /// Personalized radio mixes seeded via `librespot` `spclient` (`/inspiredby-mix/v2`) from Top & Recent tracks.
+    fn render_home_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let filter = self.home_filter;
+
+        let filter_chip = |id: &'static str,
+                           label: &'static str,
+                           kind: HomeMixFilter,
+                           cx: &mut Context<Self>| {
+            let active = filter == kind;
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    theme.surface_selected
+                } else {
+                    theme.surface_panel
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.accent_primary
+                } else {
+                    theme.border_default
+                })
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.text_bright
+                } else {
+                    theme.text_secondary
+                })
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme.accent_primary))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.home_filter = kind;
+                    this.selected_mix_index = 0;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let engine_badge_text = if matches!(self.player_connection, ConnectionState::Connected { .. }) {
+            "librespot spclient · SQLite cached"
+        } else {
+            "SQLite cached · connect player for live spclient mixes"
+        };
+
+        let updated_hint = match self.home_updated_at {
+            Some(ts) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(ts);
+                let mins = ((now - ts).max(0)) / 60;
+                if mins < 1 {
+                    "Cached locally · Updated just now".to_string()
+                } else if mins < 60 {
+                    format!("Cached locally · Updated {mins}m ago")
+                } else {
+                    format!("Cached locally · Updated {}h ago", mins / 60)
+                }
+            }
+            None => "TTL 4h · SQLite WAL".to_string(),
+        };
+
+        // Partition visible mixes into shelves while keeping contiguous `global_cursor_ix` for `h/j/k/l`
+        let top_mixes: Vec<&HomeMix> = self
+            .home_mixes
+            .iter()
+            .filter(|m| m.source == HomeMixSource::TopTrack)
+            .collect();
+        let recent_mixes: Vec<&HomeMix> = self
+            .home_mixes
+            .iter()
+            .filter(|m| m.source == HomeMixSource::RecentTrack)
+            .collect();
+
+        let show_top = matches!(filter, HomeMixFilter::All | HomeMixFilter::TopSeeds);
+        let show_recent = matches!(filter, HomeMixFilter::All | HomeMixFilter::RecentSeeds);
+
+        let mut shelves: Vec<AnyElement> = Vec::new();
+        let mut cursor_base = 0usize;
+
+        if self.home_mixes.is_empty() {
+            let empty_msg = if self.is_loading_home {
+                "Generating personalized radio mixes from your Top & Recently Played tracks..."
+            } else if self.web_api_user.is_none() {
+                "Authorize Spotify in ⚙ Settings and start the built-in player to generate your personal mixes."
+            } else {
+                "No mixes cached yet — click ↻ Refresh (or press R) to build mixes from your listening history."
+            };
+            shelves.push(
+                div()
+                    .w_full()
+                    .p(px(28.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(theme.text_secondary)
+                            .child(empty_msg),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            if show_top && !top_mixes.is_empty() {
+                shelves.push(
+                    self.render_mix_shelf(
+                        "top",
+                        "BASED ON YOUR TOP TRACKS",
+                        "Generated via /inspiredby-mix/v2 from your most played tracks",
+                        "h/j/k/l Navigate · Enter Open · Shift+Enter Play",
+                        theme.accent_primary,
+                        &top_mixes,
+                        cursor_base,
+                        0,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                cursor_base += top_mixes.len();
+            }
+
+            if show_recent && !recent_mixes.is_empty() {
+                shelves.push(
+                    self.render_mix_shelf(
+                        "recent",
+                        "INSPIRED BY RECENTLY PLAYED",
+                        "Fresh station playlists seeded from your latest listening session",
+                        &updated_hint,
+                        theme.accent_secondary,
+                        &recent_mixes,
+                        cursor_base,
+                        5,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(18.0))
+            .w_full()
+            // Section A: HomeHeader (`37:1196`)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(11.0))
+                                            .line_height(px(14.0))
+                                            .text_color(theme.accent_radio)
+                                            .child("HOME · PERSONALIZED RADIO MIXES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .line_height(px(14.0))
+                                            .text_color(theme.accent_connected)
+                                            .child(engine_badge_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(22.0))
+                                    .line_height(px(28.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_bright)
+                                    .child("Made From Your Listening"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(filter_chip("home-chip-all", "All Mixes", HomeMixFilter::All, cx))
+                            .child(filter_chip(
+                                "home-chip-top",
+                                "Top Seeds",
+                                HomeMixFilter::TopSeeds,
+                                cx,
+                            ))
+                            .child(filter_chip(
+                                "home-chip-recent",
+                                "Recent Seeds",
+                                HomeMixFilter::RecentSeeds,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("home-refresh-btn")
+                                    .pl(px(10.0))
+                                    .pr(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.surface_elevated)
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_home_mixes(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/refresh.svg")
+                                            .size(px(13.0))
+                                            .text_color(theme.text_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child(if self.is_loading_home {
+                                                "Refreshing..."
+                                            } else {
+                                                "Refresh"
+                                            }),
+                                    )
+                                    .child(kbd_badge("R", &theme)),
+                            ),
+                    ),
+            )
+            // Scrollable shelves body so compact resized windows scroll smoothly
+            .child(
+                div()
+                    .id("home-shelves-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .gap(px(18.0))
+                    .overflow_y_scroll()
+                    .children(shelves),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_mix_shelf(
+        &self,
+        shelf_key: &'static str,
+        eyebrow: &'static str,
+        subtitle: &'static str,
+        right_hint: &str,
+        eyebrow_color: gpui::Rgba,
+        mixes: &[&HomeMix],
+        cursor_base: usize,
+        palette_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme();
+        let right_text = SharedString::from(right_hint.to_string());
+
+        // Rich moody cover backdrop tints matching Figma `Spotiflow — 00 Home`
+        const COVER_BACKDROPS: [(u32, u32); 6] = [
+            (0x3B2838, 0xD3869B),
+            (0x24343B, 0x7DAEA3),
+            (0x383222, 0xD8A657),
+            (0x273629, 0xA9B665),
+            (0x3D2525, 0xEA6962),
+            (0x2A2F3D, 0x89B482),
+        ];
+
+        let cards = mixes.iter().enumerate().map(|(local_ix, mix)| {
+            let global_ix = cursor_base + local_ix;
+            let is_selected = self.selected_mix_index == global_ix;
+            let (bg_hex, glow_hex) = COVER_BACKDROPS[(palette_offset + local_ix) % COVER_BACKDROPS.len()];
+
+            let cached_cover = mix
+                .cover_url
+                .as_deref()
+                .and_then(|u| self.cover_paths.get(u).cloned());
+
+            let title = SharedString::from(mix.title.clone());
+            let sub = SharedString::from(mix.subtitle.clone());
+            let tag = SharedString::from(mix.tag_label.clone());
+            let monogram = SharedString::from(mix.monogram.clone());
+            let badge = SharedString::from(mix.seed_badge.clone());
+            let count_txt = SharedString::from(format!("{} tracks", mix.track_count));
+
+            let card_base = div()
+                .id((shelf_key, local_ix))
+                .flex_1()
+                .min_w(px(148.0))
+                .h(px(256.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .cursor_pointer();
+
+            let card_styled = if is_selected {
+                card_base
+                    .bg(theme.surface_selected)
+                    .border_1()
+                    .border_color(theme.accent_primary)
+            } else {
+                card_base
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .hover(|s| {
+                        s.bg(theme.surface_elevated)
+                            .border_color(theme.border_default)
+                    })
+            };
+
+            let cover_visual: AnyElement = if let Some(path) = cached_cover {
+                img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .relative()
+                    .bg(rgb(bg_hex))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(76.0))
+                            .top(px(26.0))
+                            .size(px(136.0))
+                            .rounded_full()
+                            .bg(rgb(glow_hex))
+                            .opacity(0.26),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(118.0))
+                            .top(px(68.0))
+                            .size(px(52.0))
+                            .rounded_full()
+                            .bg(rgba(0x1816168C)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(10.0))
+                            .bottom(px(10.0))
+                            .font_family(MONO_FONT)
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(19.0))
+                            .line_height(px(24.0))
+                            .text_color(rgb(0xDDC7A1))
+                            .whitespace_nowrap()
+                            .child(monogram),
+                    )
+                    .into_any_element()
+            };
+
+            card_styled
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_mix_index = global_ix;
+                    this.activate_home_mix(global_ix, false, cx);
+                }))
+                // 1. CoverArt (`148px` height, rounded `6px`)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(148.0))
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .relative()
+                        .bg(rgb(bg_hex))
+                        .child(cover_visual)
+                        // Top-left `MixTypePill`
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(8.0))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(rgba(0x1B1B1BDC))
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(10.0))
+                                .line_height(px(13.0))
+                                .text_color(theme.accent_radio)
+                                .child(tag),
+                        )
+                        // Bottom-right `QuickPlayBadge` (`34×34` circle — plays mix directly on click!)
+                        .children(is_selected.then(|| {
+                            div()
+                                .id(("mix-quick-play", global_ix))
+                                .absolute()
+                                .right(px(8.0))
+                                .bottom(px(8.0))
+                                .size(px(34.0))
+                                .rounded_full()
+                                .bg(theme.accent_primary)
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.selected_mix_index = global_ix;
+                                    this.activate_home_mix(global_ix, true, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/play.svg")
+                                        .size(px(14.0))
+                                        .text_color(theme.text_on_accent),
+                                )
+                        })),
+                )
+                // 2. MixMeta
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .line_height(px(19.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_selected {
+                                    theme.text_bright
+                                } else {
+                                    theme.text_primary
+                                })
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(theme.text_secondary)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(sub),
+                        ),
+                )
+                // 3. MixFooter
+                .child(
+                    div()
+                        .mt_auto()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(if is_selected {
+                                    theme.accent_primary
+                                } else {
+                                    eyebrow_color
+                                })
+                                .whitespace_nowrap()
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .child(count_txt),
+                        ),
+                )
+        });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .text_color(eyebrow_color)
+                                    .whitespace_nowrap()
+                                    .child(eyebrow),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                            .text_color(theme.text_subtle)
+                            .whitespace_nowrap()
+                            .child(right_text),
+                    ),
+            )
+            .child(div().w_full().flex().gap(px(16.0)).children(cards))
     }
 
     fn render_collection_screen(

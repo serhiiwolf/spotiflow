@@ -30,8 +30,52 @@ pub struct Playlist {
     pub cover_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HomeMixSource {
+    TopTrack,
+    RecentTrack,
+}
+
+impl HomeMixSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HomeMixSource::TopTrack => "top",
+            HomeMixSource::RecentTrack => "recent",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Self {
+        match raw {
+            "recent" => HomeMixSource::RecentTrack,
+            _ => HomeMixSource::TopTrack,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeMixFilter {
+    All,
+    TopSeeds,
+    RecentSeeds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeMix {
+    pub playlist_id: String,
+    pub playlist_uri: String,
+    pub title: String,
+    pub subtitle: String,
+    pub seed_badge: String,
+    pub tag_label: String,
+    pub monogram: String,
+    pub track_count: u32,
+    pub cover_url: Option<String>,
+    pub source: HomeMixSource,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavSection {
+    Home,
     LikedSongs,
     PlaylistsOverview,
     Search,
@@ -132,6 +176,9 @@ pub enum UiCommand {
     LoadTopTracks,
     LoadPlaylists,
     LoadPlaylistTracks(String),
+    LoadHomeMixes {
+        force_refresh: bool,
+    },
     Search(String),
     PrefetchCovers(Vec<String>),
     Shutdown,
@@ -152,6 +199,10 @@ pub enum CoreEvent {
     RecentTracksLoaded(Vec<Track>),
     TopTracksLoaded(Vec<Track>),
     PlaylistsLoaded(Vec<Playlist>),
+    HomeMixesLoaded {
+        mixes: Vec<HomeMix>,
+        updated_at: i64,
+    },
     PlaylistTracksLoaded {
         playlist_id: String,
         tracks: Vec<Track>,

@@ -1,6 +1,7 @@
 use crate::bridge::CoreBridge;
 use crate::models::{
-    ConnectionState, CoreEvent, NavSection, PlaybackSnapshot, Playlist, Track, UiCommand,
+    ConnectionState, CoreEvent, HomeMix, HomeMixFilter, HomeMixSource, NavSection,
+    PlaybackSnapshot, Playlist, Track, UiCommand,
 };
 use crate::ui::components::UI_FONT;
 use crate::ui::image_cache::BoundedLruImageCache;
@@ -22,6 +23,7 @@ pub enum InputMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
     None,
+    BrandMenu,
     ThemeMenu,
     CommandPalette,
 }
@@ -44,6 +46,11 @@ pub struct SpotiflowApp {
     pub recent_tracks: Vec<Track>,
     pub top_tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
+    pub home_mixes: Vec<HomeMix>,
+    pub home_updated_at: Option<i64>,
+    pub home_filter: HomeMixFilter,
+    pub selected_mix_index: usize,
+    pub is_loading_home: bool,
     pub active_playlist_tracks: Vec<Track>,
     pub active_playlist_total: usize,
     pub is_loading_collection: bool,
@@ -94,7 +101,7 @@ impl SpotiflowApp {
             focus_handle,
             theme_kind,
             ui_prefs_path,
-            active_section: NavSection::LikedSongs,
+            active_section: NavSection::Home,
             overlay: OverlayKind::None,
             input_mode: InputMode::Normal,
             player_connection: ConnectionState::Disconnected,
@@ -107,13 +114,18 @@ impl SpotiflowApp {
             recent_tracks: Vec::new(),
             top_tracks: Vec::new(),
             playlists: Vec::new(),
+            home_mixes: Vec::new(),
+            home_updated_at: None,
+            home_filter: HomeMixFilter::All,
+            selected_mix_index: 0,
+            is_loading_home: true,
             active_playlist_tracks: Vec::new(),
             active_playlist_total: 0,
-            is_loading_collection: true,
+            is_loading_collection: false,
             search_results: Vec::new(),
             search_query: String::new(),
             command_input: String::new(),
-            last_command_hint: "pl synthwave".to_string(),
+            last_command_hint: "recently".to_string(),
             selected_row: Some(0),
             status_banner: None,
             track_list_scroll: UniformListScrollHandle::new(),
@@ -178,6 +190,7 @@ impl SpotiflowApp {
             CoreEvent::WebApiAuthRequired { has_client_id } => {
                 self.has_client_id = has_client_id;
                 self.is_loading_collection = false;
+                self.is_loading_home = false;
                 if !has_client_id {
                     self.active_section = NavSection::Settings;
                 }
@@ -187,6 +200,7 @@ impl SpotiflowApp {
             }
             CoreEvent::ErrorMessage(err) => {
                 self.is_loading_collection = false;
+                self.is_loading_home = false;
                 self.status_banner = Some((err, true));
             }
             CoreEvent::PlaybackUpdated(snapshot) => {
@@ -244,14 +258,15 @@ impl SpotiflowApp {
                 }
             }
             CoreEvent::PlaylistsLoaded(playlists) => {
-                let first_pl = playlists.first().map(|p| (p.id.clone(), p.name.clone()));
                 self.playlists = playlists;
-                // Auto-open first playlist if user hasn't loaded liked songs yet and is on PlaylistsOverview
-                if self.active_section == NavSection::PlaylistsOverview {
-                    if let Some((id, name)) = first_pl {
-                        self.select_section(NavSection::Playlist { id, name }, cx);
-                        return;
-                    }
+            }
+            CoreEvent::HomeMixesLoaded { mixes, updated_at } => {
+                self.home_mixes = mixes;
+                self.home_updated_at = Some(updated_at);
+                self.is_loading_home = false;
+                let count = self.filtered_home_mixes().len();
+                if count > 0 && self.selected_mix_index >= count {
+                    self.selected_mix_index = 0;
                 }
             }
             CoreEvent::PlaylistTracksLoaded {
@@ -327,7 +342,49 @@ impl SpotiflowApp {
             NavSection::Queue => &self.playback.queue,
             NavSection::Playlist { .. } => &self.active_playlist_tracks,
             NavSection::Search => &self.search_results,
-            NavSection::PlaylistsOverview | NavSection::Settings => &[],
+            NavSection::Home | NavSection::PlaylistsOverview | NavSection::Settings => &[],
+        }
+    }
+
+    pub fn filtered_home_mixes(&self) -> Vec<&HomeMix> {
+        self.home_mixes
+            .iter()
+            .filter(|m| match self.home_filter {
+                HomeMixFilter::All => true,
+                HomeMixFilter::TopSeeds => m.source == HomeMixSource::TopTrack,
+                HomeMixFilter::RecentSeeds => m.source == HomeMixSource::RecentTrack,
+            })
+            .collect()
+    }
+
+    pub fn refresh_home_mixes(&mut self, cx: &mut Context<Self>) {
+        self.is_loading_home = true;
+        self.last_command_hint = "home refresh".to_string();
+        self.status_banner = Some((
+            "Refreshing personalized mixes via librespot spclient...".to_string(),
+            false,
+        ));
+        self.bridge
+            .send(UiCommand::LoadHomeMixes { force_refresh: true });
+        cx.notify();
+    }
+
+    pub fn activate_home_mix(&mut self, index: usize, play_immediately: bool, cx: &mut Context<Self>) {
+        let Some(mix) = self.filtered_home_mixes().get(index).cloned().cloned() else {
+            return;
+        };
+        if play_immediately {
+            self.status_banner = Some((format!("Playing mix '{}'...", mix.title), false));
+            self.bridge.send(UiCommand::PlayUri(mix.playlist_uri));
+            cx.notify();
+        } else {
+            self.select_section(
+                NavSection::Playlist {
+                    id: mix.playlist_id,
+                    name: mix.title,
+                },
+                cx,
+            );
         }
     }
 
@@ -353,6 +410,14 @@ impl SpotiflowApp {
         }
 
         match &section {
+            NavSection::Home => {
+                self.last_command_hint = "recently".to_string();
+                if self.home_mixes.is_empty() {
+                    self.is_loading_home = true;
+                    self.bridge
+                        .send(UiCommand::LoadHomeMixes { force_refresh: false });
+                }
+            }
             NavSection::LikedSongs => {
                 self.last_command_hint = "liked".to_string();
                 if self.liked_songs.is_empty() {
@@ -363,7 +428,7 @@ impl SpotiflowApp {
                 }
             }
             NavSection::Recent => {
-                self.last_command_hint = "recent".to_string();
+                self.last_command_hint = "recently".to_string();
                 self.is_loading_collection = self.recent_tracks.is_empty();
                 self.bridge.send(UiCommand::LoadRecentTracks);
             }
@@ -525,9 +590,17 @@ impl SpotiflowApp {
                     }
                 }
             }
+            "home" => {
+                if rest.eq_ignore_ascii_case("refresh") {
+                    self.select_section(NavSection::Home, cx);
+                    self.refresh_home_mixes(cx);
+                    return;
+                }
+                self.select_section(NavSection::Home, cx);
+            }
             "liked" | "fav" => self.select_section(NavSection::LikedSongs, cx),
-            "recent" => self.select_section(NavSection::Recent, cx),
-            "top" => self.select_section(NavSection::TopTracks, cx),
+            "recently" | "recent" => self.select_section(NavSection::Recent, cx),
+            "top" | "toptracks" => self.select_section(NavSection::TopTracks, cx),
             "q" | "queue" => self.select_section(NavSection::Queue, cx),
             "settings" | "config" => self.select_section(NavSection::Settings, cx),
             "s" | "search" => {
@@ -725,45 +798,39 @@ impl SpotiflowApp {
                     return;
                 }
                 "1" => {
-                    self.select_section(NavSection::LikedSongs, cx);
+                    self.select_section(NavSection::Home, cx);
                     return;
                 }
                 "2" => {
-                    if let Some(first) = self.playlists.first().cloned() {
-                        self.select_section(
-                            NavSection::Playlist {
-                                id: first.id,
-                                name: first.name,
-                            },
-                            cx,
-                        );
-                    } else {
-                        self.select_section(NavSection::PlaylistsOverview, cx);
-                    }
+                    self.select_section(NavSection::LikedSongs, cx);
                     return;
                 }
                 "3" => {
-                    self.select_section(NavSection::Search, cx);
+                    self.select_section(NavSection::PlaylistsOverview, cx);
                     return;
                 }
-                "4" => {
-                    self.select_section(NavSection::Recent, cx);
+                "h" if self.active_section == NavSection::Home => {
+                    self.move_home_cursor(-1, cx);
                     return;
                 }
-                "5" => {
-                    self.select_section(NavSection::TopTracks, cx);
-                    return;
-                }
-                "6" => {
-                    self.select_section(NavSection::Queue, cx);
+                "l" if self.active_section == NavSection::Home => {
+                    self.move_home_cursor(1, cx);
                     return;
                 }
                 "j" => {
-                    self.move_cursor(1, cx);
+                    if self.active_section == NavSection::Home {
+                        self.move_home_cursor(5, cx);
+                    } else {
+                        self.move_cursor(1, cx);
+                    }
                     return;
                 }
                 "k" => {
-                    self.move_cursor(-1, cx);
+                    if self.active_section == NavSection::Home {
+                        self.move_home_cursor(-5, cx);
+                    } else {
+                        self.move_cursor(-1, cx);
+                    }
                     return;
                 }
                 "s" => {
@@ -781,7 +848,11 @@ impl SpotiflowApp {
                     return;
                 }
                 "R" => {
-                    self.trigger_radio_similar(5, cx);
+                    if self.active_section == NavSection::Home {
+                        self.refresh_home_mixes(cx);
+                    } else {
+                        self.trigger_radio_similar(5, cx);
+                    }
                     return;
                 }
                 "n" | ">" => {
@@ -812,15 +883,43 @@ impl SpotiflowApp {
 
         match key {
             "space" => self.bridge.send(UiCommand::TogglePlayPause),
-            "down" => self.move_cursor(1, cx),
-            "up" => self.move_cursor(-1, cx),
+            "left" if self.active_section == NavSection::Home => self.move_home_cursor(-1, cx),
+            "right" if self.active_section == NavSection::Home => self.move_home_cursor(1, cx),
+            "down" => {
+                if self.active_section == NavSection::Home {
+                    self.move_home_cursor(5, cx);
+                } else {
+                    self.move_cursor(1, cx);
+                }
+            }
+            "up" => {
+                if self.active_section == NavSection::Home {
+                    self.move_home_cursor(-5, cx);
+                } else {
+                    self.move_cursor(-1, cx);
+                }
+            }
             "enter" => {
-                if let Some(ix) = self.selected_row {
+                if self.active_section == NavSection::Home {
+                    let play_now = event.keystroke.modifiers.shift;
+                    self.activate_home_mix(self.selected_mix_index, play_now, cx);
+                } else if let Some(ix) = self.selected_row {
                     self.activate_visible_row(ix, false, cx);
                 }
             }
             _ => {}
         }
+    }
+
+    fn move_home_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.filtered_home_mixes().len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.selected_mix_index as isize;
+        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+        self.selected_mix_index = next;
+        cx.notify();
     }
 
     fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {

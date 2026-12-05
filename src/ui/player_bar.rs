@@ -542,9 +542,11 @@ impl SpotiflowApp {
                             .text_color(theme.chrome_subtle)
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(
-                                "Space Play/Pause · j/k Move · 1-6 Nav · s Shuffle · R Similar · : Command",
-                            ),
+                            .child(if self.active_section == NavSection::Home {
+                                "Space Play/Pause · h/j/k/l Mixes · Enter Open · 1-3 Library · / Search · :recently :top"
+                            } else {
+                                "Space Play/Pause · j/k Move · 1-3 Library · / Search · R Similar · :recently :top"
+                            }),
                     ),
             )
     }
