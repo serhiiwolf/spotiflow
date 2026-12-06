@@ -452,12 +452,12 @@ fn paint_plasma(
     window: &mut Window,
 ) {
     let theme = &snap.theme;
-    let cols = 20_usize;
-    let rows = 11_usize;
-    let pad_x = (w * 0.05).clamp(20.0, 64.0);
-    let pad_y = (h * 0.06).clamp(16.0, 48.0);
-    let cell_w = ((w - pad_x * 2.0) / cols as f32).max(8.0);
-    let cell_h = ((h - pad_y * 2.0) / rows as f32).max(8.0);
+    let cols = 40_usize;
+    let rows = 22_usize;
+    let pad_x = (w * 0.03).clamp(14.0, 44.0);
+    let pad_y = (h * 0.04).clamp(12.0, 36.0);
+    let cell_w = ((w - pad_x * 2.0) / cols as f32).max(5.0);
+    let cell_h = ((h - pad_y * 2.0) / rows as f32).max(5.0);
     let t = snap.phase;
 
     for r in 0..rows {
@@ -469,25 +469,25 @@ fn paint_plasma(
             let dy = ny - 0.5;
             let dist = (dx * dx + dy * dy).sqrt();
 
-            let v1 = (nx * 6.2 + t * 1.1).sin();
-            let v2 = (ny * 5.0 - t * 0.85).cos();
-            let v3 = ((dist * 10.5) - t * (1.8 + snap.bass * 1.4 + snap.treble * 0.8)).sin();
+            let v1 = (nx * 7.4 + t * 1.15).sin();
+            let v2 = (ny * 6.0 - t * 0.90).cos();
+            let v3 = ((dist * 12.5) - t * (1.85 + snap.bass * 1.45 + snap.treble * 0.85)).sin();
             let field = ((v1 + v2 + v3) / 3.0 + 1.0) * 0.5;
             let intensity = (field * 0.65 + band * 0.45 + snap.beat_pulse * 0.18).clamp(0.0, 1.0);
 
             let color = band_color((field * 0.75 + nx * 0.25).clamp(0.0, 1.0), theme);
-            let inset = (1.0 - intensity) * 4.5 + 1.5;
-            let bw = (cell_w - inset * 2.0).max(3.0);
-            let bh = (cell_h - inset * 2.0).max(3.0);
+            let inset = (1.0 - intensity) * 2.6 + 0.9;
+            let bw = (cell_w - inset * 2.0).max(2.5);
+            let bh = (cell_h - inset * 2.0).max(2.5);
             let bx = ox + pad_x + c as f32 * cell_w + (cell_w - bw) * 0.5;
             let by = oy + pad_y + r as f32 * cell_h + (cell_h - bh) * 0.5;
 
             window.paint_quad(
                 fill(
                     Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
-                    with_alpha(color, 0.14 + intensity * 0.72),
+                    with_alpha(color, 0.14 + intensity * 0.76),
                 )
-                .corner_radii(px((bw.min(bh) * 0.32).min(8.0))),
+                .corner_radii(px((bw.min(bh) * 0.30).min(5.0))),
             );
         }
     }
@@ -750,7 +750,24 @@ fn paint_fractal(
     let theme = &snap.theme;
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
-    let max_dim = (w * w + h * h).sqrt() * 0.64;
+    let lens_r = w.min(h) * 0.50;
+    let max_dim = (w * w + h * h).sqrt() * 0.68;
+
+    // Reactive spherical Fisheye lens warp: bulges center toward viewer and curves outer edges
+    // into a wide-angle dome that breathes with bass & beat transients!
+    let fish_k = 1.65 + snap.bass * 0.85 + snap.beat_pulse * 0.45;
+    let fish_norm = 1.0 / fish_k.atan();
+    let fisheye = |x: f32, y: f32| -> (f32, f32) {
+        let dx = (x - cx) / lens_r;
+        let dy = (y - cy) / lens_r;
+        let r = (dx * dx + dy * dy).sqrt();
+        if r < 1e-4 {
+            return (cx, cy);
+        }
+        let r_warped = (r * fish_k).atan() * fish_norm * 1.18;
+        let scale = r_warped / r;
+        (cx + dx * scale * lens_r, cy + dy * scale * lens_r)
+    };
 
     // Continuous infinite logarithmic zoom progression
     let continuous_gen = snap.phase * 0.46;
@@ -760,15 +777,23 @@ fn paint_fractal(
     let generations = 13_usize;
     let symmetry = 8_usize; // rich 8-fold kaleidoscopic fractal mandala
 
-    // Radial kaleidoscopic guide rays batched into 1 PathBuilder (16x fewer tessellations!)
+    // Fisheye-curved radial kaleidoscopic guide rays batched into 1 PathBuilder
     let mut rays_pb = PathBuilder::stroke(px(1.4 + snap.bass * 1.0));
     for s in 0..(symmetry * 2) {
         let a = snap.phase * 0.12 + (s as f32 / (symmetry * 2) as f32) * 2.0 * PI;
-        rays_pb.move_to(point(px(cx), px(cy)));
-        rays_pb.line_to(point(px(cx + a.cos() * max_dim), px(cy + a.sin() * max_dim)));
+        let ray_steps = 8_usize;
+        for step in 0..=ray_steps {
+            let f = step as f32 / ray_steps as f32;
+            let (wx, wy) = fisheye(cx + a.cos() * max_dim * f, cy + a.sin() * max_dim * f);
+            if step == 0 {
+                rays_pb.move_to(point(px(wx), px(wy)));
+            } else {
+                rays_pb.line_to(point(px(wx), px(wy)));
+            }
+        }
     }
     if let Ok(path) = rays_pb.build() {
-        window.paint_path(path, with_alpha(theme.accent_connected, 0.12 + snap.bass * 0.14));
+        window.paint_path(path, with_alpha(theme.accent_connected, 0.13 + snap.bass * 0.15));
     }
 
     let mut prev_outer_pts: Option<Vec<(f32, f32)>> = None;
@@ -776,14 +801,14 @@ fn paint_fractal(
     for g in 0..generations {
         let depth = g as f32 + frac_zoom; // 0.0 .. 13.0
         let norm_depth = depth / generations as f32;
-        let radius = 8.0 * 1.44_f32.powf(depth);
-        if radius > max_dim * 1.35 {
+        let radius = 8.0 * 1.48_f32.powf(depth);
+        if radius > max_dim * 1.45 {
             prev_outer_pts = None;
             continue;
         }
 
         let fade_in = (depth / 1.4).clamp(0.0, 1.0);
-        let fade_out = ((max_dim * 1.28 - radius) / (max_dim * 0.42)).clamp(0.0, 1.0);
+        let fade_out = ((max_dim * 1.38 - radius) / (max_dim * 0.45)).clamp(0.0, 1.0);
         let gen_alpha = fade_in * fade_out;
         if gen_alpha < 0.03 {
             prev_outer_pts = None;
@@ -806,8 +831,10 @@ fn paint_fractal(
         let pulse_r = radius * (1.0 + band_energy * 0.18 + snap.beat_pulse * 0.07);
         let inner_ratio = 0.58 + 0.14 * (snap.phase * 0.75 + depth * 0.35).sin() + snap.bass * 0.08;
 
+        // Build raw star vertices, then subdivide edges (3 steps/edge) through fisheye lens
+        // so straight fractal edges bend into lush spherical arcs!
         let verts = symmetry * 2;
-        let mut pts = Vec::with_capacity(verts + 1);
+        let mut raw_verts = Vec::with_capacity(verts + 1);
         let mut outer_pts = Vec::with_capacity(symmetry);
         for v in 0..=verts {
             let k = v % verts;
@@ -817,12 +844,27 @@ fn paint_fractal(
             } else {
                 pulse_r * inner_ratio
             };
-            let px_c = cx + a.cos() * r;
-            let py_c = cy + a.sin() * r;
-            pts.push(point(px(px_c), px(py_c)));
+            let rx = cx + a.cos() * r;
+            let ry = cy + a.sin() * r;
+            raw_verts.push((rx, ry));
             if k % 2 == 0 && v < verts {
-                outer_pts.push((px_c, py_c));
+                outer_pts.push(fisheye(rx, ry));
             }
+        }
+
+        let subdiv = if radius > 55.0 { 3_usize } else { 1_usize };
+        let mut pts = Vec::with_capacity(verts * subdiv + 1);
+        for v in 0..verts {
+            let (x0, y0) = raw_verts[v];
+            let (x1, y1) = raw_verts[v + 1];
+            for s in 0..subdiv {
+                let f = s as f32 / subdiv as f32;
+                let (wx, wy) = fisheye(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+                pts.push(point(px(wx), px(wy)));
+            }
+        }
+        if let Some(&first) = pts.first() {
+            pts.push(first);
         }
 
         // 1. Translucent glowing filled fractal facet (only on mid/large layers)
@@ -844,7 +886,7 @@ fn paint_fractal(
             }
         }
 
-        // 2. Crisp main fractal star contour + inter-generation web in ONE PathBuilder
+        // 2. Crisp fisheye-curved main fractal star contour
         let stroke_w = (1.5 + norm_depth * 3.0 + band_energy * 2.0).clamp(1.4, 5.8);
         let mut core_pb = PathBuilder::stroke(px(stroke_w));
         for (ix, &pt) in pts.iter().enumerate() {
@@ -861,8 +903,8 @@ fn paint_fractal(
             );
         }
 
-        // 3. Batch all 8 child sub-fractal stars + inter-gen web spokes into ONE PathBuilder!
-        if radius > 28.0 && radius < max_dim * 1.05 {
+        // 3. Batch all 8 fisheye-warped child sub-fractal stars + inter-gen web spokes into ONE PathBuilder!
+        if radius > 28.0 && radius < max_dim * 1.15 {
             let sub_r = pulse_r * (0.24 + band_energy * 0.10 + snap.treble * 0.07);
             let sub_alpha = (gen_alpha * (0.50 + band_energy * 0.40)).clamp(0.05, 0.90);
             let sub_sw = (1.2 + norm_depth * 1.5).clamp(1.1, 2.8);
@@ -878,12 +920,15 @@ fn paint_fractal(
             }
 
             let sub_verts = 8_usize;
-            for &(vx, vy) in &outer_pts {
+            for v_idx in 0..symmetry {
+                let (raw_vx, raw_vy) = raw_verts[v_idx * 2];
+                let (vx, vy) = outer_pts[v_idx];
                 for j in 0..=sub_verts {
                     let jk = j % sub_verts;
                     let sa = -rot * 1.6 + (jk as f32 / sub_verts as f32) * 2.0 * PI;
                     let sr = if jk % 2 == 0 { sub_r } else { sub_r * 0.50 };
-                    let sp = point(px(vx + sa.cos() * sr), px(vy + sa.sin() * sr));
+                    let (swx, swy) = fisheye(raw_vx + sa.cos() * sr, raw_vy + sa.sin() * sr);
+                    let sp = point(px(swx), px(swy));
                     if j == 0 {
                         sub_batch.move_to(sp);
                     } else {
@@ -892,7 +937,7 @@ fn paint_fractal(
                 }
 
                 // Glowing luminous vertex orb (fast GPU quad)
-                let node_r = (2.2 + norm_depth * 2.8 + band_energy * 2.2).clamp(2.0, 7.0);
+                let node_r = (2.2 + norm_depth * 2.6 + band_energy * 2.0).clamp(2.0, 6.8);
                 window.paint_quad(
                     fill(
                         Bounds::new(
@@ -910,6 +955,23 @@ fn paint_fractal(
         }
 
         prev_outer_pts = Some(outer_pts);
+    }
+
+    // 4. Subtle glass fisheye lens aperture rim framing the spherical warp
+    let rim_r = lens_r * 1.14;
+    let mut rim_pb = PathBuilder::stroke(px(2.0 + snap.beat_pulse * 1.5));
+    let rim_segs = 56_usize;
+    for s in 0..=rim_segs {
+        let a = (s as f32 / rim_segs as f32) * 2.0 * PI;
+        let pt = point(px(cx + a.cos() * rim_r), px(cy + a.sin() * rim_r));
+        if s == 0 {
+            rim_pb.move_to(pt);
+        } else {
+            rim_pb.line_to(pt);
+        }
+    }
+    if let Ok(path) = rim_pb.build() {
+        window.paint_path(path, with_alpha(theme.accent_info, 0.18 + snap.bass * 0.16));
     }
 
     // 5. Radiant multi-ring fractal origin core pulsing at center

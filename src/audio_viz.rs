@@ -552,10 +552,29 @@ impl VizState {
     }
 
     fn step_particles(&mut self, dt: f32, onset_fired: bool) {
-        // 2D divergence-free curl-noise flow field (inspired by prototype/visuals/particles.js)
-        let freq_scale = 4.2 + self.treble * 5.0;
-        let turb = 0.08 + self.bass * 0.24 + self.beat_pulse * 0.14;
-        let t = self.phase * 0.55;
+        // Flow particles stream along morphing geometric attractor shapes
+        // (Torus Knot -> Infinity Lemniscate -> 5-Petal Rose -> Heart -> Twin Galaxy Spiral)
+        // while reacting to bass, frequency bands, and beat onsets.
+        let t = self.phase;
+        let shape_period = 9.0_f32;
+        let shape_clock = self.elapsed_sec / shape_period;
+        let shape_a = (shape_clock.floor() as usize) % 5;
+        let shape_b = (shape_a + 1) % 5;
+        let raw_blend = shape_clock.fract();
+        // Hold each shape cleanly for ~72% of its cycle, then smoothly morph over the last ~28%
+        let morph = if raw_blend < 0.72 {
+            0.0
+        } else {
+            let x = ((raw_blend - 0.72) / 0.28).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+
+        let pulse_scale = 1.0 + self.bass * 0.16 + self.beat_pulse * 0.12;
+        let rot = t * 0.18;
+        let (sin_r, cos_r) = rot.sin_cos();
+        let turb = 0.025 + self.treble * 0.045;
+        let spring = 5.2 + self.mid * 3.0;
+        let damping = (-dt * 5.2).exp();
 
         for (i, p) in self.particles.iter_mut().enumerate() {
             let band = self.bars[(i * NUM_BANDS) / NUM_PARTICLES];
@@ -565,38 +584,98 @@ impl VizState {
             }
             p.trail[0] = (p.x, p.y);
 
-            // Analytic 2D stream-function curl: vx = d(psi)/dy, vy = -d(psi)/dx
-            let sx = p.x * freq_scale + t;
-            let sy = p.y * freq_scale - t * 0.7;
-            let curl_x = (sy.cos() * sx.sin() + (sy * 1.7 + t).cos() * 0.5) * turb;
-            let curl_y = -(sx.cos() * sy.sin() + (sx * 1.5 - t).sin() * 0.5) * turb;
+            // Parameter `u` flows continuously along the shape so streams trace the contour
+            let frac = i as f32 / NUM_PARTICLES as f32;
+            let u = frac * 2.0 * PI + t * (0.48 + (i % 3) as f32 * 0.07);
+            let (ax, ay) = flow_shape_point(shape_a, u, i);
+            let (bx, by) = if morph > 0.001 {
+                flow_shape_point(shape_b, u, i)
+            } else {
+                (ax, ay)
+            };
+            let mut sx = ax + (bx - ax) * morph;
+            let mut sy = ay + (by - ay) * morph;
 
-            p.vx = p.vx * 0.88 + curl_x * 0.24;
-            p.vy = p.vy * 0.88 + curl_y * 0.24;
+            // Gentle band-driven radial breathing + slow rotation
+            let band_boost = pulse_scale * (1.0 + band * 0.22);
+            sx *= band_boost;
+            sy *= band_boost;
+            let rx = sx * cos_r - sy * sin_r;
+            let ry = sx * sin_r + sy * cos_r;
 
-            // Radial kick burst on beat onset
-            if onset_fired && i % 3 == 0 {
+            // Aspect-balanced target in normalized [0..1] screen space
+            let target_x = (0.5 + rx * 0.34).clamp(0.06, 0.94);
+            let target_y = (0.5 + ry * 0.40).clamp(0.08, 0.92);
+
+            // Subtle organic curl shimmer so the streams feel fluid, not rigid
+            let curl_x = ((p.y * 7.0 + t * 0.9).sin() + (p.x * 5.0 - t).cos()) * turb;
+            let curl_y = ((p.x * 7.0 - t * 0.8).cos() - (p.y * 5.0 + t).sin()) * turb;
+
+            let ax_f = (target_x - p.x) * spring + curl_x;
+            let ay_f = (target_y - p.y) * spring + curl_y;
+
+            p.vx = (p.vx + ax_f * dt) * damping;
+            p.vy = (p.vy + ay_f * dt) * damping;
+
+            // Punchy outward kick shimmer on beats (springs right back into the figure!)
+            if onset_fired && i % 2 == 0 {
                 let dx = p.x - 0.5;
                 let dy = p.y - 0.5;
                 let len = (dx * dx + dy * dy).sqrt().max(0.04);
-                p.vx += (dx / len) * (0.14 + self.bass * 0.18);
-                p.vy += (dy / len) * (0.12 + self.bass * 0.16);
+                p.vx += (dx / len) * (0.14 + self.bass * 0.20);
+                p.vy += (dy / len) * (0.14 + self.bass * 0.20);
             }
 
-            p.x += p.vx * dt * (1.2 + band * 1.6);
-            p.y += p.vy * dt * (1.2 + band * 1.6);
+            p.x = (p.x + p.vx * dt * (1.6 + band * 1.1)).clamp(0.02, 0.98);
+            p.y = (p.y + p.vy * dt * (1.6 + band * 1.1)).clamp(0.03, 0.97);
             p.energy =
-                (p.energy * 0.80 + (band * 0.85 + self.beat_pulse * 0.35) * 0.20).clamp(0.14, 1.0);
+                (p.energy * 0.78 + (band * 0.85 + self.beat_pulse * 0.35) * 0.22).clamp(0.18, 1.0);
+        }
+    }
+}
 
-            // Soft respawn near center when leaving screen bounds
-            if p.x < 0.02 || p.x > 0.98 || p.y < 0.03 || p.y > 0.97 {
-                let a = self.phase * 1.37 + i as f32 * 1.618;
-                let r = 0.05 + (i % 9) as f32 * 0.015;
-                p.x = 0.5 + a.cos() * r;
-                p.y = 0.5 + a.sin() * r * 0.78;
-                p.vx = a.cos() * 0.08;
-                p.vy = a.sin() * 0.07;
-                p.trail = [(p.x, p.y); TRAIL_LEN];
+/// Evaluates a normalized (-1..1) target point on one of 5 morphing Flow figures.
+fn flow_shape_point(shape: usize, u: f32, idx: usize) -> (f32, f32) {
+    let layer = if idx % 3 == 0 { 0.82 } else { 1.0 };
+    match shape % 5 {
+        // 0: 3-loop Torus Knot / Spirograph Vortex
+        0 => {
+            let r = (0.64 + 0.34 * (3.0 * u).cos()) * layer;
+            (r * (2.0 * u).cos(), r * (2.0 * u).sin())
+        }
+        // 1: Infinity Lemniscate (Bernoulli figure-8)
+        1 => {
+            let s = u.sin();
+            let c = u.cos();
+            let denom = 1.0 + s * s;
+            let scale = 1.12 * layer;
+            ((c / denom) * scale, ((s * c) / denom) * scale * 1.35)
+        }
+        // 2: 5-Petal Rose Mandala
+        2 => {
+            let r = (0.34 + 0.66 * (2.5 * u).cos().abs()) * layer;
+            (r * u.cos(), r * u.sin())
+        }
+        // 3: Parametric Heart
+        3 => {
+            let s = u.sin();
+            let hx = 16.0 * s * s * s;
+            let hy = -(13.0 * u.cos()
+                - 5.0 * (2.0 * u).cos()
+                - 2.0 * (3.0 * u).cos()
+                - (4.0 * u).cos());
+            ((hx / 17.5) * layer, ((hy - 1.5) / 17.5) * layer)
+        }
+        // 4: Twin Galaxy Spiral + Outer Ring
+        _ => {
+            if idx % 4 == 0 {
+                (u.cos() * 0.92, u.sin() * 0.92)
+            } else {
+                let arm = if idx % 2 == 0 { 0.0 } else { PI };
+                let s = ((u * 0.5).sin() * 0.5 + 0.5).clamp(0.08, 1.0);
+                let theta = s * 3.8 * PI + arm;
+                let r = s * 0.95 * layer;
+                (r * theta.cos(), r * theta.sin())
             }
         }
     }

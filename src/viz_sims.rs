@@ -1,12 +1,12 @@
 use crate::audio_viz::NUM_BANDS;
 use std::f32::consts::PI;
 
-pub const FLUID_W: usize = 32;
-pub const FLUID_H: usize = 18;
+pub const FLUID_W: usize = 56;
+pub const FLUID_H: usize = 32;
 pub const FLUID_LEN: usize = FLUID_W * FLUID_H;
 
-pub const REACT_W: usize = 42;
-pub const REACT_H: usize = 24;
+pub const REACT_W: usize = 68;
+pub const REACT_H: usize = 38;
 pub const REACT_LEN: usize = REACT_W * REACT_H;
 
 /// Stam Stable Fluids (2D incompressible Navier-Stokes + dye advection) in pure Rust.
@@ -46,8 +46,8 @@ impl FluidSim {
             dye_b0: vec![0.0; FLUID_LEN],
         };
         // Seed gentle initial ink swirl so opening Fluid mode looks alive immediately
-        sim.splat(0.35, 0.50, 9.0, -5.0, 0.9, 0.7, 0.3, 4.0);
-        sim.splat(0.65, 0.50, -9.0, 5.0, 0.3, 0.85, 0.7, 4.0);
+        sim.splat(0.35, 0.50, 15.0, -8.5, 0.9, 0.7, 0.3, 6.2);
+        sim.splat(0.65, 0.50, -15.0, 8.5, 0.3, 0.85, 0.7, 6.2);
         sim
     }
 
@@ -105,35 +105,35 @@ impl FluidSim {
         let (cr, cg, cb) = palette_weights(centroid);
         let energy = (bass * 0.65 + mid * 0.35).clamp(0.05, 1.0);
 
-        // Two orbiting spectral jets
+        // Two orbiting spectral jets (scaled for 56×32 high-res fluid grid)
         let jx1 = 0.5 + angle.cos() * 0.28;
         let jy1 = 0.5 + angle.sin() * 0.24;
-        let force = 12.0 + energy * 34.0;
+        let force = 20.0 + energy * 58.0;
         self.splat(
             jx1,
             jy1,
             -angle.sin() * force,
             angle.cos() * force,
-            cr * (0.28 + energy * 0.7),
-            cg * (0.28 + energy * 0.7),
-            cb * (0.28 + energy * 0.7),
-            2.8,
+            cr * (0.30 + energy * 0.75),
+            cg * (0.30 + energy * 0.75),
+            cb * (0.30 + energy * 0.75),
+            4.5,
         );
 
         if onset || bass > 0.42 {
             let jx2 = 0.5 + spec_angle.cos() * 0.22;
             let jy2 = 0.5 + spec_angle.sin() * 0.20;
-            let burst = 28.0 + bass * 55.0;
+            let burst = 46.0 + bass * 90.0;
             let (kr, kg, kb) = palette_weights((centroid + 0.38).fract());
             self.splat(
                 jx2,
                 jy2,
                 spec_angle.cos() * burst,
                 spec_angle.sin() * burst,
-                kr * 1.1,
-                kg * 1.1,
-                kb * 1.1,
-                3.6,
+                kr * 1.15,
+                kg * 1.15,
+                kb * 1.15,
+                5.8,
             );
         }
 
@@ -154,7 +154,7 @@ impl FluidSim {
                 self.p[i] = 0.0;
             }
         }
-        for _ in 0..5 {
+        for _ in 0..4 {
             for y in 1..(FLUID_H - 1) {
                 for x in 1..(FLUID_W - 1) {
                     let i = y * FLUID_W + x;
@@ -244,10 +244,12 @@ impl ReactionSim {
             u_next: vec![1.0; REACT_LEN],
             v_next: vec![0.0; REACT_LEN],
         };
-        // Seed initial Turing coral nuclei so the field has living structures immediately
-        sim.seed_circle(REACT_W / 2, REACT_H / 2, 4);
-        sim.seed_circle(REACT_W / 3, REACT_H / 2, 3);
-        sim.seed_circle((REACT_W * 2) / 3, REACT_H / 2, 3);
+        // Seed initial Turing coral nuclei so the high-res 68×38 field has living structures immediately
+        sim.seed_circle(REACT_W / 2, REACT_H / 2, 6);
+        sim.seed_circle(REACT_W / 3, REACT_H / 2, 4);
+        sim.seed_circle((REACT_W * 2) / 3, REACT_H / 2, 4);
+        sim.seed_circle(REACT_W / 2, REACT_H / 3, 4);
+        sim.seed_circle(REACT_W / 2, (REACT_H * 2) / 3, 4);
         sim
     }
 
@@ -283,7 +285,7 @@ impl ReactionSim {
 
         // Seed fresh chemical nuclei on kicks/beats or if total V drops too low
         let v_sum: f32 = self.v.iter().sum();
-        if onset || v_sum < 18.0 {
+        if onset || v_sum < 42.0 {
             let peak_ix = bars
                 .iter()
                 .enumerate()
@@ -291,9 +293,9 @@ impl ReactionSim {
                 .map(|(i, _)| i)
                 .unwrap_or(12);
             let angle = (peak_ix as f32 / NUM_BANDS as f32) * 2.0 * PI + phase * 0.7;
-            let rx = (REACT_W as f32 * (0.5 + angle.cos() * 0.30)) as usize;
-            let ry = (REACT_H as f32 * (0.5 + angle.sin() * 0.28)) as usize;
-            self.seed_circle(rx.min(REACT_W - 1), ry.min(REACT_H - 1), 3);
+            let rx = (REACT_W as f32 * (0.5 + angle.cos() * 0.32)) as usize;
+            let ry = (REACT_H as f32 * (0.5 + angle.sin() * 0.30)) as usize;
+            self.seed_circle(rx.min(REACT_W - 1), ry.min(REACT_H - 1), 4);
         }
 
         // 3 finite-difference PDE substeps per frame for lively organic growth
