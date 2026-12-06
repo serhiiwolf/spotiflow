@@ -1,11 +1,15 @@
 use crate::audio_viz::AudioVizTap;
 use crate::cache::MetadataCache;
 use crate::config::AppConfig;
-use crate::models::{ConnectionState, CoreEvent, HomeMix, HomeMixSource, Track, UiCommand};
+use crate::models::{
+    ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, Track,
+    UiCommand,
+};
 use crate::spotify::api::{PlaylistPageOutcome, SpotifyWebApi};
 use crate::spotify::auth;
 use crate::spotify::player::{
-    fetch_playlist_via_librespot, resolve_radio_mix_via_librespot, NativePlayer,
+    fetch_playlist_via_librespot, is_recoverable_player_error, resolve_radio_mix_via_librespot,
+    NativePlayer,
 };
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use librespot::core::session::Session;
@@ -155,6 +159,12 @@ async fn run_core_loop(
 
     let mut player: Option<NativePlayer> = None;
     let mut web_api: Option<SpotifyWebApi> = None;
+    let mut resume = PlaybackResumeState::default();
+    let mut conn_seq: u64 = 0;
+    let mut user_stopped = false;
+    let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel::<u64>();
+    let mut pending_reconnect_at: Option<tokio::time::Instant> = None;
+    let mut reconnect_attempts: u32 = 0;
 
     let liked_gen = Arc::new(AtomicU64::new(0));
     let playlist_gen = Arc::new(AtomicU64::new(0));
@@ -163,7 +173,18 @@ async fn run_core_loop(
     // Auto-connect cached librespot credentials if already present
     let creds_file = config.librespot_cache_dir().join("credentials.json");
     if creds_file.exists() {
-        match NativePlayer::connect(&config, event_tx.clone(), viz_tap.clone()).await {
+        conn_seq += 1;
+        match NativePlayer::connect(
+            &config,
+            event_tx.clone(),
+            viz_tap.clone(),
+            resume.volume,
+            None,
+            conn_seq,
+            disconnected_tx.clone(),
+        )
+        .await
+        {
             Ok(p) => {
                 info!("Auto-connected librespot as {}", p.username());
                 player = Some(p);
@@ -206,7 +227,7 @@ async fn run_core_loop(
                     if !home_cache_fresh {
                         spawn_home_mixes_refresh(
                             api.clone(),
-                            player.as_ref().map(|p| p.session()),
+                            player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
                             cache.clone(),
                             config.covers_cache_dir(),
                             cover_http.clone(),
@@ -237,36 +258,124 @@ async fn run_core_loop(
             .await;
     }
 
-    while let Some(cmd) = cmd_rx.recv().await {
+    loop {
+        let cmd = tokio::select! {
+            maybe_dead_id = disconnected_rx.recv() => {
+                if let Some(dead_id) = maybe_dead_id {
+                    if !user_stopped && player.as_ref().map(|p| p.conn_id()) == Some(dead_id) {
+                        if let Some(old) = player.take() {
+                            resume.sync_from_player(&old).await;
+                            old.shutdown();
+                        }
+                        if resume.has_playable_state() {
+                            resume.needs_reload_on_play = true;
+                        }
+                        warn!("librespot Spirc session #{dead_id} disconnected (idle/network); scheduling auto-reconnect");
+                        reconnect_attempts = 0;
+                        pending_reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                    }
+                }
+                continue;
+            }
+            _ = async {
+                if let Some(deadline) = pending_reconnect_at {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                pending_reconnect_at = None;
+                if user_stopped || player.as_ref().map(|p| p.is_alive()).unwrap_or(false) {
+                    continue;
+                }
+                conn_seq += 1;
+                match reconnect_player(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    conn_seq,
+                    &disconnected_tx,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        info!("Auto-reconnected librespot session #{conn_seq}");
+                        reconnect_attempts = 0;
+                        if resume.was_playing {
+                            if let Some(ref p) = player {
+                                let _ = resume.resume_on(p, true).await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        reconnect_attempts = reconnect_attempts.saturating_add(1);
+                        warn!("Auto-reconnect attempt #{reconnect_attempts} failed: {e}");
+                        if reconnect_attempts < 5 {
+                            let delay_secs = (2_u64 << reconnect_attempts.min(3)).min(15);
+                            pending_reconnect_at =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                        } else {
+                            let _ = event_tx
+                                .send(CoreEvent::PlayerConnectionChanged(
+                                    ConnectionState::Disconnected,
+                                ))
+                                .await;
+                        }
+                    }
+                }
+                continue;
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(c) => c,
+                    None => break,
+                }
+            }
+        };
+
         match cmd {
             UiCommand::ConnectPlayer => {
-                if let Some(old) = player.take() {
-                    old.shutdown();
-                }
-                match NativePlayer::connect(&config, event_tx.clone(), viz_tap.clone()).await {
-                    Ok(p) => {
-                        let _ = event_tx
-                            .send(CoreEvent::StatusMessage(format!(
-                                "{} · connected as {}",
-                                config.device_name,
-                                p.username()
-                            )))
-                            .await;
-                        let session_clone = p.session();
-                        player = Some(p);
-                        if let Some(ref mut api) = web_api {
-                            ensure_fresh_token(&config, api).await;
-                            spawn_home_mixes_refresh(
-                                api.clone(),
-                                Some(session_clone),
-                                cache.clone(),
-                                config.covers_cache_dir(),
-                                cover_http.clone(),
-                                cover_sem.clone(),
-                                in_flight_covers.clone(),
-                                event_tx.clone(),
-                                home_gen.clone(),
-                            );
+                user_stopped = false;
+                pending_reconnect_at = None;
+                reconnect_attempts = 0;
+                conn_seq += 1;
+                match reconnect_player(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    conn_seq,
+                    &disconnected_tx,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if let Some(ref p) = player {
+                            let _ = event_tx
+                                .send(CoreEvent::StatusMessage(format!(
+                                    "{} · connected as {}",
+                                    config.device_name,
+                                    p.username()
+                                )))
+                                .await;
+                            let session_clone = p.session();
+                            if let Some(ref mut api) = web_api {
+                                ensure_fresh_token(&config, api).await;
+                                spawn_home_mixes_refresh(
+                                    api.clone(),
+                                    Some(session_clone),
+                                    cache.clone(),
+                                    config.covers_cache_dir(),
+                                    cover_http.clone(),
+                                    cover_sem.clone(),
+                                    in_flight_covers.clone(),
+                                    event_tx.clone(),
+                                    home_gen.clone(),
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -282,7 +391,10 @@ async fn run_core_loop(
             }
 
             UiCommand::StopPlayer => {
+                user_stopped = true;
+                pending_reconnect_at = None;
                 if let Some(old) = player.take() {
+                    resume.sync_from_player(&old).await;
                     old.shutdown();
                     let _ = event_tx
                         .send(CoreEvent::PlayerConnectionChanged(
@@ -349,7 +461,7 @@ async fn run_core_loop(
                                 );
                                 spawn_home_mixes_refresh(
                                     api.clone(),
-                                    player.as_ref().map(|p| p.session()),
+                                    player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
                                     cache.clone(),
                                     config.covers_cache_dir(),
                                     cover_http.clone(),
@@ -377,12 +489,59 @@ async fn run_core_loop(
                 context_uri,
                 shuffle,
             } => {
+                resume.record_play_tracks(&tracks, start_index, context_uri.clone(), shuffle);
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
-                    if let Err(e) = p
-                        .play_tracks(tracks, start_index, context_uri, shuffle)
-                        .await
-                    {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    let res = p
+                        .play_tracks(tracks.clone(), start_index, context_uri.clone(), shuffle)
+                        .await;
+                    if let Err(e) = res {
+                        if is_recoverable_player_error(&e) {
+                            warn!("PlayTracks hit dead channel ({e}); reconnecting and retrying");
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    if let Err(e2) = p2
+                                        .play_tracks(tracks, start_index, context_uri, shuffle)
+                                        .await
+                                    {
+                                        let _ = event_tx
+                                            .send(CoreEvent::ErrorMessage(e2.to_string()))
+                                            .await;
+                                    } else {
+                                        resume.needs_reload_on_play = false;
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    } else {
+                        resume.needs_reload_on_play = false;
                     }
                 } else {
                     let _ = event_tx
@@ -395,9 +554,53 @@ async fn run_core_loop(
             }
 
             UiCommand::PlayUri(uri) => {
+                resume.record_play_uri(&uri);
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
                     if let Err(e) = p.play_uri(&uri) {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        if is_recoverable_player_error(&e) {
+                            warn!("PlayUri hit dead channel ({e}); reconnecting and retrying");
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    if let Err(e2) = p2.play_uri(&uri) {
+                                        let _ = event_tx
+                                            .send(CoreEvent::ErrorMessage(e2.to_string()))
+                                            .await;
+                                    } else {
+                                        resume.needs_reload_on_play = false;
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    } else {
+                        resume.needs_reload_on_play = false;
                     }
                 } else {
                     let _ = event_tx
@@ -409,57 +612,329 @@ async fn run_core_loop(
             }
 
             UiCommand::TogglePlayPause => {
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
-                    if let Err(e) = p.toggle_play_pause() {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    if resume.needs_reload_on_play && resume.has_playable_state() {
+                        if let Err(e) = resume.resume_on(p, true).await {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    } else if let Err(e) = p.toggle_play_pause() {
+                        if is_recoverable_player_error(&e) {
+                            warn!("TogglePlayPause hit dead channel ({e}); reconnecting and resuming");
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    let retry = if resume.has_playable_state() {
+                                        resume.resume_on(p2, true).await.map(|_| ())
+                                    } else {
+                                        p2.toggle_play_pause()
+                                    };
+                                    if let Err(e2) = retry {
+                                        let _ = event_tx
+                                            .send(CoreEvent::ErrorMessage(e2.to_string()))
+                                            .await;
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
 
             UiCommand::NextTrack => {
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
-                    if let Err(e) = p.next() {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    if resume.needs_reload_on_play && !resume.tracks.is_empty() {
+                        resume.start_index = (resume.start_index + 1) % resume.tracks.len();
+                        resume.position_ms = 0;
+                        if let Err(e) = resume.resume_on(p, true).await {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    } else if let Err(e) = p.next() {
+                        if is_recoverable_player_error(&e) {
+                            warn!("NextTrack hit dead channel ({e}); reconnecting");
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    if !resume.tracks.is_empty() {
+                                        resume.start_index =
+                                            (resume.start_index + 1) % resume.tracks.len();
+                                        resume.position_ms = 0;
+                                        let _ = resume.resume_on(p2, true).await;
+                                    } else {
+                                        let _ = p2.next();
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
 
             UiCommand::PrevTrack => {
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
-                    if let Err(e) = p.prev() {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    if resume.needs_reload_on_play && !resume.tracks.is_empty() {
+                        resume.start_index = resume.start_index.saturating_sub(1);
+                        resume.position_ms = 0;
+                        if let Err(e) = resume.resume_on(p, true).await {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    } else if let Err(e) = p.prev() {
+                        if is_recoverable_player_error(&e) {
+                            warn!("PrevTrack hit dead channel ({e}); reconnecting");
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    if !resume.tracks.is_empty() {
+                                        resume.start_index = resume.start_index.saturating_sub(1);
+                                        resume.position_ms = 0;
+                                        let _ = resume.resume_on(p2, true).await;
+                                    } else {
+                                        let _ = p2.prev();
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
 
             UiCommand::SeekMs(ms) => {
+                resume.position_ms = ms;
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
-                    if let Err(e) = p.seek_ms(ms) {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                    if resume.needs_reload_on_play && resume.has_playable_state() {
+                        if let Err(e) = resume.resume_on(p, true).await {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    } else if let Err(e) = p.seek_ms(ms) {
+                        if is_recoverable_player_error(&e) {
+                            warn!("SeekMs hit dead channel ({e}); reconnecting");
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    if resume.has_playable_state() {
+                                        let _ = resume.resume_on(p2, true).await;
+                                    }
+                                }
+                            } else {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
 
             UiCommand::SetVolume(vol) => {
+                resume.volume = vol.clamp(0.0, 1.0);
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
                     if let Err(e) = p.set_volume(vol).await {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        if is_recoverable_player_error(&e) {
+                            conn_seq += 1;
+                            if reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                if let Some(ref p2) = player {
+                                    let _ = p2.set_volume(vol).await;
+                                }
+                            }
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
 
             UiCommand::SetShuffle(shuffle) => {
+                resume.shuffle = shuffle;
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
                     if let Err(e) = p.set_shuffle(shuffle).await {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        if is_recoverable_player_error(&e) {
+                            conn_seq += 1;
+                            let _ = reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await;
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
 
             UiCommand::SetRepeat(mode) => {
+                resume.repeat_mode = mode;
+                ensure_player_ready(
+                    &config,
+                    &event_tx,
+                    &viz_tap,
+                    &mut player,
+                    &mut resume,
+                    &mut conn_seq,
+                    &disconnected_tx,
+                    &mut pending_reconnect_at,
+                    user_stopped,
+                )
+                .await;
                 if let Some(ref p) = player {
                     if let Err(e) = p.set_repeat(mode).await {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        if is_recoverable_player_error(&e) {
+                            conn_seq += 1;
+                            let _ = reconnect_player(
+                                &config,
+                                &event_tx,
+                                &viz_tap,
+                                &mut player,
+                                &mut resume,
+                                conn_seq,
+                                &disconnected_tx,
+                            )
+                            .await;
+                        } else {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
                     }
                 }
             }
@@ -639,7 +1114,7 @@ async fn run_core_loop(
                     ensure_fresh_token(&config, api).await;
                     spawn_home_mixes_refresh(
                         api.clone(),
-                        player.as_ref().map(|p| p.session()),
+                        player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
                         cache.clone(),
                         config.covers_cache_dir(),
                         cover_http.clone(),
@@ -728,6 +1203,189 @@ async fn ensure_fresh_token(config: &AppConfig, api: &mut SpotifyWebApi) {
             if token != api.token() {
                 api.set_token(token);
             }
+        }
+    }
+}
+
+struct PlaybackResumeState {
+    tracks: Vec<Track>,
+    start_index: usize,
+    context_uri: Option<String>,
+    last_uri: Option<String>,
+    last_snapshot: Option<PlaybackSnapshot>,
+    position_ms: u32,
+    volume: f32,
+    shuffle: bool,
+    repeat_mode: RepeatMode,
+    was_playing: bool,
+    needs_reload_on_play: bool,
+}
+
+impl Default for PlaybackResumeState {
+    fn default() -> Self {
+        Self {
+            tracks: Vec::new(),
+            start_index: 0,
+            context_uri: None,
+            last_uri: None,
+            last_snapshot: None,
+            position_ms: 0,
+            volume: 0.7,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            was_playing: false,
+            needs_reload_on_play: false,
+        }
+    }
+}
+
+impl PlaybackResumeState {
+    fn has_playable_state(&self) -> bool {
+        !self.tracks.is_empty() || self.last_uri.is_some()
+    }
+
+    fn record_play_tracks(
+        &mut self,
+        tracks: &[Track],
+        start_index: usize,
+        context_uri: Option<String>,
+        shuffle: bool,
+    ) {
+        self.tracks = tracks.to_vec();
+        self.start_index = start_index.min(tracks.len().saturating_sub(1));
+        self.context_uri = context_uri;
+        self.last_uri = tracks.get(self.start_index).map(|t| t.uri.clone());
+        self.shuffle = shuffle;
+        self.position_ms = 0;
+        self.was_playing = true;
+    }
+
+    fn record_play_uri(&mut self, uri: &str) {
+        self.tracks.clear();
+        self.start_index = 0;
+        self.context_uri = None;
+        self.last_uri = Some(uri.to_string());
+        self.position_ms = 0;
+        self.was_playing = true;
+    }
+
+    async fn sync_from_player(&mut self, p: &NativePlayer) {
+        let snap = p.snapshot().await;
+        self.volume = snap.volume.clamp(0.0, 1.0);
+        self.shuffle = snap.shuffle;
+        self.repeat_mode = snap.repeat_mode;
+        self.position_ms = snap.position_ms;
+        self.was_playing = snap.is_playing;
+        if let Some(ref tr) = snap.current_track {
+            self.last_uri = Some(tr.uri.clone());
+            if let Some(pos) = self.tracks.iter().position(|t| t.uri == tr.uri) {
+                self.start_index = pos;
+            }
+        }
+        if snap.current_track.is_some() || self.last_snapshot.is_none() {
+            self.last_snapshot = Some(snap);
+        }
+    }
+
+    async fn resume_on(&mut self, p: &NativePlayer, start_playing: bool) -> anyhow::Result<bool> {
+        if !self.tracks.is_empty() {
+            p.play_tracks_with_options(
+                self.tracks.clone(),
+                self.start_index,
+                self.context_uri.clone(),
+                self.shuffle,
+                self.position_ms,
+                start_playing,
+            )
+            .await?;
+            self.needs_reload_on_play = false;
+            return Ok(true);
+        }
+        if let Some(ref uri) = self.last_uri {
+            p.play_uri_with_options(uri, self.position_ms, start_playing)?;
+            self.needs_reload_on_play = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+async fn reconnect_player(
+    config: &AppConfig,
+    event_tx: &EventSender<CoreEvent>,
+    viz_tap: &Arc<AudioVizTap>,
+    player: &mut Option<NativePlayer>,
+    resume: &mut PlaybackResumeState,
+    conn_id: u64,
+    disconnected_tx: &UnboundedSender<u64>,
+) -> anyhow::Result<()> {
+    if let Some(old) = player.take() {
+        resume.sync_from_player(&old).await;
+        old.shutdown();
+    }
+    let new_p = NativePlayer::connect(
+        config,
+        event_tx.clone(),
+        viz_tap.clone(),
+        resume.volume,
+        resume.last_snapshot.clone(),
+        conn_id,
+        disconnected_tx.clone(),
+    )
+    .await?;
+    if resume.shuffle {
+        let _ = new_p.set_shuffle(true).await;
+    }
+    if resume.repeat_mode != RepeatMode::Off {
+        let _ = new_p.set_repeat(resume.repeat_mode).await;
+    }
+    if resume.has_playable_state() {
+        resume.needs_reload_on_play = true;
+    }
+    *player = Some(new_p);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_player_ready(
+    config: &AppConfig,
+    event_tx: &EventSender<CoreEvent>,
+    viz_tap: &Arc<AudioVizTap>,
+    player: &mut Option<NativePlayer>,
+    resume: &mut PlaybackResumeState,
+    conn_seq: &mut u64,
+    disconnected_tx: &UnboundedSender<u64>,
+    pending_reconnect_at: &mut Option<tokio::time::Instant>,
+    user_stopped: bool,
+) {
+    if user_stopped {
+        return;
+    }
+    let needs_reconnect = match player.as_ref() {
+        Some(p) => !p.is_alive(),
+        None => config.librespot_cache_dir().join("credentials.json").exists(),
+    };
+    if !needs_reconnect {
+        return;
+    }
+    *pending_reconnect_at = None;
+    *conn_seq += 1;
+    match reconnect_player(
+        config,
+        event_tx,
+        viz_tap,
+        player,
+        resume,
+        *conn_seq,
+        disconnected_tx,
+    )
+    .await
+    {
+        Ok(()) => {
+            info!("On-demand reconnected librespot session #{}", *conn_seq);
+        }
+        Err(e) => {
+            warn!("On-demand librespot reconnect failed: {e}");
         }
     }
 }

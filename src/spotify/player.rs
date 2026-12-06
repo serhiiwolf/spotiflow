@@ -30,11 +30,11 @@ use librespot::{
         player::{Player, PlayerEvent},
     },
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc::UnboundedSender, Mutex};
+use tokio::task::{JoinHandle, JoinSet};
 
 const AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024; // 256 MB bounded disk cache
 const LIBRESPOT_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
@@ -62,11 +62,27 @@ impl Sink for TapSink {
     }
 }
 
+/// Returns true when a `librespot` / `Spirc` error indicates a dead command channel or
+/// invalidated session (e.g. after a long pause, idle disconnect, or sleep/wake), so the
+/// core loop can transparently reconnect and retry the command.
+pub fn is_recoverable_player_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("channel closed")
+        || msg.contains("session")
+        || msg.contains("disconnected")
+        || msg.contains("shutdown")
+        || msg.contains("broken pipe")
+        || msg.contains("not connected")
+}
+
 pub struct NativePlayer {
     spirc: Spirc,
     session: Session,
     username: String,
     state: Arc<Mutex<PlaybackSnapshot>>,
+    conn_id: u64,
+    alive: Arc<AtomicBool>,
+    player_events_handle: JoinHandle<()>,
 }
 
 impl NativePlayer {
@@ -74,6 +90,10 @@ impl NativePlayer {
         config: &AppConfig,
         event_tx: Sender<CoreEvent>,
         viz_tap: Arc<AudioVizTap>,
+        initial_volume: f32,
+        initial_snapshot: Option<PlaybackSnapshot>,
+        conn_id: u64,
+        disconnected_tx: UnboundedSender<u64>,
     ) -> Result<Self> {
         let _ = event_tx
             .send(CoreEvent::PlayerConnectionChanged(ConnectionState::Connecting))
@@ -87,9 +107,10 @@ impl NativePlayer {
         player_config.position_update_interval = Some(Duration::from_millis(500));
 
         let audio_format = AudioFormat::default();
+        let clamped_vol = initial_volume.clamp(0.0, 1.0);
         let mut connect_config = ConnectConfig::default();
         connect_config.name = config.device_name.clone();
-        connect_config.initial_volume = (0.7_f32 * u16::MAX as f32) as u16;
+        connect_config.initial_volume = (clamped_vol * u16::MAX as f32).round() as u16;
 
         let cache_root = config.librespot_cache_dir();
         let audio_cache = cache_root.join("audio");
@@ -165,15 +186,25 @@ impl NativePlayer {
 
         let username = session.username();
 
-        // Spawn Spotify Connect event loop
-        tokio::spawn(spirc_task);
+        // Spawn Spotify Connect event loop and watch for unexpected termination (e.g. idle pause disconnect)
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_task = alive.clone();
+        tokio::spawn(async move {
+            spirc_task.await;
+            alive_for_task.store(false, Ordering::SeqCst);
+            let _ = disconnected_tx.send(conn_id);
+        });
 
-        let state = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        let mut seed_snap = initial_snapshot.unwrap_or_default();
+        seed_snap.volume = clamped_vol;
+        seed_snap.is_playing = false;
+        seed_snap.is_loading = false;
+        let state = Arc::new(Mutex::new(seed_snap));
         let state_clone = state.clone();
         let tx_clone = event_tx.clone();
 
         // Forward librespot PlayerEvents to GPUI via async_channel
-        tokio::spawn(async move {
+        let player_events_handle = tokio::spawn(async move {
             while let Some(ev) = player_events.recv().await {
                 match ev {
                     PlayerEvent::TrackChanged { audio_item } => {
@@ -266,6 +297,9 @@ impl NativePlayer {
             session,
             username,
             state,
+            conn_id,
+            alive,
+            player_events_handle,
         })
     }
 
@@ -277,12 +311,37 @@ impl NativePlayer {
         self.session.clone()
     }
 
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst) && !self.session.is_invalid()
+    }
+
+    pub async fn snapshot(&self) -> PlaybackSnapshot {
+        self.state.lock().await.clone()
+    }
+
     pub async fn play_tracks(
         &self,
         tracks: Vec<Track>,
         start_index: usize,
         context_uri: Option<String>,
         shuffle: bool,
+    ) -> Result<()> {
+        self.play_tracks_with_options(tracks, start_index, context_uri, shuffle, 0, true)
+            .await
+    }
+
+    pub async fn play_tracks_with_options(
+        &self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        context_uri: Option<String>,
+        shuffle: bool,
+        seek_to_ms: u32,
+        start_playing: bool,
     ) -> Result<()> {
         if tracks.is_empty() {
             return Ok(());
@@ -295,7 +354,7 @@ impl NativePlayer {
             || selected_uri.starts_with("spotify:album:")
             || selected_uri.starts_with("spotify:artist:")
         {
-            return self.play_uri(&selected_uri);
+            return self.play_uri_with_options(&selected_uri, seek_to_ms, start_playing);
         }
 
         {
@@ -310,7 +369,7 @@ impl NativePlayer {
         // If playing inside a playlist context, load the native Spotify playlist context
         // starting at the selected track URI so full queue & shuffle work seamlessly.
         if let Some(ctx) = context_uri {
-            let playing_track = if shuffle {
+            let playing_track = if shuffle && seek_to_ms == 0 {
                 None
             } else {
                 Some(PlayingTrack::Uri(selected_uri))
@@ -318,7 +377,8 @@ impl NativePlayer {
             let req = LoadRequest::from_context_uri(
                 ctx,
                 LoadRequestOptions {
-                    start_playing: true,
+                    start_playing,
+                    seek_to: seek_to_ms,
                     playing_track,
                     ..Default::default()
                 },
@@ -329,7 +389,9 @@ impl NativePlayer {
             if shuffle {
                 let _ = self.spirc.shuffle(true);
             }
-            let _ = self.spirc.play();
+            if start_playing {
+                let _ = self.spirc.play();
+            }
             return Ok(());
         }
 
@@ -343,7 +405,8 @@ impl NativePlayer {
         let req = LoadRequest::from_tracks(
             uris,
             LoadRequestOptions {
-                start_playing: true,
+                start_playing,
+                seek_to: seek_to_ms,
                 playing_track: Some(PlayingTrack::Index(relative_idx as u32)),
                 ..Default::default()
             },
@@ -354,7 +417,9 @@ impl NativePlayer {
         if shuffle {
             let _ = self.spirc.shuffle(true);
         }
-        let _ = self.spirc.play();
+        if start_playing {
+            let _ = self.spirc.play();
+        }
         Ok(())
     }
 
@@ -396,10 +461,20 @@ impl NativePlayer {
     }
 
     pub fn play_uri(&self, raw: &str) -> Result<()> {
+        self.play_uri_with_options(raw, 0, true)
+    }
+
+    pub fn play_uri_with_options(
+        &self,
+        raw: &str,
+        seek_to_ms: u32,
+        start_playing: bool,
+    ) -> Result<()> {
         let uri = normalize_spotify_uri(raw)?;
         let _ = self.spirc.activate();
         let options = LoadRequestOptions {
-            start_playing: true,
+            start_playing,
+            seek_to: seek_to_ms,
             ..Default::default()
         };
         let req = if uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:") {
@@ -410,7 +485,9 @@ impl NativePlayer {
         self.spirc
             .load(req)
             .map_err(|e| anyhow!("Failed to load URI into player: {e}"))?;
-        let _ = self.spirc.play();
+        if start_playing {
+            let _ = self.spirc.play();
+        }
         Ok(())
     }
 
@@ -451,6 +528,8 @@ impl NativePlayer {
     }
 
     pub fn shutdown(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.player_events_handle.abort();
         let _ = self.spirc.shutdown();
     }
 }
@@ -832,7 +911,24 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_first_playlist_id, normalize_spotify_uri, strip_html_entities};
+    use super::{
+        extract_first_playlist_id, is_recoverable_player_error, normalize_spotify_uri,
+        strip_html_entities,
+    };
+    use anyhow::anyhow;
+
+    #[test]
+    fn detects_recoverable_channel_closed_errors() {
+        assert!(is_recoverable_player_error(&anyhow!(
+            "play_pause failed: Internal error {{ channel closed }}"
+        )));
+        assert!(is_recoverable_player_error(&anyhow!(
+            "seek failed: session disconnected"
+        )));
+        assert!(!is_recoverable_player_error(&anyhow!(
+            "Невірний формат URI"
+        )));
+    }
 
     #[test]
     fn extracts_inspiredby_mix_playlist_id() {

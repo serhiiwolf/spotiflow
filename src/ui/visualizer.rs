@@ -5,7 +5,7 @@ use crate::ui::components::{cover_thumbnail, play_circle_icon, MONO_FONT};
 use crate::ui::theme::ThemePalette;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, svg, Bounds, Context, FontWeight,
-    PathBuilder, Pixels, Rgba, SharedString, Window,
+    PathBuilder, Pixels, Rgba, SharedString, Window, WindowControlArea,
 };
 use std::f32::consts::PI;
 
@@ -738,9 +738,10 @@ impl SpotiflowApp {
             .flex()
             .flex_col()
             .bg(theme.surface_canvas)
-            // === FLOATING TOP HUD BAR (64px) ===
+            // === FLOATING TOP HUD BAR (64px, empty space acts as window drag handle) ===
             .child(
                 div()
+                    .relative()
                     .h(px(64.0))
                     .w_full()
                     .px(px(28.0))
@@ -748,6 +749,16 @@ impl SpotiflowApp {
                     .items_center()
                     .justify_between()
                     .gap(px(16.0))
+                    .child(
+                        div()
+                            .id("viz-top-drag-region")
+                            .window_control_area(WindowControlArea::Drag)
+                            .absolute()
+                            .top(px(6.0))
+                            .left(px(6.0))
+                            .right(px(6.0))
+                            .bottom(px(0.0)),
+                    )
                     // Left: Brand + Live PCM Telemetry
                     .child(
                         div()
@@ -799,6 +810,8 @@ impl SpotiflowApp {
                     // Center: Mode Selector Pills
                     .child(
                         div()
+                            .id("viz-mode-bar")
+                            .occlude()
                             .px(px(6.0))
                             .py(px(5.0))
                             .rounded(px(10.0))
@@ -814,6 +827,7 @@ impl SpotiflowApp {
                     .child(
                         div()
                             .id("viz-close-btn")
+                            .occlude()
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(8.0))

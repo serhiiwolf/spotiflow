@@ -290,7 +290,24 @@ impl SpotiflowApp {
                 self.is_loading_home = false;
                 self.status_banner = Some((err, true));
             }
-            CoreEvent::PlaybackUpdated(snapshot) => {
+            CoreEvent::PlaybackUpdated(mut snapshot) => {
+                // Preserve displayed track metadata across silent reconnects before Play is pressed
+                if snapshot.current_track.is_none()
+                    && !snapshot.is_playing
+                    && self.playback.current_track.is_some()
+                {
+                    snapshot.current_track = self.playback.current_track.clone();
+                    snapshot.duration_ms = self.playback.duration_ms;
+                    snapshot.position_ms = self.playback.position_ms;
+                    snapshot.queue = self.playback.queue.clone();
+                    snapshot.queue_index = self.playback.queue_index;
+                }
+                if snapshot.is_playing {
+                    // Clear any stale error banner once playback is active again
+                    if matches!(self.status_banner, Some((_, true))) {
+                        self.status_banner = None;
+                    }
+                }
                 if let Some(url) = snapshot
                     .current_track
                     .as_ref()
