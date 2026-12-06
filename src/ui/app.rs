@@ -1,3 +1,4 @@
+use crate::audio_viz::{VizMode, VizState};
 use crate::bridge::CoreBridge;
 use crate::models::{
     ConnectionState, CoreEvent, HomeMix, HomeMixFilter, HomeMixSource, NavSection,
@@ -8,11 +9,12 @@ use crate::ui::image_cache::BoundedLruImageCache;
 use crate::ui::theme::{load_saved_theme, save_theme_pref, ThemeKind, ThemePalette};
 use gpui::{
     div, image_cache, prelude::*, px, AsyncApp, Context, Entity, FocusHandle, KeyDownEvent, Render,
-    ScrollStrategy, UniformListScrollHandle, WeakEntity, Window,
+    ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -26,6 +28,7 @@ pub enum OverlayKind {
     BrandMenu,
     ThemeMenu,
     CommandPalette,
+    Visualizer,
 }
 
 pub struct SpotiflowApp {
@@ -66,6 +69,9 @@ pub struct SpotiflowApp {
     pub requested_covers: HashSet<String>,
     pub cover_image_cache: Entity<BoundedLruImageCache>,
     pub device_name: String,
+    pub viz: VizState,
+    viz_task: Option<Task<()>>,
+    pre_mute_volume: f32,
 }
 
 impl SpotiflowApp {
@@ -134,6 +140,9 @@ impl SpotiflowApp {
             requested_covers: HashSet::new(),
             cover_image_cache,
             device_name,
+            viz: VizState::new(),
+            viz_task: None,
+            pre_mute_volume: 0.7,
         }
     }
 
@@ -150,6 +159,7 @@ impl SpotiflowApp {
     }
 
     pub fn open_search_focus(&mut self, cx: &mut Context<Self>) {
+        self.stop_visualizer_engine();
         self.overlay = OverlayKind::None;
         self.active_section = NavSection::Search;
         self.input_mode = InputMode::Search;
@@ -157,6 +167,7 @@ impl SpotiflowApp {
     }
 
     pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.stop_visualizer_engine();
         self.input_mode = InputMode::Normal;
         self.overlay = OverlayKind::CommandPalette;
         self.command_input.clear();
@@ -164,8 +175,84 @@ impl SpotiflowApp {
     }
 
     pub fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        self.stop_visualizer_engine();
         self.overlay = OverlayKind::None;
         self.input_mode = InputMode::Normal;
+        cx.notify();
+    }
+
+    fn stop_visualizer_engine(&mut self) {
+        self.bridge.viz_tap().set_enabled(false);
+        self.viz_task = None;
+    }
+
+    pub fn open_visualizer(&mut self, cx: &mut Context<Self>) {
+        self.input_mode = InputMode::Normal;
+        self.overlay = OverlayKind::Visualizer;
+        self.last_command_hint = format!("viz {}", self.viz.mode.label().to_lowercase());
+        let tap = self.bridge.viz_tap();
+        tap.set_enabled(true);
+
+        if self.viz_task.is_none() {
+            let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut last_tick = Instant::now();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let now = Instant::now();
+                    let dt = (now - last_tick).as_secs_f32();
+                    last_tick = now;
+
+                    let keep_running = this
+                        .update(cx, |app, cx| {
+                            if app.overlay != OverlayKind::Visualizer {
+                                app.bridge.viz_tap().set_enabled(false);
+                                app.viz_task = None;
+                                return false;
+                            }
+                            let tap = app.bridge.viz_tap();
+                            app.viz.update(&tap, app.playback.is_playing, dt);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_running {
+                        break;
+                    }
+                }
+            });
+            self.viz_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    pub fn close_visualizer(&mut self, cx: &mut Context<Self>) {
+        self.stop_visualizer_engine();
+        if self.overlay == OverlayKind::Visualizer {
+            self.overlay = OverlayKind::None;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_visualizer(&mut self, cx: &mut Context<Self>) {
+        if self.overlay == OverlayKind::Visualizer {
+            self.close_visualizer(cx);
+        } else {
+            self.open_visualizer(cx);
+        }
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.playback.volume > 0.005 {
+            self.pre_mute_volume = self.playback.volume;
+            self.playback.volume = 0.0;
+            self.bridge.send(UiCommand::SetVolume(0.0));
+        } else {
+            let restore = self.pre_mute_volume.clamp(0.1, 1.0);
+            self.playback.volume = restore;
+            self.bridge.send(UiCommand::SetVolume(restore));
+        }
         cx.notify();
     }
 
@@ -618,6 +705,23 @@ impl SpotiflowApp {
                 let n = rest.parse::<usize>().unwrap_or(5).clamp(1, 20);
                 self.trigger_radio_similar(n, cx);
             }
+            "viz" | "visualizer" => {
+                let arg = rest.trim().to_lowercase();
+                if arg == "off" || arg == "close" {
+                    self.close_visualizer(cx);
+                    return;
+                }
+                match arg.as_str() {
+                    "1" | "spectrum" => self.viz.mode = VizMode::Spectrum,
+                    "2" | "waveform" | "wave" => self.viz.mode = VizMode::Waveform,
+                    "3" | "radial" | "circle" => self.viz.mode = VizMode::Radial,
+                    "4" | "particles" => self.viz.mode = VizMode::Particles,
+                    "5" | "plasma" => self.viz.mode = VizMode::Plasma,
+                    _ => {}
+                }
+                self.open_visualizer(cx);
+                return;
+            }
             "v" | "vol" | "volume" => {
                 if let Some(delta) = rest.strip_prefix('+') {
                     if let Ok(d) = delta.parse::<f32>() {
@@ -732,6 +836,101 @@ impl SpotiflowApp {
             return;
         }
 
+        // 1b. Fullscreen Visualizer Overlay mode
+        if self.overlay == OverlayKind::Visualizer {
+            if key == "escape" {
+                self.close_visualizer(cx);
+                return;
+            }
+            if let Some(ch) = &event.keystroke.key_char {
+                match ch.as_str() {
+                    "v" | "м" => {
+                        self.close_visualizer(cx);
+                        return;
+                    }
+                    ":" | "Ж" => {
+                        self.open_command_palette(cx);
+                        return;
+                    }
+                    "1" => {
+                        self.viz.mode = VizMode::Spectrum;
+                        cx.notify();
+                        return;
+                    }
+                    "2" => {
+                        self.viz.mode = VizMode::Waveform;
+                        cx.notify();
+                        return;
+                    }
+                    "3" => {
+                        self.viz.mode = VizMode::Radial;
+                        cx.notify();
+                        return;
+                    }
+                    "4" => {
+                        self.viz.mode = VizMode::Particles;
+                        cx.notify();
+                        return;
+                    }
+                    "5" => {
+                        self.viz.mode = VizMode::Plasma;
+                        cx.notify();
+                        return;
+                    }
+                    "[" | "h" | "р" => {
+                        self.viz.mode = self.viz.mode.prev();
+                        cx.notify();
+                        return;
+                    }
+                    "]" | "l" | "д" => {
+                        self.viz.mode = self.viz.mode.next();
+                        cx.notify();
+                        return;
+                    }
+                    "m" | "ь" => {
+                        self.toggle_mute(cx);
+                        return;
+                    }
+                    "n" | "т" | ">" | "Ю" => {
+                        self.bridge.send(UiCommand::NextTrack);
+                        return;
+                    }
+                    "p" | "з" | "<" | "Б" => {
+                        self.bridge.send(UiCommand::PrevTrack);
+                        return;
+                    }
+                    "+" | "=" => {
+                        let next = (self.playback.volume + 0.05).min(1.0);
+                        self.playback.volume = next;
+                        self.bridge.send(UiCommand::SetVolume(next));
+                        cx.notify();
+                        return;
+                    }
+                    "-" => {
+                        let next = (self.playback.volume - 0.05).max(0.0);
+                        self.playback.volume = next;
+                        self.bridge.send(UiCommand::SetVolume(next));
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            match key {
+                "space" => self.bridge.send(UiCommand::TogglePlayPause),
+                "left" => {
+                    self.viz.mode = self.viz.mode.prev();
+                    cx.notify();
+                }
+                "right" => {
+                    self.viz.mode = self.viz.mode.next();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // 2. Search input mode
         if self.input_mode == InputMode::Search {
             if key == "escape" {
@@ -832,6 +1031,10 @@ impl SpotiflowApp {
                     } else {
                         self.move_cursor(-1, cx);
                     }
+                    return;
+                }
+                "v" | "м" => {
+                    self.toggle_visualizer(cx);
                     return;
                 }
                 "s" | "і" => {

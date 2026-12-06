@@ -1,3 +1,4 @@
+use crate::audio_viz::AudioVizTap;
 use crate::cache::MetadataCache;
 use crate::config::AppConfig;
 use crate::models::{ConnectionState, CoreEvent, HomeMix, HomeMixSource, Track, UiCommand};
@@ -30,12 +31,15 @@ const MAX_CACHED_COVER_FILES: usize = 280;
 pub struct CoreBridge {
     cmd_tx: UnboundedSender<UiCommand>,
     event_rx: EventReceiver<CoreEvent>,
+    viz_tap: Arc<AudioVizTap>,
 }
 
 impl CoreBridge {
     pub fn spawn(config: AppConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = async_channel::unbounded();
+        let viz_tap = Arc::new(AudioVizTap::new());
+        let tap_for_core = viz_tap.clone();
 
         thread::Builder::new()
             .name("spotiflow-core".to_string())
@@ -46,11 +50,15 @@ impl CoreBridge {
                     .build()
                     .expect("Failed to start Tokio runtime");
 
-                rt.block_on(run_core_loop(config, cmd_rx, event_tx));
+                rt.block_on(run_core_loop(config, cmd_rx, event_tx, tap_for_core));
             })
             .expect("Failed to spawn spotiflow-core thread");
 
-        Self { cmd_tx, event_rx }
+        Self {
+            cmd_tx,
+            event_rx,
+            viz_tap,
+        }
     }
 
     pub fn send(&self, cmd: UiCommand) {
@@ -60,12 +68,17 @@ impl CoreBridge {
     pub fn events(&self) -> EventReceiver<CoreEvent> {
         self.event_rx.clone()
     }
+
+    pub fn viz_tap(&self) -> Arc<AudioVizTap> {
+        self.viz_tap.clone()
+    }
 }
 
 async fn run_core_loop(
     config: AppConfig,
     mut cmd_rx: UnboundedReceiver<UiCommand>,
     event_tx: EventSender<CoreEvent>,
+    viz_tap: Arc<AudioVizTap>,
 ) {
     let cache: SharedCache = Arc::new(StdMutex::new(match MetadataCache::open(&config.db_path()) {
         Ok(c) => Some(c),
@@ -150,7 +163,7 @@ async fn run_core_loop(
     // Auto-connect cached librespot credentials if already present
     let creds_file = config.librespot_cache_dir().join("credentials.json");
     if creds_file.exists() {
-        match NativePlayer::connect(&config, event_tx.clone()).await {
+        match NativePlayer::connect(&config, event_tx.clone(), viz_tap.clone()).await {
             Ok(p) => {
                 info!("Auto-connected librespot as {}", p.username());
                 player = Some(p);
@@ -230,7 +243,7 @@ async fn run_core_loop(
                 if let Some(old) = player.take() {
                     old.shutdown();
                 }
-                match NativePlayer::connect(&config, event_tx.clone()).await {
+                match NativePlayer::connect(&config, event_tx.clone(), viz_tap.clone()).await {
                     Ok(p) => {
                         let _ = event_tx
                             .send(CoreEvent::StatusMessage(format!(

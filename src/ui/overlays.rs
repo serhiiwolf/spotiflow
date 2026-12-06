@@ -4,7 +4,8 @@ use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
 use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
-const COMMAND_HINTS: [(&str, &str, &str); 7] = [
+const COMMAND_HINTS: [(&str, &str, &str); 8] = [
+    (":viz [1-5]", "Open fullscreen real-time audio visualizer overlay", "viz"),
     (":theme <scheme>", "Switch color scheme (gruvbox-dark | gruvbox-light | redbull-suzuka)", "theme "),
     (":pl <query>", "Jump to playlist by name or open Playlists", "pl "),
     (":recently", "Open Recently Played tracks history", "recently"),
@@ -22,6 +23,9 @@ impl SpotiflowApp {
             OverlayKind::ThemeMenu => Some(self.render_theme_burger_overlay(cx).into_any_element()),
             OverlayKind::CommandPalette => {
                 Some(self.render_command_palette_overlay(cx).into_any_element())
+            }
+            OverlayKind::Visualizer => {
+                Some(self.render_visualizer_overlay(cx).into_any_element())
             }
         }
     }

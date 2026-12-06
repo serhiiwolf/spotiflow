@@ -63,6 +63,7 @@ impl AssetSource for SpotiflowAssets {
             "icons/speaker.svg" => "icons/speaker.svg",
             "icons/star.svg" => "icons/star.svg",
             "icons/sun.svg" => "icons/sun.svg",
+            "icons/visualizer.svg" => "icons/visualizer.svg",
             "icons/volume.svg" => "icons/volume.svg",
             "icons/window_controls.svg" => "icons/window_controls.svg",
         );
@@ -104,6 +105,7 @@ impl AssetSource for SpotiflowAssets {
             "icons/speaker.svg".into(),
             "icons/star.svg".into(),
             "icons/sun.svg".into(),
+            "icons/visualizer.svg".into(),
             "icons/volume.svg".into(),
             "icons/window_controls.svg".into(),
         ])

@@ -418,6 +418,35 @@ impl SpotiflowApp {
                             .gap(px(12.0))
                             .child(
                                 div()
+                                    .id("bar-viz-btn")
+                                    .occlude()
+                                    .size(px(28.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(self.overlay == OverlayKind::Visualizer, |d| {
+                                        d.bg(theme.surface_selected)
+                                    })
+                                    .hover(|s| s.bg(theme.surface_elevated))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_visualizer(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/visualizer.svg")
+                                            .size(px(16.0))
+                                            .text_color(if self.overlay == OverlayKind::Visualizer {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.text_secondary
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .id("bar-queue-btn")
                                     .occlude()
                                     .p(px(4.0))
@@ -555,9 +584,9 @@ impl SpotiflowApp {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(if self.active_section == NavSection::Home {
-                                "Space Play/Pause · h/j/k/l Mixes · Enter Open · 1-3 Library · / Search · :recently :top"
+                                "Space Play/Pause · h/j/k/l Mixes · 1-3 Library · / Search · v Viz · :recently :top"
                             } else {
-                                "Space Play/Pause · j/k Move · 1-3 Library · / Search · R Similar · :recently :top"
+                                "Space Play/Pause · j/k Move · 1-3 Library · / Search · v Viz · R Similar · :recently :top"
                             }),
                     ),
             )

@@ -1,3 +1,4 @@
+use crate::audio_viz::AudioVizTap;
 use crate::config::AppConfig;
 use crate::models::{
     ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, Track,
@@ -21,8 +22,10 @@ use librespot::{
     },
     oauth::OAuthClientBuilder,
     playback::{
-        audio_backend,
+        audio_backend::{self, Sink, SinkResult},
         config::{AudioFormat, Bitrate, PlayerConfig},
+        convert::Converter,
+        decoder::AudioPacket,
         mixer::{self, MixerConfig},
         player::{Player, PlayerEvent},
     },
@@ -37,6 +40,28 @@ const AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024; // 256 MB bounded disk c
 const LIBRESPOT_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const MAX_TRACK_WINDOW: usize = 250;
 
+struct TapSink {
+    inner: Box<dyn Sink>,
+    tap: Arc<AudioVizTap>,
+}
+
+impl Sink for TapSink {
+    fn start(&mut self) -> SinkResult<()> {
+        self.inner.start()
+    }
+
+    fn stop(&mut self) -> SinkResult<()> {
+        self.inner.stop()
+    }
+
+    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        if let AudioPacket::Samples(ref samples) = packet {
+            self.tap.push_stereo_f64(samples);
+        }
+        self.inner.write(packet, converter)
+    }
+}
+
 pub struct NativePlayer {
     spirc: Spirc,
     session: Session,
@@ -45,7 +70,11 @@ pub struct NativePlayer {
 }
 
 impl NativePlayer {
-    pub async fn connect(config: &AppConfig, event_tx: Sender<CoreEvent>) -> Result<Self> {
+    pub async fn connect(
+        config: &AppConfig,
+        event_tx: Sender<CoreEvent>,
+        viz_tap: Arc<AudioVizTap>,
+    ) -> Result<Self> {
         let _ = event_tx
             .send(CoreEvent::PlayerConnectionChanged(ConnectionState::Connecting))
             .await;
@@ -109,11 +138,17 @@ impl NativePlayer {
             .map_err(|e| anyhow!("Failed to initialize audio mixer: {e}"))?;
 
         let session = Session::new(session_config, Some(cache));
+        let tap_for_sink = viz_tap.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
-            move || sink_builder(None, audio_format),
+            move || {
+                Box::new(TapSink {
+                    inner: sink_builder(None, audio_format),
+                    tap: tap_for_sink.clone(),
+                })
+            },
         );
 
         let mut player_events = player.get_player_event_channel();

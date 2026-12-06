@@ -8,3 +8,4 @@ pub mod player_bar;
 pub mod sidebar;
 pub mod theme;
 pub mod topbar;
+pub mod visualizer;
