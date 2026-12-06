@@ -440,8 +440,9 @@ fn paint_plasma(
 }
 
 /// Gargantua-style relativistic Black Hole visualizer:
-/// pitch-black event horizon, blazing photon ring, gravitational lensing arcs,
-/// and a swirling 3D accretion disk reacting to real-time PCM FFT bands and bass kicks.
+/// pitch-black event horizon, blazing photon ring, seamless continuous gravitational lensing
+/// arcs, and a continuous 3D swirling accretion disk (identical back/front parameters so
+/// every orbit connects seamlessly with zero gaps) reacting to real-time PCM FFT bands.
 fn paint_black_hole(
     ox: f32,
     oy: f32,
@@ -454,32 +455,31 @@ fn paint_black_hole(
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
     let min_dim = w.min(h);
-    let event_r = min_dim * (0.145 + snap.bass * 0.022 + snap.beat_pulse * 0.016);
+    let event_r = min_dim * (0.148 + snap.bass * 0.022 + snap.beat_pulse * 0.015);
 
-    // Hot accretion palette derived from theme accents (gold -> orange -> crimson/warm glow)
     let hot_core = theme.text_bright;
     let gold = theme.accent_secondary;
     let plasma_orange = theme.accent_command;
     let deep_rim = theme.accent_liked;
     let void_black = Rgba {
-        r: 0.02,
-        g: 0.02,
-        b: 0.028,
+        r: 0.018,
+        g: 0.018,
+        b: 0.024,
         a: 1.0,
     };
 
-    // 1. Subtle gravitationally-bent distant starfield
-    for i in 0..64_usize {
+    // 1. Subtle distant starfield
+    for i in 0..72_usize {
         let seed_a = i as f32 * 2.39996;
-        let base_dist = 0.24 + ((i * 29) % 100) as f32 * 0.0068;
-        let a = seed_a + snap.phase * 0.015 * if i % 2 == 0 { 1.0 } else { -0.6 };
+        let base_dist = 0.24 + ((i * 29) % 100) as f32 * 0.007;
+        let a = seed_a + snap.phase * 0.014 * if i % 2 == 0 { 1.0 } else { -0.6 };
         let sx = cx + a.cos() * w * 0.55 * base_dist;
         let sy = cy + a.sin() * h * 0.55 * base_dist;
         let dist = ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt();
-        if dist < event_r * 1.15 {
+        if dist < event_r * 1.18 {
             continue;
         }
-        let twinkle = 0.22 + 0.35 * ((snap.phase * 2.2 + i as f32).sin() * 0.5 + 0.5);
+        let twinkle = 0.24 + 0.36 * ((snap.phase * 2.2 + i as f32).sin() * 0.5 + 0.5);
         let sr = 1.0 + (i % 3) as f32 * 0.55;
         window.paint_quad(
             fill(
@@ -490,95 +490,137 @@ fn paint_black_hole(
         );
     }
 
-    // 2. Back half of the tilted accretion disk (behind the black hole, y < cy)
-    let disk_tilt_y = 0.27_f32;
-    let disk_rot = -0.14_f32; // slight cinematic Gargantua tilt
+    // Shared accretion disk geometry so back half (PI..2*PI) and front half (0..PI)
+    // meet at the EXACT same coordinates with zero seam!
+    let disk_tilt_y = 0.25_f32;
+    let disk_rot = -0.14_f32;
     let (sin_t, cos_t) = disk_rot.sin_cos();
     let project_disk = |x: f32, y: f32| -> (f32, f32) {
         (cx + x * cos_t - y * sin_t, cy + x * sin_t + y * cos_t)
     };
 
-    for ring_ix in (0..9_usize).rev() {
-        let frac = ring_ix as f32 / 8.0; // 0 = inner hot, 1 = outer cool
-        let band_val = snap.bars[(ring_ix * 5).min(NUM_BANDS - 1)];
-        let rx = event_r * (1.32 + frac * 1.95 + band_val * 0.22);
+    struct DiskRing {
+        rx: f32,
+        ry: f32,
+        wobble_amp: f32,
+        speed: f32,
+        color: Rgba,
+        alpha: f32,
+        stroke_w: f32,
+    }
+
+    let ring_count = 14_usize;
+    let mut rings = Vec::with_capacity(ring_count);
+    for ix in 0..ring_count {
+        let frac = ix as f32 / (ring_count - 1) as f32;
+        let band_val = snap.bars[(ix * 3 + 1).min(NUM_BANDS - 1)];
+        let rx = event_r * (1.22 + frac * 2.15 + band_val * 0.18);
         let ry = rx * disk_tilt_y;
-        let color = if frac < 0.25 {
+        let color = if frac < 0.20 {
             hot_core
-        } else if frac < 0.55 {
+        } else if frac < 0.50 {
             gold
-        } else if frac < 0.82 {
+        } else if frac < 0.80 {
             plasma_orange
         } else {
             deep_rim
         };
-        let alpha = ((1.0 - frac * 0.72) * (0.28 + band_val * 0.42 + snap.bass * 0.16)).clamp(0.06, 0.88);
-        let stroke_w = (4.5 - frac * 2.4 + band_val * 2.8).max(1.4);
+        let alpha = ((1.0 - frac * 0.68) * (0.42 + band_val * 0.44 + snap.beat_pulse * 0.16))
+            .clamp(0.09, 0.94);
+        let stroke_w = (7.2 - frac * 3.8 + band_val * 3.2).max(1.8);
+        rings.push(DiskRing {
+            rx,
+            ry,
+            wobble_amp: 1.8 + band_val * 5.0,
+            speed: 2.6 - frac * 1.2,
+            color,
+            alpha,
+            stroke_w,
+        });
+    }
 
-        let mut arc = PathBuilder::stroke(px(stroke_w));
-        let segs = 40_usize;
+    // Helper: draw half of a ring (start_a..end_a) using exact 4*a periodic wobble
+    // (sin(4*0 + p) == sin(4*PI + p) == sin(4*2*PI + p) -> guaranteed seamless join!)
+    let draw_disk_half = |ring: &DiskRing, start_a: f32, end_a: f32, alpha_mul: f32, window: &mut Window| {
+        let segs = 48_usize;
+        // Soft outer plasma glow pass
+        let mut glow = PathBuilder::stroke(px(ring.stroke_w * 2.1));
+        let mut core = PathBuilder::stroke(px(ring.stroke_w));
         for s in 0..=segs {
-            // Back half: PI .. 2*PI
-            let a = PI + (s as f32 / segs as f32) * PI;
-            let wobble = (a * 6.0 - snap.phase * (2.6 - frac)).sin() * (2.0 + band_val * 6.0);
-            let lx = a.cos() * (rx + wobble);
-            let ly = a.sin() * (ry + wobble * 0.35);
+            let a = start_a + (s as f32 / segs as f32) * (end_a - start_a);
+            let wobble = (a * 4.0 + snap.phase * ring.speed).sin() * ring.wobble_amp;
+            let lx = a.cos() * (ring.rx + wobble);
+            let ly = a.sin() * (ring.ry + wobble * 0.30);
             let (px_c, py_c) = project_disk(lx, ly);
+            let pt = point(px(px_c), px(py_c));
             if s == 0 {
-                arc.move_to(point(px(px_c), px(py_c)));
+                glow.move_to(pt);
+                core.move_to(pt);
             } else {
-                arc.line_to(point(px(px_c), px(py_c)));
+                glow.line_to(pt);
+                core.line_to(pt);
             }
         }
-        if let Ok(path) = arc.build() {
+        if let Ok(path) = glow.build() {
+            window.paint_path(path, with_alpha(ring.color, (ring.alpha * alpha_mul * 0.24).clamp(0.02, 0.45)));
+        }
+        if let Ok(path) = core.build() {
+            window.paint_path(path, with_alpha(ring.color, (ring.alpha * alpha_mul).clamp(0.05, 0.95)));
+        }
+    };
+
+    // 2. Back half of the accretion disk (PI .. 2*PI, behind the event horizon)
+    for ring in rings.iter().rev() {
+        draw_disk_half(ring, PI, 2.0 * PI, 0.78, window);
+    }
+
+    // 3. Seamless full-loop Gravitational Lensing Halo (closed 0..2*PI Einstein rings
+    // curving smoothly over top and bottom of the black hole with zero open ends!)
+    let lens_layers = 7_usize;
+    for l in (0..lens_layers).rev() {
+        let frac = l as f32 / (lens_layers - 1) as f32;
+        let band_val = snap.bars[((l + 1) * 4).min(NUM_BANDS - 1)];
+        let r_base = event_r * (1.07 + frac * 0.56 + band_val * 0.14 + snap.beat_pulse * 0.045);
+        let color = if frac < 0.28 {
+            hot_core
+        } else if frac < 0.62 {
+            gold
+        } else {
+            plasma_orange
+        };
+        let alpha = ((1.0 - frac * 0.72) * (0.44 + band_val * 0.38 + snap.beat_pulse * 0.18))
+            .clamp(0.07, 0.90);
+        let sw = (6.2 - frac * 3.4 + snap.beat_pulse * 2.2).max(1.6);
+
+        let mut glow = PathBuilder::stroke(px(sw * 2.2));
+        let mut core = PathBuilder::stroke(px(sw));
+        let segs = 96_usize;
+        for s in 0..=segs {
+            let a = (s as f32 / segs as f32) * 2.0 * PI;
+            // Smooth Gargantua silhouette: slightly wider at the equator where disk meets halo
+            let eq_flare = a.cos().abs().powf(2.4) * (0.24 + frac * 0.22);
+            let ripple = (a * 6.0 + snap.phase * 1.6).sin() * (1.2 + band_val * 3.8);
+            let lx = a.cos() * (r_base * (1.0 + eq_flare) + ripple);
+            let ly = a.sin() * (r_base * (0.95 + frac * 0.06) + ripple * 0.5);
+            let (px_c, py_c) = project_disk(lx, ly);
+            let pt = point(px(px_c), px(py_c));
+            if s == 0 {
+                glow.move_to(pt);
+                core.move_to(pt);
+            } else {
+                glow.line_to(pt);
+                core.line_to(pt);
+            }
+        }
+        if let Ok(path) = glow.build() {
+            window.paint_path(path, with_alpha(color, (alpha * 0.22).clamp(0.02, 0.38)));
+        }
+        if let Ok(path) = core.build() {
             window.paint_path(path, with_alpha(color, alpha));
         }
     }
 
-    // 3. Gravitational lensing halo — upper & lower Einstein arcs bending light over/under the void
-    for (dir, layer_count) in [(-1.0_f32, 5_usize), (1.0_f32, 4_usize)] {
-        for l in 0..layer_count {
-            let frac = l as f32 / layer_count as f32;
-            let band_val = snap.bars[((l + 2) * 4).min(NUM_BANDS - 1)];
-            let r_lens = event_r * (1.08 + frac * 0.55 + band_val * 0.16 + snap.beat_pulse * 0.05);
-            let color = if frac < 0.35 {
-                hot_core
-            } else if frac < 0.7 {
-                gold
-            } else {
-                plasma_orange
-            };
-            let alpha = ((1.0 - frac * 0.75) * (0.42 + band_val * 0.38 + snap.beat_pulse * 0.22)).clamp(0.08, 0.92);
-            let sw = (5.0 - frac * 2.6 + snap.beat_pulse * 2.5).max(1.5);
-
-            let mut lens = PathBuilder::stroke(px(sw));
-            let segs = 48_usize;
-            for s in 0..=segs {
-                let u = s as f32 / segs as f32; // 0..1 across left-to-right
-                let a = if dir < 0.0 {
-                    PI + u * PI // top arch
-                } else {
-                    u * PI // bottom arch
-                };
-                // Slight horizontal flare near the equator where it meets the accretion disk
-                let eq_flare = (a.cos().abs()).powf(2.2) * (0.28 + frac * 0.25);
-                let ripple = (a * 8.0 + snap.phase * 1.9 * dir).sin() * (1.5 + band_val * 5.0);
-                let lx = a.cos() * (r_lens * (1.0 + eq_flare) + ripple);
-                let ly = a.sin() * (r_lens * (0.94 + frac * 0.08) + ripple * 0.6);
-                let (px_c, py_c) = project_disk(lx, ly);
-                if s == 0 {
-                    lens.move_to(point(px(px_c), px(py_c)));
-                } else {
-                    lens.line_to(point(px(px_c), px(py_c)));
-                }
-            }
-            if let Ok(path) = lens.build() {
-                window.paint_path(path, with_alpha(color, alpha));
-            }
-        }
-    }
-
-    // 4. Pitch-black Event Horizon (the Singularity shadow)
+    // 4. Pitch-black Event Horizon (Singularity shadow)
     window.paint_quad(
         fill(
             Bounds::new(
@@ -590,18 +632,18 @@ fn paint_black_hole(
         .corner_radii(px(event_r)),
     );
 
-    // 5. Razor-sharp glowing Photon Ring right on the Event Horizon boundary
+    // 5. Blazing closed Photon Ring hugging the Event Horizon boundary
     for (dr, sw, col, al) in [
-        (4.0_f32, 7.0_f32, plasma_orange, 0.28 + snap.beat_pulse * 0.22),
-        (1.5_f32, 3.2_f32, gold, 0.65 + snap.beat_pulse * 0.25),
-        (0.5_f32, 1.8_f32, hot_core, 0.88 + snap.beat_pulse * 0.12),
+        (4.5_f32, 9.0_f32, plasma_orange, 0.30 + snap.beat_pulse * 0.22),
+        (1.8_f32, 3.8_f32, gold, 0.70 + snap.beat_pulse * 0.24),
+        (0.5_f32, 2.0_f32, hot_core, 0.92 + snap.beat_pulse * 0.08),
     ] {
         let mut pr = PathBuilder::stroke(px(sw));
-        let segs = 72_usize;
+        let segs = 84_usize;
         for s in 0..=segs {
             let a = (s as f32 / segs as f32) * 2.0 * PI;
             let b = snap.bars[(s * NUM_BANDS / segs) % NUM_BANDS];
-            let r = event_r + dr + b * (3.0 + snap.bass * 4.0);
+            let r = event_r + dr + b * (2.6 + snap.bass * 3.5);
             let pt = point(px(cx + a.cos() * r), px(cy + a.sin() * r));
             if s == 0 {
                 pr.move_to(pt);
@@ -614,71 +656,38 @@ fn paint_black_hole(
         }
     }
 
-    // 6. Front half of the swirling accretion disk (sweeping IN FRONT of the black hole!)
-    for ring_ix in 0..10_usize {
-        let frac = ring_ix as f32 / 9.0;
-        let band_val = snap.bars[(ring_ix * 4 + 2).min(NUM_BANDS - 1)];
-        let rx = event_r * (1.28 + frac * 2.05 + band_val * 0.25);
-        let ry = rx * disk_tilt_y;
-        let color = if frac < 0.22 {
-            hot_core
-        } else if frac < 0.52 {
-            gold
-        } else if frac < 0.80 {
-            plasma_orange
-        } else {
-            deep_rim
-        };
-        let alpha = ((1.0 - frac * 0.65) * (0.48 + band_val * 0.42 + snap.beat_pulse * 0.20)).clamp(0.10, 0.96);
-        let stroke_w = (5.8 - frac * 2.8 + band_val * 3.5).max(1.6);
-
-        let mut arc = PathBuilder::stroke(px(stroke_w));
-        let segs = 44_usize;
-        for s in 0..=segs {
-            // Front half: 0 .. PI
-            let a = (s as f32 / segs as f32) * PI;
-            let wobble = (a * 5.0 + snap.phase * (3.0 - frac * 1.4)).sin() * (2.5 + band_val * 7.0);
-            let lx = a.cos() * (rx + wobble);
-            let ly = a.sin() * (ry + wobble * 0.35);
-            let (px_c, py_c) = project_disk(lx, ly);
-            if s == 0 {
-                arc.move_to(point(px(px_c), px(py_c)));
-            } else {
-                arc.line_to(point(px(px_c), px(py_c)));
-            }
-        }
-        if let Ok(path) = arc.build() {
-            window.paint_path(path, with_alpha(color, alpha));
-        }
+    // 6. Front half of the EXACT SAME accretion disk rings (0 .. PI, sweeping in front!)
+    for ring in &rings {
+        draw_disk_half(ring, 0.0, PI, 1.0, window);
     }
 
     // 7. Orbiting relativistic plasma sparks spiraling around the accretion disk
-    for i in 0..90_usize {
-        let frac = (i % 18) as f32 / 17.0;
-        let speed = 1.65 - frac * 1.05; // Keplerian: inner orbits spin much faster!
-        let a = (i as f32 * 0.71) + snap.phase * speed * (1.0 + snap.mid * 0.5);
+    for i in 0..100_usize {
+        let frac = (i % 20) as f32 / 19.0;
+        let speed = 1.7 - frac * 1.05;
+        let a = (i as f32 * 0.67) + snap.phase * speed * (1.0 + snap.mid * 0.5);
         let band_val = snap.bars[i % NUM_BANDS];
-        let rx = event_r * (1.22 + frac * 2.15 + band_val * 0.28);
+        let rx = event_r * (1.22 + frac * 2.15 + band_val * 0.22);
         let ry = rx * disk_tilt_y;
         let lx = a.cos() * rx;
         let ly = a.sin() * ry;
         let is_front = a.sin() >= 0.0;
         let dist_2d = (lx * lx + ly * ly).sqrt();
-        if !is_front && dist_2d < event_r * 1.02 {
-            continue; // occluded behind event horizon!
+        if !is_front && dist_2d < event_r * 1.03 {
+            continue;
         }
         let (px_c, py_c) = project_disk(lx, ly);
-        // Relativistic Doppler beaming: approaching left side glows brighter!
-        let doppler = (0.72 - 0.35 * a.cos()).clamp(0.35, 1.0);
-        let pr = (1.6 + (1.0 - frac) * 2.2 + band_val * 2.4) * if is_front { 1.15 } else { 0.8 };
-        let col = if frac < 0.3 {
+        let doppler = (0.76 - 0.34 * a.cos()).clamp(0.38, 1.0);
+        let pr = (1.6 + (1.0 - frac) * 2.1 + band_val * 2.2) * if is_front { 1.15 } else { 0.8 };
+        let col = if frac < 0.28 {
             hot_core
-        } else if frac < 0.65 {
+        } else if frac < 0.64 {
             gold
         } else {
             plasma_orange
         };
-        let al = (doppler * (0.45 + band_val * 0.55) * if is_front { 1.0 } else { 0.55 }).clamp(0.1, 0.96);
+        let al = (doppler * (0.48 + band_val * 0.52) * if is_front { 1.0 } else { 0.55 })
+            .clamp(0.12, 0.96);
         window.paint_quad(
             fill(
                 Bounds::new(point(px(px_c - pr), px(py_c - pr)), size(px(pr * 2.0), px(pr * 2.0))),
@@ -689,10 +698,10 @@ fn paint_black_hole(
     }
 }
 
-/// Endless self-similar Fractal Progression visualizer:
-/// 14 logarithmically-zooming recursive fractal generations continuously expanding outward
-/// from the singularity center while spawning new nested fractal stars & branching sub-fractals
-/// driven by real-time FFT bands, bass/mid/treble energy, and beat kicks.
+/// Rich, glowing infinite Fractal Progression visualizer:
+/// 20 dense logarithmically-zooming recursive sacred-geometry generations with double-pass
+/// neon glow, luminous translucent facets, inter-generation web spokes, and 2-level budding
+/// sub-fractals continuously expanding from the pulsing center singularity.
 fn paint_fractal(
     ox: f32,
     oy: f32,
@@ -704,55 +713,69 @@ fn paint_fractal(
     let theme = &snap.theme;
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
-    let max_dim = (w * w + h * h).sqrt() * 0.62;
+    let max_dim = (w * w + h * h).sqrt() * 0.64;
 
-    // Continuous infinite zoom progression (0.0..1.0 repeating seamlessly across generations)
-    let zoom_speed = 0.42;
-    let continuous_gen = snap.phase * zoom_speed;
+    // Continuous infinite logarithmic zoom progression
+    let continuous_gen = snap.phase * 0.46;
     let frac_zoom = continuous_gen.fract();
     let base_gen_idx = continuous_gen.floor() as i32;
 
-    let generations = 14_usize;
-    let symmetry = 6_usize; // hexagonal sacred-fractal symmetry (6-fold Koch/star)
+    let generations = 20_usize;
+    let symmetry = 8_usize; // rich 8-fold kaleidoscopic fractal mandala
 
-    // Draw from deepest/smallest to largest so outer glowing layers sit crisply on top
+    // Subtle radial kaleidoscopic guide rays pulsing from center
+    for s in 0..(symmetry * 2) {
+        let a = snap.phase * 0.12 + (s as f32 / (symmetry * 2) as f32) * 2.0 * PI;
+        let b = snap.bars[(s * 3) % NUM_BANDS];
+        let mut ray = PathBuilder::stroke(px(1.2 + b * 1.4));
+        ray.move_to(point(px(cx), px(cy)));
+        ray.line_to(point(px(cx + a.cos() * max_dim), px(cy + a.sin() * max_dim)));
+        if let Ok(path) = ray.build() {
+            window.paint_path(
+                path,
+                with_alpha(slot_color((s % 4) as u8, theme), 0.08 + b * 0.16),
+            );
+        }
+    }
+
+    let mut prev_outer_pts: Option<Vec<(f32, f32)>> = None;
+
     for g in 0..generations {
-        // Logarithmic scale: each generation is 1.46x larger than the previous one
-        let depth = g as f32 + frac_zoom; // 0.0 .. 14.0
-        let norm_depth = depth / generations as f32; // 0 = newborn center, 1 = flying past edge
-        let radius = 8.0 * 1.44_f32.powf(depth);
+        let depth = g as f32 + frac_zoom; // 0.0 .. 20.0
+        let norm_depth = depth / generations as f32;
+        let radius = 7.0 * 1.30_f32.powf(depth);
         if radius > max_dim * 1.35 {
+            prev_outer_pts = None;
             continue;
         }
 
-        // Smooth fade-in at birth (center) and fade-out at screen edge
-        let fade_in = (depth / 1.8).clamp(0.0, 1.0);
-        let fade_out = ((max_dim * 1.25 - radius) / (max_dim * 0.45)).clamp(0.0, 1.0);
+        let fade_in = (depth / 1.6).clamp(0.0, 1.0);
+        let fade_out = ((max_dim * 1.28 - radius) / (max_dim * 0.42)).clamp(0.0, 1.0);
         let gen_alpha = fade_in * fade_out;
         if gen_alpha < 0.02 {
+            prev_outer_pts = None;
             continue;
         }
 
-        // Persistent identity per fractal generation so colors stay locked to each layer as it zooms!
         let gen_id = (base_gen_idx - g as i32).rem_euclid(4) as u8;
         let band_ix = (((base_gen_idx - g as i32).rem_euclid(NUM_BANDS as i32)) as usize)
             .min(NUM_BANDS - 1);
         let band_energy = snap.bars[band_ix];
         let color = slot_color(gen_id, theme);
+        let alt_color = slot_color(gen_id + 1, theme);
 
-        // Alternate subtle rotation per generation + audio twist
         let dir = if (base_gen_idx - g as i32) % 2 == 0 {
             1.0_f32
         } else {
             -1.0_f32
         };
-        let rot = snap.phase * 0.24 * dir + depth * 0.28 + snap.mid * 0.18 * dir;
-        let pulse_r = radius * (1.0 + band_energy * 0.16 + snap.beat_pulse * 0.06);
+        let rot = snap.phase * 0.22 * dir + depth * 0.22 + snap.mid * 0.16 * dir;
+        let pulse_r = radius * (1.0 + band_energy * 0.18 + snap.beat_pulse * 0.07);
+        let inner_ratio = 0.58 + 0.14 * (snap.phase * 0.75 + depth * 0.35).sin() + snap.bass * 0.08;
 
-        // 1. Main Koch-star / recursive fractal contour (2*symmetry vertices with fractal inward/outward spikes)
         let verts = symmetry * 2;
         let mut pts = Vec::with_capacity(verts + 1);
-        let inner_ratio = 0.56 + 0.14 * (snap.phase * 0.7 + depth * 0.4).sin() + snap.bass * 0.08;
+        let mut outer_pts = Vec::with_capacity(symmetry);
         for v in 0..=verts {
             let k = v % verts;
             let a = rot + (k as f32 / verts as f32) * 2.0 * PI;
@@ -761,89 +784,168 @@ fn paint_fractal(
             } else {
                 pulse_r * inner_ratio
             };
-            pts.push(point(px(cx + a.cos() * r), px(cy + a.sin() * r)));
-        }
-
-        let stroke_w = (1.1 + norm_depth * 2.6 + band_energy * 2.0).clamp(1.0, 5.2);
-        let mut pb = PathBuilder::stroke(px(stroke_w));
-        for (ix, &pt) in pts.iter().enumerate() {
-            if ix == 0 {
-                pb.move_to(pt);
-            } else {
-                pb.line_to(pt);
+            let px_c = cx + a.cos() * r;
+            let py_c = cy + a.sin() * r;
+            pts.push(point(px(px_c), px(py_c)));
+            if k % 2 == 0 && v < verts {
+                outer_pts.push((px_c, py_c));
             }
         }
-        if let Ok(path) = pb.build() {
+
+        // 1. Translucent glowing filled fractal facet (adds rich depth & saturation!)
+        let mut fill_pb = PathBuilder::fill();
+        for (ix, &pt) in pts.iter().enumerate() {
+            if ix == 0 {
+                fill_pb.move_to(pt);
+            } else {
+                fill_pb.line_to(pt);
+            }
+        }
+        fill_pb.close();
+        if let Ok(path) = fill_pb.build() {
             window.paint_path(
                 path,
-                with_alpha(color, (gen_alpha * (0.45 + band_energy * 0.55)).clamp(0.04, 0.94)),
+                with_alpha(color, (gen_alpha * (0.045 + band_energy * 0.065)).clamp(0.01, 0.16)),
             );
         }
 
-        // 2. Self-similar child sub-fractals recursively budding on each outer vertex!
-        if radius > 28.0 && radius < max_dim * 0.95 {
-            let sub_r = pulse_r * (0.24 + band_energy * 0.10 + snap.treble * 0.08);
-            let sub_color = slot_color(gen_id + 1, theme);
-            let sub_alpha = (gen_alpha * (0.34 + band_energy * 0.45)).clamp(0.03, 0.78);
-            let sub_sw = (0.9 + norm_depth * 1.4).clamp(0.9, 2.6);
+        // 2. Inter-generation fractal web threads linking this generation to the previous one
+        if let Some(ref prev) = prev_outer_pts {
+            if prev.len() == outer_pts.len() && radius > 18.0 {
+                let mut web = PathBuilder::stroke(px((1.0 + norm_depth * 1.4).clamp(1.0, 2.6)));
+                for i in 0..symmetry {
+                    let (ax, ay) = prev[i];
+                    let (bx, by) = outer_pts[i];
+                    web.move_to(point(px(ax), px(ay)));
+                    web.line_to(point(px(bx), px(by)));
+                }
+                if let Ok(path) = web.build() {
+                    window.paint_path(
+                        path,
+                        with_alpha(alt_color, (gen_alpha * (0.22 + band_energy * 0.34)).clamp(0.02, 0.58)),
+                    );
+                }
+            }
+        }
 
-            for s in 0..symmetry {
-                let a_v = rot + (s as f32 / symmetry as f32) * 2.0 * PI;
-                let vx = cx + a_v.cos() * pulse_r;
-                let vy = cy + a_v.sin() * pulse_r;
+        // 3. Double-pass neon glow + crisp core stroke on the main fractal star contour
+        let stroke_w = (1.3 + norm_depth * 2.8 + band_energy * 2.2).clamp(1.2, 5.8);
+        let mut glow_pb = PathBuilder::stroke(px(stroke_w * 2.6));
+        let mut core_pb = PathBuilder::stroke(px(stroke_w));
+        for (ix, &pt) in pts.iter().enumerate() {
+            if ix == 0 {
+                glow_pb.move_to(pt);
+                core_pb.move_to(pt);
+            } else {
+                glow_pb.line_to(pt);
+                core_pb.line_to(pt);
+            }
+        }
+        if let Ok(path) = glow_pb.build() {
+            window.paint_path(
+                path,
+                with_alpha(color, (gen_alpha * (0.18 + band_energy * 0.24)).clamp(0.02, 0.42)),
+            );
+        }
+        if let Ok(path) = core_pb.build() {
+            window.paint_path(
+                path,
+                with_alpha(color, (gen_alpha * (0.62 + band_energy * 0.38)).clamp(0.06, 0.98)),
+            );
+        }
 
-                // Mini self-similar hexagon/star at each vertex
-                let mut sub_pb = PathBuilder::stroke(px(sub_sw));
-                for j in 0..=symmetry {
-                    let sa = -rot * 1.5 + (j as f32 / symmetry as f32) * 2.0 * PI;
-                    let sp = point(px(vx + sa.cos() * sub_r), px(vy + sa.sin() * sub_r));
+        // 4. Rich self-similar child stars + glowing halos budding on every outer vertex
+        if radius > 24.0 && radius < max_dim * 1.05 {
+            let sub_r = pulse_r * (0.25 + band_energy * 0.11 + snap.treble * 0.08);
+            let sub_alpha = (gen_alpha * (0.48 + band_energy * 0.42)).clamp(0.04, 0.90);
+            let sub_sw = (1.1 + norm_depth * 1.6).clamp(1.0, 3.0);
+
+            for &(vx, vy) in &outer_pts {
+                // Child star polygon (filled glow + crisp stroke)
+                let mut sub_fill = PathBuilder::fill();
+                let mut sub_stroke = PathBuilder::stroke(px(sub_sw));
+                let sub_verts = 12_usize;
+                for j in 0..=sub_verts {
+                    let jk = j % sub_verts;
+                    let sa = -rot * 1.6 + (jk as f32 / sub_verts as f32) * 2.0 * PI;
+                    let sr = if jk % 2 == 0 { sub_r } else { sub_r * 0.52 };
+                    let sp = point(px(vx + sa.cos() * sr), px(vy + sa.sin() * sr));
                     if j == 0 {
-                        sub_pb.move_to(sp);
+                        sub_fill.move_to(sp);
+                        sub_stroke.move_to(sp);
                     } else {
-                        sub_pb.line_to(sp);
+                        sub_fill.line_to(sp);
+                        sub_stroke.line_to(sp);
                     }
                 }
-                if let Ok(path) = sub_pb.build() {
-                    window.paint_path(path, with_alpha(sub_color, sub_alpha));
+                sub_fill.close();
+                if let Ok(path) = sub_fill.build() {
+                    window.paint_path(path, with_alpha(alt_color, (sub_alpha * 0.16).clamp(0.01, 0.22)));
+                }
+                if let Ok(path) = sub_stroke.build() {
+                    window.paint_path(path, with_alpha(alt_color, sub_alpha));
                 }
 
-                // Glowing recursive node seed at each vertex
-                let node_r = (2.0 + norm_depth * 2.8 + band_energy * 2.2).clamp(1.8, 7.0);
+                // Glowing luminous vertex orb + outer halo
+                let node_r = (2.2 + norm_depth * 3.0 + band_energy * 2.4).clamp(2.0, 7.5);
+                let halo_r = node_r * 2.3;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(vx - halo_r), px(vy - halo_r)),
+                            size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                        ),
+                        with_alpha(color, (gen_alpha * (0.20 + snap.beat_pulse * 0.20)).clamp(0.02, 0.42)),
+                    )
+                    .corner_radii(px(halo_r)),
+                );
                 window.paint_quad(
                     fill(
                         Bounds::new(
                             point(px(vx - node_r), px(vy - node_r)),
                             size(px(node_r * 2.0), px(node_r * 2.0)),
                         ),
-                        with_alpha(theme.text_bright, (gen_alpha * (0.45 + snap.beat_pulse * 0.4)).clamp(0.05, 0.9)),
+                        with_alpha(theme.text_bright, (gen_alpha * (0.60 + snap.beat_pulse * 0.35)).clamp(0.08, 0.96)),
                     )
                     .corner_radii(px(node_r)),
                 );
             }
         }
+
+        prev_outer_pts = Some(outer_pts);
     }
 
-    // 3. Radiant fractal origin seed pulsing at the center
-    let seed_r = (5.0 + snap.bass * 9.0 + snap.beat_pulse * 7.0).clamp(4.0, 24.0);
+    // 5. Radiant multi-ring fractal origin core pulsing at center
+    let seed_r = (6.0 + snap.bass * 10.0 + snap.beat_pulse * 8.0).clamp(5.0, 26.0);
     window.paint_quad(
         fill(
             Bounds::new(
-                point(px(cx - seed_r * 2.0), px(cy - seed_r * 2.0)),
-                size(px(seed_r * 4.0), px(seed_r * 4.0)),
+                point(px(cx - seed_r * 2.6), px(cy - seed_r * 2.6)),
+                size(px(seed_r * 5.2), px(seed_r * 5.2)),
             ),
-            with_alpha(theme.accent_primary, 0.18 + snap.beat_pulse * 0.18),
+            with_alpha(theme.accent_secondary, 0.18 + snap.beat_pulse * 0.22),
         )
-        .corner_radii(px(seed_r * 2.0)),
+        .corner_radii(px(seed_r * 2.6)),
     );
     window.paint_quad(
         fill(
             Bounds::new(
-                point(px(cx - seed_r), px(cy - seed_r)),
-                size(px(seed_r * 2.0), px(seed_r * 2.0)),
+                point(px(cx - seed_r * 1.4), px(cy - seed_r * 1.4)),
+                size(px(seed_r * 2.8), px(seed_r * 2.8)),
             ),
-            with_alpha(theme.text_bright, 0.85),
+            with_alpha(theme.accent_primary, 0.45 + snap.beat_pulse * 0.30),
         )
-        .corner_radii(px(seed_r)),
+        .corner_radii(px(seed_r * 1.4)),
+    );
+    window.paint_quad(
+        fill(
+            Bounds::new(
+                point(px(cx - seed_r * 0.7), px(cy - seed_r * 0.7)),
+                size(px(seed_r * 1.4), px(seed_r * 1.4)),
+            ),
+            with_alpha(theme.text_bright, 0.95),
+        )
+        .corner_radii(px(seed_r * 0.7)),
     );
 }
 
