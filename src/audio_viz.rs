@@ -7,8 +7,8 @@ pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const FFT_SIZE: usize = 1024;
 pub const NUM_BANDS: usize = 48;
 pub const WAVEFORM_LEN: usize = 64;
-pub const NUM_PARTICLES: usize = 84;
-pub const TRAIL_LEN: usize = 5;
+pub const NUM_PARTICLES: usize = 56;
+pub const TRAIL_LEN: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizMode {

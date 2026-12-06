@@ -1,16 +1,16 @@
 use crate::audio_viz::NUM_BANDS;
 use std::f32::consts::PI;
 
-pub const FLUID_W: usize = 44;
-pub const FLUID_H: usize = 26;
+pub const FLUID_W: usize = 32;
+pub const FLUID_H: usize = 18;
 pub const FLUID_LEN: usize = FLUID_W * FLUID_H;
 
-pub const REACT_W: usize = 54;
-pub const REACT_H: usize = 32;
+pub const REACT_W: usize = 42;
+pub const REACT_H: usize = 24;
 pub const REACT_LEN: usize = REACT_W * REACT_H;
 
-pub const SPEC_COLS: usize = 84;
-pub const SPEC_ROWS: usize = 32;
+pub const SPEC_COLS: usize = 64;
+pub const SPEC_ROWS: usize = 24;
 
 /// Stam Stable Fluids (2D incompressible Navier-Stokes + dye advection) in pure Rust.
 /// Runs only when `VizMode::Fluid` is active (< 0.4ms/frame).
@@ -146,7 +146,7 @@ impl FluidSim {
         self.vx.copy_from_slice(&self.vx0);
         self.vy.copy_from_slice(&self.vy0);
 
-        // 3. Divergence + Jacobi pressure solver (8 iterations -> incompressible swirling curls!)
+        // 3. Divergence + Jacobi pressure solver (5 iterations -> incompressible swirling curls!)
         for y in 1..(FLUID_H - 1) {
             for x in 1..(FLUID_W - 1) {
                 let i = y * FLUID_W + x;
@@ -157,7 +157,7 @@ impl FluidSim {
                 self.p[i] = 0.0;
             }
         }
-        for _ in 0..8 {
+        for _ in 0..5 {
             for y in 1..(FLUID_H - 1) {
                 for x in 1..(FLUID_W - 1) {
                     let i = y * FLUID_W + x;
@@ -299,8 +299,8 @@ impl ReactionSim {
             self.seed_circle(rx.min(REACT_W - 1), ry.min(REACT_H - 1), 3);
         }
 
-        // 4 finite-difference PDE substeps per frame for lively organic growth
-        for _ in 0..4 {
+        // 3 finite-difference PDE substeps per frame for lively organic growth
+        for _ in 0..3 {
             for y in 0..REACT_H {
                 let ym = if y == 0 { REACT_H - 1 } else { y - 1 };
                 let yp = if y + 1 == REACT_H { 0 } else { y + 1 };

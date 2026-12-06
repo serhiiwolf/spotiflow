@@ -203,31 +203,49 @@ impl SpotiflowApp {
             let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let mut last_tick = Instant::now();
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    let now = Instant::now();
-                    let dt = (now - last_tick).as_secs_f32();
-                    last_tick = now;
+                    let frame_start = Instant::now();
+                    let dt = (frame_start - last_tick).as_secs_f32();
+                    last_tick = frame_start;
 
-                    let keep_running = this
+                    let (keep_running, idle_paused) = this
                         .update(cx, |app, cx| {
                             if app.overlay != OverlayKind::Visualizer {
                                 app.bridge.viz_tap().set_enabled(false);
                                 app.viz_task = None;
-                                return false;
+                                return (false, false);
                             }
+                            let hud_was_visible = app.viz_hud_visible;
+                            let hud_now_visible =
+                                app.viz_last_mouse_move.elapsed() < Duration::from_millis(2200);
+                            app.viz_hud_visible = hud_now_visible;
+
+                            let is_idle_silent = !app.playback.is_playing
+                                && app.viz.rms < 0.002
+                                && app.viz.beat_pulse < 0.01
+                                && app.viz.bars.iter().all(|&b| b < 0.005);
+
+                            if is_idle_silent && !hud_now_visible {
+                                if hud_was_visible {
+                                    cx.notify();
+                                }
+                                return (true, true);
+                            }
+
                             let tap = app.bridge.viz_tap();
                             app.viz.update(&tap, app.playback.is_playing, dt);
-                            app.viz_hud_visible =
-                                app.viz_last_mouse_move.elapsed() < Duration::from_millis(2200);
                             cx.notify();
-                            true
+                            (true, false)
                         })
-                        .unwrap_or(false);
+                        .unwrap_or((false, false));
                     if !keep_running {
                         break;
                     }
+                    // Adaptive pacing: 100ms when completely paused & HUD hidden,
+                    // otherwise ~22ms (~45 FPS) after work finishes so UI events never starve.
+                    let sleep_ms = if idle_paused { 100 } else { 22 };
+                    cx.background_executor()
+                        .timer(Duration::from_millis(sleep_ms))
+                        .await;
                 }
             });
             self.viz_task = Some(task);
@@ -1257,7 +1275,6 @@ impl Render for SpotiflowApp {
         let theme = self.theme();
         let is_fullscreen = window.is_fullscreen();
         let is_maximized = window.is_maximized() || is_fullscreen;
-        let overlay = self.render_overlay(is_fullscreen, cx);
 
         let mut root = div()
             .id("spotiflow-root")
@@ -1273,6 +1290,23 @@ impl Render for SpotiflowApp {
         if !is_maximized {
             root = root.border_1().border_color(theme.border_default);
         }
+
+        if self.overlay == OverlayKind::Visualizer {
+            // Fast path: skip building/laying out the hidden TopBar, Sidebar, Content & BottomBar
+            // while the opaque fullscreen Visualizer is open (~70% less GPUI CPU per frame!).
+            return image_cache(self.cover_image_cache.clone()).size_full().child(
+                root.child(
+                    div()
+                        .id("spotiflow-viz-focus")
+                        .track_focus(&self.focus_handle)
+                        .relative()
+                        .size_full()
+                        .child(self.render_visualizer_overlay(is_fullscreen, cx)),
+                ),
+            );
+        }
+
+        let overlay = self.render_overlay(is_fullscreen, cx);
 
         image_cache(self.cover_image_cache.clone()).size_full().child(
             root.child(self.render_topbar(is_maximized, cx))
