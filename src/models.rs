@@ -30,23 +30,46 @@ pub struct Playlist {
     pub cover_url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopArtist {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifyDevice {
+    pub id: String,
+    pub name: String,
+    pub device_type: String,
+    pub is_active: bool,
+    pub volume_percent: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeMixSource {
     TopTrack,
+    TopArtist,
     RecentTrack,
+    LikedSeed,
 }
 
 impl HomeMixSource {
     pub fn as_str(self) -> &'static str {
         match self {
             HomeMixSource::TopTrack => "top",
+            HomeMixSource::TopArtist => "artist",
             HomeMixSource::RecentTrack => "recent",
+            HomeMixSource::LikedSeed => "liked",
         }
     }
 
     pub fn from_str(raw: &str) -> Self {
         match raw {
+            "artist" => HomeMixSource::TopArtist,
             "recent" => HomeMixSource::RecentTrack,
+            "liked" => HomeMixSource::LikedSeed,
             _ => HomeMixSource::TopTrack,
         }
     }
@@ -56,7 +79,9 @@ impl HomeMixSource {
 pub enum HomeMixFilter {
     All,
     TopSeeds,
+    ArtistSeeds,
     RecentSeeds,
+    LikedSeeds,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +204,12 @@ pub enum UiCommand {
     LoadHomeMixes {
         force_refresh: bool,
     },
+    SeedRadioFromTrack(Track),
+    LoadDevices,
+    TransferPlayback {
+        device_id: String,
+        device_name: String,
+    },
     Search(String),
     PrefetchCovers(Vec<String>),
     Shutdown,
@@ -203,6 +234,8 @@ pub enum CoreEvent {
         mixes: Vec<HomeMix>,
         updated_at: i64,
     },
+    SeedRadioReady(HomeMix),
+    DevicesLoaded(Vec<SpotifyDevice>),
     PlaylistTracksLoaded {
         playlist_id: String,
         tracks: Vec<Track>,

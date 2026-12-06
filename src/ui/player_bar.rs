@@ -584,9 +584,9 @@ impl SpotiflowApp {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(if self.active_section == NavSection::Home {
-                                "Space Play/Pause · h/j/k/l Mixes · 1-3 Library · / Search · v Viz · :recently :top"
+                                "Space Play/Pause · h/j/k/l Mixes · / Search · v Viz · d Devices · ? Help"
                             } else {
-                                "Space Play/Pause · j/k Move · 1-3 Library · / Search · v Viz · R Similar · :recently :top"
+                                "Space Play/Pause · j/k Move · / Search · v Viz · d Devices · R Similar · ? Help"
                             }),
                     ),
             )

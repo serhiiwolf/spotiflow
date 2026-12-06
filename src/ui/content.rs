@@ -103,8 +103,9 @@ impl SpotiflowApp {
             .child(body)
     }
 
-    /// Figma `Spotiflow — 00 Home (Gruvbox Material Dark)` (`37:976`) + `MixCard` (`36:1005`):
-    /// Personalized radio mixes seeded via `librespot` `spclient` (`/inspiredby-mix/v2`) from Top & Recent tracks.
+    /// Figma `Spotiflow — 00 Home v2 (Gruvbox Material Dark)` (`57:1018`):
+    /// Greeting + Filter Chips + Smart Shuffle Refresh [R] + Jump Back In quick strip
+    /// + Featured Radio Hero banner + Wider 4-column Radio Shelves (Top Tracks, Top Artists, Recent).
     fn render_home_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let filter = self.home_filter;
@@ -120,7 +121,7 @@ impl SpotiflowApp {
                 .py(px(5.0))
                 .rounded(px(6.0))
                 .bg(if active {
-                    theme.surface_selected
+                    theme.accent_primary
                 } else {
                     theme.surface_panel
                 })
@@ -130,15 +131,15 @@ impl SpotiflowApp {
                 } else {
                     theme.border_default
                 })
-                .text_size(px(12.0))
-                .line_height(px(16.0))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
                 .font_weight(if active {
-                    FontWeight::MEDIUM
+                    FontWeight::BOLD
                 } else {
-                    FontWeight::NORMAL
+                    FontWeight::MEDIUM
                 })
                 .text_color(if active {
-                    theme.text_bright
+                    theme.text_on_accent
                 } else {
                     theme.text_secondary
                 })
@@ -152,11 +153,12 @@ impl SpotiflowApp {
                 .child(label)
         };
 
-        let engine_badge_text = if matches!(self.player_connection, ConnectionState::Connected { .. }) {
-            "librespot spclient · SQLite cached"
-        } else {
-            "SQLite cached · connect player for live spclient mixes"
-        };
+        let greeting_name = self
+            .web_api_user
+            .as_deref()
+            .and_then(|n| n.split_whitespace().next())
+            .unwrap_or("Listener");
+        let greeting = format!("Welcome back, {greeting_name}");
 
         let updated_hint = match self.home_updated_at {
             Some(ts) => {
@@ -166,43 +168,519 @@ impl SpotiflowApp {
                     .unwrap_or(ts);
                 let mins = ((now - ts).max(0)) / 60;
                 if mins < 1 {
-                    "Cached locally · Updated just now".to_string()
+                    "Updated just now".to_string()
                 } else if mins < 60 {
-                    format!("Cached locally · Updated {mins}m ago")
+                    format!("Updated {mins}m ago")
                 } else {
-                    format!("Cached locally · Updated {}h ago", mins / 60)
+                    format!("Updated {}h ago", mins / 60)
                 }
             }
-            None => "TTL 4h · SQLite WAL".to_string(),
+            None => "SQLite cached".to_string(),
         };
 
-        // Partition visible mixes into shelves while keeping contiguous `global_cursor_ix` for `h/j/k/l`
-        let top_mixes: Vec<&HomeMix> = self
+        // Partition mixes into Top Tracks, Top Artists, Recent
+        let all_top: Vec<&HomeMix> = self
             .home_mixes
             .iter()
             .filter(|m| m.source == HomeMixSource::TopTrack)
             .collect();
-        let recent_mixes: Vec<&HomeMix> = self
+        let all_artists: Vec<&HomeMix> = self
+            .home_mixes
+            .iter()
+            .filter(|m| m.source == HomeMixSource::TopArtist)
+            .collect();
+        let all_recent: Vec<&HomeMix> = self
             .home_mixes
             .iter()
             .filter(|m| m.source == HomeMixSource::RecentTrack)
             .collect();
 
+        // Featured Hero = first mix overall (when filter == All)
+        let featured_mix = if filter == HomeMixFilter::All {
+            all_top.first().copied().or_else(|| self.home_mixes.first())
+        } else {
+            None
+        };
+        let top_shelf_mixes: Vec<&HomeMix> = if featured_mix.is_some() && all_top.len() > 1 {
+            all_top[1..].iter().copied().take(4).collect()
+        } else {
+            all_top.iter().copied().take(4).collect()
+        };
+
         let show_top = matches!(filter, HomeMixFilter::All | HomeMixFilter::TopSeeds);
+        let show_artists = matches!(filter, HomeMixFilter::All | HomeMixFilter::ArtistSeeds);
         let show_recent = matches!(filter, HomeMixFilter::All | HomeMixFilter::RecentSeeds);
+        let show_liked = matches!(filter, HomeMixFilter::LikedSeeds);
 
-        let mut shelves: Vec<AnyElement> = Vec::new();
+        let mut body_sections: Vec<AnyElement> = Vec::new();
+
+        // === SECTION 1: JUMP BACK IN (4 compact quick-launch tiles) ===
+        let mut quick_tiles: Vec<AnyElement> = Vec::new();
+
+        // Tile 1: Instant Flow (1-click random radio mix!)
+        quick_tiles.push(
+            div()
+                .id("home-quick-instant-flow")
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.surface_selected)
+                .border_1()
+                .border_color(theme.accent_primary)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.surface_elevated))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window);
+                    this.play_instant_flow(cx);
+                }))
+                .child(
+                    div()
+                        .size(px(34.0))
+                        .flex_none()
+                        .rounded(px(6.0))
+                        .bg(theme.accent_primary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.text_on_accent)
+                        .child("✦"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_bright)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child("Instant Flow"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child("Random radio mix"),
+                        ),
+                )
+                .child(
+                    div()
+                        .size(px(24.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme.accent_primary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.text_on_accent)
+                        .child("▶"),
+                )
+                .into_any_element(),
+        );
+
+        // Tile 2: Liked Songs
+        let liked_sub = format!("{} tracks", self.liked_total.max(self.liked_songs.len()));
+        quick_tiles.push(
+            div()
+                .id("home-quick-liked")
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.surface_panel)
+                .border_1()
+                .border_color(theme.border_default)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme.accent_liked))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window);
+                    this.select_section(NavSection::LikedSongs, cx);
+                }))
+                .child(
+                    div()
+                        .size(px(34.0))
+                        .flex_none()
+                        .rounded(px(6.0))
+                        .bg(theme.accent_liked)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.0))
+                        .text_color(theme.text_on_accent)
+                        .child("♥"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_bright)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child("Liked Songs"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(liked_sub),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        // Tiles 3 & 4: Top 2 user playlists
+        for (p_ix, pl) in self.playlists.iter().take(2).enumerate() {
+            let pl_id = pl.id.clone();
+            let pl_name = pl.name.clone();
+            let pl_sub = format!("{} tracks", pl.track_count);
+            let pl_cov = pl
+                .cover_url
+                .as_deref()
+                .and_then(|u| self.cover_paths.get(u).cloned());
+            let tile_accent = if p_ix == 0 {
+                theme.accent_connected
+            } else {
+                theme.accent_secondary
+            };
+            quick_tiles.push(
+                div()
+                    .id(("home-quick-pl", p_ix))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.accent_primary))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_handle.focus(window);
+                        this.select_section(
+                            NavSection::Playlist {
+                                id: pl_id.clone(),
+                                name: pl_name.clone(),
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(cover_thumbnail(pl_cov, 34.0, 6.0, tile_accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_bright)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(pl.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(pl_sub),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        body_sections.push(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .children(quick_tiles)
+                .into_any_element(),
+        );
+
+        // === SECTION 2: FEATURED HERO RADIO CARD ===
+        if let Some(hero_mix) = featured_mix {
+            let hero_uri = hero_mix.playlist_uri.clone();
+            let hero_id = hero_mix.playlist_id.clone();
+            let hero_title = hero_mix.title.clone();
+            let hero_sub = hero_mix.subtitle.clone();
+            let hero_cov = hero_mix
+                .cover_url
+                .as_deref()
+                .and_then(|u| self.cover_paths.get(u).cloned());
+            let hero_meta = format!("{} tracks · {updated_hint}", hero_mix.track_count);
+            let current_track_for_seed = self.playback.current_track.clone();
+
+            body_sections.push(
+                div()
+                    .id("home-featured-hero")
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .flex()
+                    .items_center()
+                    .gap(px(18.0))
+                    .child(
+                        div()
+                            .id("home-hero-cover")
+                            .cursor_pointer()
+                            .on_click(cx.listener({
+                                let id = hero_id.clone();
+                                let title = hero_title.clone();
+                                move |this, _, window, cx| {
+                                    this.focus_handle.focus(window);
+                                    this.select_section(
+                                        NavSection::Playlist {
+                                            id: id.clone(),
+                                            name: title.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(cover_thumbnail(hero_cov, 100.0, 8.0, theme.accent_primary)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.accent_primary)
+                                            .font_family(MONO_FONT)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.accent_primary)
+                                            .child("● FEATURED RADIO · TOP #1"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child(hero_meta),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_bright)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(hero_title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(hero_sub),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .pt(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("home-hero-play")
+                                            .px(px(14.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent_primary)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text_on_accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener({
+                                                let uri = hero_uri.clone();
+                                                let title = hero_title.clone();
+                                                move |this, _, window, cx| {
+                                                    this.focus_handle.focus(window);
+                                                    this.active_radio_uri = Some(uri.clone());
+                                                    this.bridge.send(UiCommand::PlayUri(uri.clone()));
+                                                    this.status_banner = Some((
+                                                        format!("Playing {title}"),
+                                                        false,
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("▶  Play Now"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("home-hero-shuffle")
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_default)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme.accent_primary))
+                                            .on_click(cx.listener({
+                                                let uri = hero_uri.clone();
+                                                move |this, _, window, cx| {
+                                                    this.focus_handle.focus(window);
+                                                    this.playback.shuffle = true;
+                                                    this.active_radio_uri = Some(uri.clone());
+                                                    this.bridge.send(UiCommand::SetShuffle(true));
+                                                    this.bridge.send(UiCommand::PlayUri(uri.clone()));
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("⇄ Shuffle"),
+                                            )
+                                            .child(kbd_badge("S", &theme)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("home-hero-viz")
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_default)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme.accent_primary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window);
+                                                this.open_visualizer(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_primary)
+                                                    .child("ılı Visualizer"),
+                                            )
+                                            .child(kbd_badge("V", &theme)),
+                                    )
+                                    .when_some(current_track_for_seed, |row, track| {
+                                        row.child(
+                                            div()
+                                                .id("home-hero-seed-current")
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.surface_elevated)
+                                                .border_1()
+                                                .border_color(theme.border_default)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_command)
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(theme.accent_command))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.focus_handle.focus(window);
+                                                    this.status_banner = Some((
+                                                        format!(
+                                                            "Generating radio from {}...",
+                                                            track.name
+                                                        ),
+                                                        false,
+                                                    ));
+                                                    this.bridge.send(UiCommand::SeedRadioFromTrack(
+                                                        track.clone(),
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                                .child("+ Seed From Current"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // === SECTION 3+: WIDER 4-COLUMN RADIO SHELVES ===
         let mut cursor_base = 0usize;
-
         if self.home_mixes.is_empty() {
             let empty_msg = if self.is_loading_home {
-                "Generating personalized radio mixes from your Top & Recently Played tracks..."
+                "Generating personalized radio mixes from your Top Tracks, Top Artists & Recent history..."
             } else if self.web_api_user.is_none() {
                 "Authorize Spotify in ⚙ Settings and start the built-in player to generate your personal mixes."
             } else {
-                "No mixes cached yet — click ↻ Refresh (or press R) to build mixes from your listening history."
+                "No mixes cached yet — click ↻ Shuffle Seeds (or press R) to build fresh mixes."
             };
-            shelves.push(
+            body_sections.push(
                 div()
                     .w_full()
                     .p(px(28.0))
@@ -210,53 +688,105 @@ impl SpotiflowApp {
                     .bg(theme.surface_panel)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
-                            .text_color(theme.text_secondary)
-                            .child(empty_msg),
-                    )
+                    .text_size(px(13.0))
+                    .text_color(theme.text_secondary)
+                    .child(empty_msg)
                     .into_any_element(),
             );
         } else {
-            if show_top && !top_mixes.is_empty() {
-                shelves.push(
+            if show_top && !top_shelf_mixes.is_empty() {
+                body_sections.push(
                     self.render_mix_shelf(
                         "top",
                         "BASED ON YOUR TOP TRACKS",
-                        "Generated via /inspiredby-mix/v2 from your most played tracks",
-                        "h/j/k/l Navigate · Enter Open · Shift+Enter Play",
+                        "Smart-rotated seeds via /inspiredby-mix/v2",
+                        "h/j/k/l Move · Enter Open · Shift+Enter Play",
                         theme.accent_primary,
-                        &top_mixes,
+                        &top_shelf_mixes,
                         cursor_base,
                         0,
                         cx,
                     )
                     .into_any_element(),
                 );
-                cursor_base += top_mixes.len();
+                cursor_base += top_shelf_mixes.len();
             }
 
-            if show_recent && !recent_mixes.is_empty() {
-                shelves.push(
+            if show_artists && !all_artists.is_empty() {
+                let slice: Vec<&HomeMix> = all_artists.iter().copied().take(4).collect();
+                body_sections.push(
                     self.render_mix_shelf(
-                        "recent",
-                        "INSPIRED BY RECENTLY PLAYED",
-                        "Fresh station playlists seeded from your latest listening session",
+                        "artists",
+                        "TOP ARTISTS RADIO",
+                        "Generated from your most-played artists · press R for fresh seeds",
                         &updated_hint,
-                        theme.accent_secondary,
-                        &recent_mixes,
+                        theme.accent_connected,
+                        &slice,
                         cursor_base,
-                        5,
+                        2,
                         cx,
                     )
                     .into_any_element(),
                 );
+                cursor_base += slice.len();
+            }
+
+            if show_recent && !all_recent.is_empty() {
+                let slice: Vec<&HomeMix> = all_recent.iter().copied().take(4).collect();
+                body_sections.push(
+                    self.render_mix_shelf(
+                        "recent",
+                        "INSPIRED BY RECENTLY PLAYED",
+                        "Fresh stations seeded from your latest listening session",
+                        &updated_hint,
+                        theme.accent_secondary,
+                        &slice,
+                        cursor_base,
+                        4,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+
+            if show_liked {
+                let liked_notice = div()
+                    .w_full()
+                    .p(px(20.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_secondary)
+                            .child(format!(
+                                "You have {} Liked Songs — open your library or press R to shuffle fresh radio mixes.",
+                                self.liked_total.max(self.liked_songs.len())
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("home-open-liked-cta")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(theme.accent_primary)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_on_accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_handle.focus(window);
+                                this.select_section(NavSection::LikedSongs, cx);
+                            }))
+                            .child("Open Liked Songs"),
+                    );
+                body_sections.push(liked_notice.into_any_element());
             }
         }
 
@@ -267,47 +797,26 @@ impl SpotiflowApp {
             .min_h(px(0.0))
             .gap(px(14.0))
             .w_full()
-            // Section A: HomeHeader (`37:1196`)
+            // Header Row: Greeting + 5 Filter Chips + Smart Shuffle Seeds [R]
             .child(
                 div()
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(16.0))
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_size(px(11.0))
-                                            .line_height(px(14.0))
-                                            .text_color(theme.accent_radio)
-                                            .child("HOME · PERSONALIZED RADIO MIXES"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.surface_elevated)
-                                            .border_1()
-                                            .border_color(theme.border_subtle)
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.0))
-                                            .line_height(px(14.0))
-                                            .text_color(theme.accent_connected)
-                                            .child(engine_badge_text),
-                                    ),
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent_command)
+                                    .child("HOME · PERSONALIZED RADIO · LIBRESPOT SPCLIENT"),
                             )
                             .child(
                                 div()
@@ -315,25 +824,37 @@ impl SpotiflowApp {
                                     .line_height(px(28.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.text_bright)
-                                    .child("Made From Your Listening"),
+                                    .child(greeting),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(filter_chip("home-chip-all", "All Mixes", HomeMixFilter::All, cx))
+                            .gap(px(6.0))
+                            .child(filter_chip("home-chip-all", "All", HomeMixFilter::All, cx))
                             .child(filter_chip(
                                 "home-chip-top",
-                                "Top Seeds",
+                                "Top Tracks",
                                 HomeMixFilter::TopSeeds,
                                 cx,
                             ))
                             .child(filter_chip(
+                                "home-chip-artists",
+                                "Artists",
+                                HomeMixFilter::ArtistSeeds,
+                                cx,
+                            ))
+                            .child(filter_chip(
                                 "home-chip-recent",
-                                "Recent Seeds",
+                                "Recent",
                                 HomeMixFilter::RecentSeeds,
+                                cx,
+                            ))
+                            .child(filter_chip(
+                                "home-chip-liked",
+                                "Liked",
+                                HomeMixFilter::LikedSeeds,
                                 cx,
                             ))
                             .child(
@@ -345,7 +866,7 @@ impl SpotiflowApp {
                                     .rounded(px(6.0))
                                     .bg(theme.surface_elevated)
                                     .border_1()
-                                    .border_color(theme.border_default)
+                                    .border_color(theme.border_strong)
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -357,26 +878,25 @@ impl SpotiflowApp {
                                     .child(
                                         svg()
                                             .path("icons/refresh.svg")
-                                            .size(px(13.0))
+                                            .size(px(12.0))
                                             .text_color(theme.text_primary),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
+                                            .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_primary)
                                             .child(if self.is_loading_home {
-                                                "Refreshing..."
+                                                "Shuffling..."
                                             } else {
-                                                "Refresh"
+                                                "Shuffle Seeds"
                                             }),
                                     )
                                     .child(kbd_badge("R", &theme)),
                             ),
                     ),
             )
-            // Scrollable shelves body so compact resized windows scroll smoothly
+            // Scrollable Home v2 body
             .child(
                 div()
                     .id("home-shelves-scroll")
@@ -386,7 +906,7 @@ impl SpotiflowApp {
                     .min_h(px(0.0))
                     .gap(px(14.0))
                     .overflow_y_scroll()
-                    .children(shelves),
+                    .children(body_sections),
             )
     }
 
@@ -419,6 +939,9 @@ impl SpotiflowApp {
         let cards = mixes.iter().enumerate().map(|(local_ix, mix)| {
             let global_ix = cursor_base + local_ix;
             let is_selected = self.selected_mix_index == global_ix;
+            let is_playing_this = self.active_radio_uri.as_deref()
+                == Some(mix.playlist_uri.as_str())
+                && self.playback.is_playing;
             let (bg_hex, glow_hex) = COVER_BACKDROPS[(palette_offset + local_ix) % COVER_BACKDROPS.len()];
 
             let cached_cover = mix
@@ -428,7 +951,11 @@ impl SpotiflowApp {
 
             let title = SharedString::from(mix.title.clone());
             let sub = SharedString::from(mix.subtitle.clone());
-            let tag = SharedString::from(mix.tag_label.clone());
+            let tag = if is_playing_this {
+                SharedString::from("● PLAYING")
+            } else {
+                SharedString::from(mix.tag_label.clone())
+            };
             let monogram = SharedString::from(mix.monogram.clone());
             let badge = SharedString::from(mix.seed_badge.clone());
             let count_txt = SharedString::from(format!("{} tracks", mix.track_count));
@@ -445,7 +972,12 @@ impl SpotiflowApp {
                 .gap(px(8.0))
                 .cursor_pointer();
 
-            let card_styled = if is_selected {
+            let card_styled = if is_playing_this {
+                card_base
+                    .bg(theme.surface_selected)
+                    .border_1()
+                    .border_color(theme.accent_connected)
+            } else if is_selected {
                 card_base
                     .bg(theme.surface_selected)
                     .border_1()
@@ -511,7 +1043,7 @@ impl SpotiflowApp {
                     this.selected_mix_index = global_ix;
                     this.activate_home_mix(global_ix, false, cx);
                 }))
-                // 1. CoverArt (`126px` height, rounded `6px` — fits both shelves cleanly at 1260×780)
+                // 1. CoverArt (`126px` height, rounded `6px`)
                 .child(
                     div()
                         .w_full()
@@ -521,7 +1053,7 @@ impl SpotiflowApp {
                         .relative()
                         .bg(rgb(bg_hex))
                         .child(cover_visual)
-                        // Top-left `MixTypePill`
+                        // Top-left `MixTypePill` / live `● PLAYING` pill
                         .child(
                             div()
                                 .absolute()
@@ -535,11 +1067,15 @@ impl SpotiflowApp {
                                 .font_weight(FontWeight::BOLD)
                                 .text_size(px(10.0))
                                 .line_height(px(13.0))
-                                .text_color(theme.accent_radio)
+                                .text_color(if is_playing_this {
+                                    theme.accent_connected
+                                } else {
+                                    theme.accent_radio
+                                })
                                 .child(tag),
                         )
-                        // Bottom-right `QuickPlayBadge` (`34×34` circle — plays mix directly on click!)
-                        .children(is_selected.then(|| {
+                        // Bottom-right always-visible `QuickPlayBadge` (`34×34` circle)
+                        .child(
                             div()
                                 .id(("mix-quick-play", global_ix))
                                 .absolute()
@@ -547,25 +1083,54 @@ impl SpotiflowApp {
                                 .bottom(px(8.0))
                                 .size(px(34.0))
                                 .rounded_full()
-                                .bg(theme.accent_primary)
+                                .bg(if is_playing_this {
+                                    theme.accent_connected
+                                } else if is_selected {
+                                    theme.accent_primary
+                                } else {
+                                    rgba(0x1B1B1BD8)
+                                })
+                                .border_1()
+                                .border_color(if is_playing_this {
+                                    theme.accent_connected
+                                } else if is_selected {
+                                    theme.accent_primary
+                                } else {
+                                    theme.border_strong
+                                })
                                 .shadow_md()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
+                                .hover(|s| {
+                                    s.bg(theme.accent_primary)
+                                        .border_color(theme.accent_primary)
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.selected_mix_index = global_ix;
-                                    this.activate_home_mix(global_ix, true, cx);
+                                    if is_playing_this {
+                                        this.bridge.send(UiCommand::TogglePlayPause);
+                                    } else {
+                                        this.activate_home_mix(global_ix, true, cx);
+                                    }
                                 }))
                                 .child(
                                     svg()
-                                        .path("icons/play.svg")
+                                        .path(if is_playing_this {
+                                            "icons/pause.svg"
+                                        } else {
+                                            "icons/play.svg"
+                                        })
                                         .size(px(14.0))
-                                        .text_color(theme.text_on_accent),
-                                )
-                        })),
+                                        .text_color(if is_playing_this || is_selected {
+                                            theme.text_on_accent
+                                        } else {
+                                            theme.text_bright
+                                        }),
+                                ),
+                        ),
                 )
                 // 2. MixMeta
                 .child(
@@ -900,62 +1465,102 @@ impl SpotiflowApp {
             .child(self.render_track_table(cx))
     }
 
+    /// Figma `Spotiflow — 02 Search v2 (Gruvbox Material Dark)` (`59:1089`):
+    /// Single unified search bar lives in `TopBar` — no duplicate search input box here!
     fn render_search_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let focused = self.input_mode == InputMode::Search;
-        let query_text = if self.search_query.is_empty() {
-            if focused {
-                "|".to_string()
-            } else {
-                "Type query or modifiers: -a \"Artist\" -s track, or -p playlist...".to_string()
-            }
-        } else if focused {
-            format!("{}|", self.search_query)
-        } else {
-            self.search_query.clone()
-        };
+        let has_query = !self.search_query.trim().is_empty();
+        let match_count = self.search_results.len();
 
         let modifier_chip = |id: &'static str,
                              flag: &'static str,
                              label: &'static str,
                              accent: gpui::Rgba,
                              cx: &mut Context<Self>| {
-            let active = self.search_query.contains(flag);
+            let active = !flag.is_empty() && self.search_query.contains(flag);
+            let is_all = flag.is_empty()
+                && !self.search_query.contains("-s")
+                && !self.search_query.contains("-a")
+                && !self.search_query.contains("-p")
+                && !self.search_query.contains("-b");
+            let selected = active || is_all;
             div()
                 .id(id)
                 .px(px(10.0))
-                .py(px(4.0))
+                .py(px(5.0))
                 .rounded(px(6.0))
-                .bg(theme.surface_panel)
+                .bg(if selected {
+                    theme.accent_info
+                } else {
+                    theme.surface_panel
+                })
                 .border_1()
-                .border_color(if active { accent } else { theme.border_default })
+                .border_color(if selected {
+                    theme.accent_info
+                } else {
+                    theme.border_default
+                })
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .cursor_pointer()
                 .hover(|s| s.border_color(accent))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.search_query.is_empty() && !this.search_query.ends_with(' ') {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window);
+                    if flag.is_empty() {
+                        for f in ["-s ", "-a ", "-p ", "-b "] {
+                            this.search_query = this.search_query.replace(f, "");
+                        }
+                    } else {
+                        if !this.search_query.is_empty() && !this.search_query.ends_with(' ') {
+                            this.search_query.push(' ');
+                        }
+                        this.search_query.push_str(flag);
                         this.search_query.push(' ');
                     }
-                    this.search_query.push_str(flag);
-                    this.search_query.push(' ');
                     this.input_mode = InputMode::Search;
                     cx.notify();
                 }))
+                .when(!flag.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(11.0))
+                            .text_color(if selected {
+                                theme.text_on_accent
+                            } else {
+                                accent
+                            })
+                            .child(flag),
+                    )
+                })
                 .child(
                     div()
-                        .font_family(MONO_FONT)
-                        .text_size(px(12.0))
-                        .text_color(accent)
-                        .child(flag),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
+                        .text_size(px(11.0))
+                        .font_weight(if selected {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if selected {
+                            theme.text_on_accent
+                        } else {
+                            theme.text_secondary
+                        })
                         .child(label),
                 )
+        };
+
+        let header_eyebrow = if has_query {
+            format!("SEARCH RESULTS · {match_count} MATCHES")
+        } else {
+            "SEARCH · TYPE IN TOP BAR (/) · PRESS ENTER TO SEARCH".to_string()
+        };
+        let header_title = if has_query {
+            format!("“{}”", self.search_query.trim())
+        } else {
+            "Search Spotify".to_string()
         };
 
         div()
@@ -965,99 +1570,71 @@ impl SpotiflowApp {
             .min_h(px(0.0))
             .gap(px(14.0))
             .w_full()
+            // Compact Search v2 header + right-aligned filter chips (zero duplicate input box!)
             .child(
                 div()
-                    .text_size(px(28.0))
-                    .line_height(px(34.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.text_bright)
-                    .child("Search"),
-            )
-            // Search input bar (`9:149`)
-            .child(
-                div()
-                    .id("main-search-bar")
-                    .h(px(44.0))
-                    .px(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(theme.surface_panel)
-                    .border_1()
-                    .border_color(if focused {
-                        theme.accent_primary
-                    } else {
-                        theme.border_default
-                    })
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .cursor_text()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.input_mode = InputMode::Search;
-                        cx.notify();
-                    }))
+                    .justify_between()
+                    .gap(px(16.0))
                     .child(
-                        svg()
-                            .path("icons/search.svg")
-                            .size(px(14.0))
-                            .text_color(theme.accent_primary),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent_info)
+                                    .child(header_eyebrow),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(24.0))
+                                    .line_height(px(30.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.text_bright)
+                                    .child(header_title),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .font_family(MONO_FONT)
-                            .text_size(px(13.0))
-                            .text_color(if self.search_query.is_empty() && !focused {
-                                theme.text_subtle
-                            } else {
-                                theme.text_bright
-                            })
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(SharedString::from(query_text)),
-                    )
-                    .child(kbd_badge("Esc", &theme)),
-            )
-            // Modifier pills
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child("MODIFIERS:"),
-                    )
-                    .child(modifier_chip(
-                        "mod-s",
-                        "-s",
-                        "Track / Song",
-                        theme.accent_info,
-                        cx,
-                    ))
-                    .child(modifier_chip(
-                        "mod-a",
-                        "-a",
-                        "Artist",
-                        theme.accent_command,
-                        cx,
-                    ))
-                    .child(modifier_chip(
-                        "mod-p",
-                        "-p",
-                        "Playlist",
-                        theme.accent_radio,
-                        cx,
-                    ))
-                    .child(modifier_chip(
-                        "mod-b",
-                        "-b",
-                        "Album",
-                        theme.accent_secondary,
-                        cx,
-                    )),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(modifier_chip("mod-all", "", "All", theme.accent_info, cx))
+                            .child(modifier_chip(
+                                "mod-s",
+                                "-s",
+                                "Tracks",
+                                theme.accent_info,
+                                cx,
+                            ))
+                            .child(modifier_chip(
+                                "mod-a",
+                                "-a",
+                                "Artists",
+                                theme.accent_command,
+                                cx,
+                            ))
+                            .child(modifier_chip(
+                                "mod-p",
+                                "-p",
+                                "Playlists",
+                                theme.accent_radio,
+                                cx,
+                            ))
+                            .child(modifier_chip(
+                                "mod-b",
+                                "-b",
+                                "Albums",
+                                theme.accent_secondary,
+                                cx,
+                            )),
+                    ),
             )
             .child(self.render_track_table(cx))
     }

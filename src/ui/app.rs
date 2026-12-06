@@ -2,7 +2,7 @@ use crate::audio_viz::{VizMode, VizState};
 use crate::bridge::CoreBridge;
 use crate::models::{
     ConnectionState, CoreEvent, HomeMix, HomeMixFilter, HomeMixSource, NavSection,
-    PlaybackSnapshot, Playlist, Track, UiCommand,
+    PlaybackSnapshot, Playlist, SpotifyDevice, Track, UiCommand,
 };
 use crate::ui::components::UI_FONT;
 use crate::ui::image_cache::BoundedLruImageCache;
@@ -27,6 +27,8 @@ pub enum OverlayKind {
     None,
     BrandMenu,
     ThemeMenu,
+    DevicesMenu,
+    Manual,
     CommandPalette,
     Visualizer,
 }
@@ -69,6 +71,9 @@ pub struct SpotiflowApp {
     pub requested_covers: HashSet<String>,
     pub cover_image_cache: Entity<BoundedLruImageCache>,
     pub device_name: String,
+    pub devices: Vec<SpotifyDevice>,
+    pub is_loading_devices: bool,
+    pub active_radio_uri: Option<String>,
     pub viz: VizState,
     pub viz_last_mouse_move: Instant,
     pub viz_hud_visible: bool,
@@ -142,6 +147,9 @@ impl SpotiflowApp {
             requested_covers: HashSet::new(),
             cover_image_cache,
             device_name,
+            devices: Vec::new(),
+            is_loading_devices: false,
+            active_radio_uri: None,
             viz: VizState::new(),
             viz_last_mouse_move: Instant::now(),
             viz_hud_visible: true,
@@ -183,6 +191,58 @@ impl SpotiflowApp {
         self.overlay = OverlayKind::None;
         self.input_mode = InputMode::Normal;
         cx.notify();
+    }
+
+    pub fn toggle_devices_menu(&mut self, cx: &mut Context<Self>) {
+        if self.overlay == OverlayKind::DevicesMenu {
+            self.overlay = OverlayKind::None;
+        } else {
+            self.stop_visualizer_engine();
+            self.input_mode = InputMode::Normal;
+            self.overlay = OverlayKind::DevicesMenu;
+            self.is_loading_devices = true;
+            self.last_command_hint = "devices".to_string();
+            self.bridge.send(UiCommand::LoadDevices);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_manual(&mut self, cx: &mut Context<Self>) {
+        if self.overlay == OverlayKind::Manual {
+            self.overlay = OverlayKind::None;
+        } else {
+            self.stop_visualizer_engine();
+            self.input_mode = InputMode::Normal;
+            self.overlay = OverlayKind::Manual;
+            self.last_command_hint = "man".to_string();
+        }
+        cx.notify();
+    }
+
+    pub fn play_instant_flow(&mut self, cx: &mut Context<Self>) {
+        if !self.home_mixes.is_empty() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(0);
+            let ix = nanos % self.home_mixes.len();
+            let mix = self.home_mixes[ix].clone();
+            self.active_radio_uri = Some(mix.playlist_uri.clone());
+            self.status_banner = Some((format!("Instant Flow: playing '{}'...", mix.title), false));
+            self.bridge.send(UiCommand::PlayUri(mix.playlist_uri));
+            cx.notify();
+        } else if !self.liked_songs.is_empty() {
+            self.status_banner = Some(("Instant Flow: shuffling Liked Songs...".to_string(), false));
+            self.bridge.send(UiCommand::PlayTracks {
+                tracks: self.liked_songs.clone(),
+                start_index: 0,
+                context_uri: None,
+                shuffle: true,
+            });
+            cx.notify();
+        } else {
+            self.refresh_home_mixes(cx);
+        }
     }
 
     fn stop_visualizer_engine(&mut self) {
@@ -322,6 +382,7 @@ impl SpotiflowApp {
             CoreEvent::ErrorMessage(err) => {
                 self.is_loading_collection = false;
                 self.is_loading_home = false;
+                self.is_loading_devices = false;
                 self.status_banner = Some((err, true));
             }
             CoreEvent::PlaybackUpdated(mut snapshot) => {
@@ -468,6 +529,19 @@ impl SpotiflowApp {
                     self.cover_paths.insert(url, Arc::from(path.as_path()));
                 }
             }
+            CoreEvent::DevicesLoaded(list) => {
+                self.devices = list;
+                self.is_loading_devices = false;
+            }
+            CoreEvent::SeedRadioReady(mix) => {
+                let uri = mix.playlist_uri.clone();
+                let title = mix.title.clone();
+                self.home_mixes.retain(|m| m.playlist_id != mix.playlist_id);
+                self.home_mixes.insert(0, mix);
+                self.active_radio_uri = Some(uri.clone());
+                self.status_banner = Some((format!("Started Radio: '{title}'"), false));
+                self.bridge.send(UiCommand::PlayUri(uri));
+            }
         }
         cx.notify();
     }
@@ -490,7 +564,9 @@ impl SpotiflowApp {
             .filter(|m| match self.home_filter {
                 HomeMixFilter::All => true,
                 HomeMixFilter::TopSeeds => m.source == HomeMixSource::TopTrack,
+                HomeMixFilter::ArtistSeeds => m.source == HomeMixSource::TopArtist,
                 HomeMixFilter::RecentSeeds => m.source == HomeMixSource::RecentTrack,
+                HomeMixFilter::LikedSeeds => m.source == HomeMixSource::LikedSeed,
             })
             .collect()
     }
@@ -512,6 +588,7 @@ impl SpotiflowApp {
             return;
         };
         if play_immediately {
+            self.active_radio_uri = Some(mix.playlist_uri.clone());
             self.status_banner = Some((format!("Playing mix '{}'...", mix.title), false));
             self.bridge.send(UiCommand::PlayUri(mix.playlist_uri));
             cx.notify();
@@ -742,6 +819,14 @@ impl SpotiflowApp {
             "top" | "toptracks" => self.select_section(NavSection::TopTracks, cx),
             "q" | "queue" => self.select_section(NavSection::Queue, cx),
             "settings" | "config" => self.select_section(NavSection::Settings, cx),
+            "man" | "help" | "keys" | "shortcuts" => {
+                self.toggle_manual(cx);
+                return;
+            }
+            "devices" | "device" | "dev" | "connect" => {
+                self.toggle_devices_menu(cx);
+                return;
+            }
             "s" | "search" => {
                 self.active_section = NavSection::Search;
                 if rest.is_empty() {
@@ -1058,7 +1143,27 @@ impl SpotiflowApp {
             return;
         }
 
-        // Close theme burger menu on Esc, or exit fullscreen if active
+        // Close modal/dropdown overlays cleanly on Esc or their toggle keys
+        if self.overlay == OverlayKind::Manual {
+            if key == "escape"
+                || event.keystroke.key_char.as_deref() == Some("?")
+            {
+                self.overlay = OverlayKind::None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.overlay == OverlayKind::DevicesMenu {
+            if key == "escape"
+                || matches!(event.keystroke.key_char.as_deref(), Some("d" | "в"))
+            {
+                self.overlay = OverlayKind::None;
+                cx.notify();
+                return;
+            }
+        }
+
+        // Close theme/brand menu on Esc, or exit fullscreen if active
         if key == "escape" {
             if self.overlay != OverlayKind::None {
                 self.overlay = OverlayKind::None;
@@ -1076,6 +1181,18 @@ impl SpotiflowApp {
             match ch.as_str() {
                 ":" | "Ж" => {
                     self.open_command_palette(cx);
+                    return;
+                }
+                "?" => {
+                    self.toggle_manual(cx);
+                    return;
+                }
+                "d" | "в" => {
+                    self.toggle_devices_menu(cx);
+                    return;
+                }
+                "m" | "ь" => {
+                    self.toggle_mute(cx);
                     return;
                 }
                 "/" => {
@@ -1104,7 +1221,7 @@ impl SpotiflowApp {
                 }
                 "j" | "о" => {
                     if self.active_section == NavSection::Home {
-                        self.move_home_cursor(5, cx);
+                        self.move_home_cursor(4, cx);
                     } else {
                         self.move_cursor(1, cx);
                     }
@@ -1112,7 +1229,7 @@ impl SpotiflowApp {
                 }
                 "k" | "л" => {
                     if self.active_section == NavSection::Home {
-                        self.move_home_cursor(-5, cx);
+                        self.move_home_cursor(-4, cx);
                     } else {
                         self.move_cursor(-1, cx);
                     }
@@ -1176,14 +1293,14 @@ impl SpotiflowApp {
             "right" if self.active_section == NavSection::Home => self.move_home_cursor(1, cx),
             "down" => {
                 if self.active_section == NavSection::Home {
-                    self.move_home_cursor(5, cx);
+                    self.move_home_cursor(4, cx);
                 } else {
                     self.move_cursor(1, cx);
                 }
             }
             "up" => {
                 if self.active_section == NavSection::Home {
-                    self.move_home_cursor(-5, cx);
+                    self.move_home_cursor(-4, cx);
                 } else {
                     self.move_cursor(-1, cx);
                 }

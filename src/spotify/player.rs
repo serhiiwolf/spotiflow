@@ -1,7 +1,8 @@
 use crate::audio_viz::AudioVizTap;
 use crate::config::AppConfig;
 use crate::models::{
-    ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, Track,
+    ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, TopArtist,
+    Track,
 };
 use anyhow::{anyhow, Result};
 use async_channel::Sender;
@@ -633,6 +634,73 @@ pub async fn resolve_radio_mix_via_librespot(
         track_count: 50,
         cover_url: seed.cover_url.clone(),
         source,
+    })
+}
+
+/// Resolves an official personalized Spotify Artist Radio playlist via `librespot` spclient
+/// (`/inspiredby-mix/v2/seed_to_playlist/spotify:artist:...`).
+pub async fn resolve_artist_radio_via_librespot(
+    session: &Session,
+    artist: &TopArtist,
+    seed_badge: String,
+    tag_label: String,
+    monogram: String,
+) -> Option<HomeMix> {
+    let sp_id = SpotifyId::from_base62(&artist.id).ok()?;
+    let sp_uri = SpotifyUri::Artist { id: sp_id };
+    let raw_bytes = session.spclient().get_radio_for_track(&sp_uri).await.ok()?;
+    let raw_json = std::str::from_utf8(&raw_bytes).ok()?;
+    let playlist_id = extract_first_playlist_id(raw_json)?;
+    let playlist_uri = format!("spotify:playlist:{playlist_id}");
+
+    let fallback_title = format!("{} Radio", artist.name);
+    let fallback_subtitle = format!("Artist Radio · {}", artist.name);
+
+    if let Ok(pl_sp_id) = SpotifyId::from_base62(&playlist_id) {
+        let pl_uri = SpotifyUri::Playlist {
+            user: None,
+            id: pl_sp_id,
+        };
+        if let Ok(pl) = LibrespotPlaylist::get(session, &pl_uri).await {
+            let title = if pl.attributes.name.trim().is_empty() {
+                fallback_title
+            } else {
+                pl.attributes.name.trim().to_string()
+            };
+            let cleaned_desc = strip_html_entities(&pl.attributes.description);
+            let subtitle = if cleaned_desc.is_empty() {
+                fallback_subtitle
+            } else {
+                cleaned_desc
+            };
+            let cover_url = extract_playlist_cover_url(&pl).or_else(|| artist.image_url.clone());
+            let track_count = (pl.contents.items.len() as u32).max(50);
+            return Some(HomeMix {
+                playlist_id,
+                playlist_uri,
+                title,
+                subtitle,
+                seed_badge,
+                tag_label,
+                monogram,
+                track_count,
+                cover_url,
+                source: HomeMixSource::TopArtist,
+            });
+        }
+    }
+
+    Some(HomeMix {
+        playlist_id,
+        playlist_uri,
+        title: fallback_title,
+        subtitle: fallback_subtitle,
+        seed_badge,
+        tag_label,
+        monogram,
+        track_count: 50,
+        cover_url: artist.image_url.clone(),
+        source: HomeMixSource::TopArtist,
     })
 }
 

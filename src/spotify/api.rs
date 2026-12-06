@@ -1,4 +1,4 @@
-use crate::models::{Playlist, Track};
+use crate::models::{Playlist, SpotifyDevice, TopArtist, Track};
 use anyhow::{anyhow, Context, Result};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -375,6 +375,130 @@ impl SpotifyWebApi {
             });
         }
         None
+    }
+
+    /// Fetches the user's Top Artists for generating personalized Artist Radio stations on Home v2.
+    pub async fn top_artists(&self, limit: usize) -> Result<Vec<TopArtist>> {
+        let clamped = limit.clamp(1, 50);
+        let resp = self
+            .http
+            .get(format!(
+                "{API_BASE}/me/top/artists?limit={clamped}&time_range=short_term"
+            ))
+            .bearer_auth(&self.access_token)
+            .send()
+            .await
+            .context("Failed to fetch top artists")?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Top artists API error ({status}): {body}"));
+        }
+        let val: serde_json::Value = serde_json::from_str(&body)?;
+        let mut out = Vec::new();
+        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown Artist")
+                    .to_string();
+                let uri = item
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("spotify:artist:{id}"));
+                let image_url = item
+                    .get("images")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|img| img.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                out.push(TopArtist {
+                    id: id.to_string(),
+                    name,
+                    uri,
+                    image_url,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists available Spotify Connect devices via `GET /v1/me/player/devices`.
+    pub async fn devices(&self) -> Result<Vec<SpotifyDevice>> {
+        let resp = self
+            .http
+            .get(format!("{API_BASE}/me/player/devices"))
+            .bearer_auth(&self.access_token)
+            .send()
+            .await
+            .context("Failed to fetch Spotify Connect devices")?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Devices API error ({status}): {body}"));
+        }
+        let val: serde_json::Value = serde_json::from_str(&body)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("devices").and_then(|v| v.as_array()) {
+            for d in arr {
+                let Some(id) = d.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let name = d
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Spotify Device")
+                    .to_string();
+                let device_type = d
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Computer")
+                    .to_string();
+                let is_active = d
+                    .get("is_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let volume_percent = d
+                    .get("volume_percent")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                out.push(SpotifyDevice {
+                    id: id.to_string(),
+                    name,
+                    device_type,
+                    is_active,
+                    volume_percent,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Transfers active Spotify Connect playback to `device_id` via `PUT /v1/me/player`.
+    pub async fn transfer_playback(&self, device_id: &str) -> Result<()> {
+        let resp = self
+            .http
+            .put(format!("{API_BASE}/me/player"))
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({
+                "device_ids": [device_id],
+                "play": true
+            }))
+            .send()
+            .await
+            .context("Failed to transfer playback")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Transfer playback failed ({status}): {body}"));
+        }
+        Ok(())
     }
 }
 

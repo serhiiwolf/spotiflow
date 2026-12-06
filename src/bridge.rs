@@ -8,11 +8,12 @@ use crate::models::{
 use crate::spotify::api::{PlaylistPageOutcome, SpotifyWebApi};
 use crate::spotify::auth;
 use crate::spotify::player::{
-    fetch_playlist_via_librespot, is_recoverable_player_error, resolve_radio_mix_via_librespot,
-    NativePlayer,
+    fetch_playlist_via_librespot, is_recoverable_player_error, resolve_artist_radio_via_librespot,
+    resolve_radio_mix_via_librespot, NativePlayer,
 };
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use librespot::core::session::Session;
+use rand::seq::SliceRandom;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -235,6 +236,7 @@ async fn run_core_loop(
                             in_flight_covers.clone(),
                             event_tx.clone(),
                             home_gen.clone(),
+                            false,
                         );
                     }
                     web_api = Some(api);
@@ -374,6 +376,7 @@ async fn run_core_loop(
                                     in_flight_covers.clone(),
                                     event_tx.clone(),
                                     home_gen.clone(),
+                                    false,
                                 );
                             }
                         }
@@ -469,6 +472,7 @@ async fn run_core_loop(
                                     in_flight_covers.clone(),
                                     event_tx.clone(),
                                     home_gen.clone(),
+                                    false,
                                 );
                                 web_api = Some(api);
                             }
@@ -1122,6 +1126,7 @@ async fn run_core_loop(
                         in_flight_covers.clone(),
                         event_tx.clone(),
                         home_gen.clone(),
+                        force_refresh,
                     );
                 } else {
                     let _ = event_tx
@@ -1129,6 +1134,96 @@ async fn run_core_loop(
                             "Connect Spotify Web API first (⚙ Settings).".to_string(),
                         ))
                         .await;
+                }
+            }
+
+            UiCommand::SeedRadioFromTrack(track) => {
+                let sess_opt = player.as_ref().filter(|p| p.is_alive()).map(|p| p.session());
+                let tx = event_tx.clone();
+                let covers_dir = config.covers_cache_dir();
+                let http_c = cover_http.clone();
+                let sem_c = cover_sem.clone();
+                let inflight_c = in_flight_covers.clone();
+                tokio::spawn(async move {
+                    if let Some(ref sess) = sess_opt {
+                        if let Some(mix) = resolve_radio_mix_via_librespot(
+                            sess,
+                            &track,
+                            "✦ Current Seed".to_string(),
+                            "LIVE RADIO".to_string(),
+                            monogram_for_track(&track, 1),
+                            HomeMixSource::RecentTrack,
+                        )
+                        .await
+                        {
+                            if let Some(ref url) = mix.cover_url {
+                                spawn_cover_prefetch(
+                                    vec![url.clone()],
+                                    covers_dir,
+                                    http_c,
+                                    sem_c,
+                                    inflight_c,
+                                    tx.clone(),
+                                );
+                            }
+                            let _ = tx.send(CoreEvent::SeedRadioReady(mix)).await;
+                            return;
+                        }
+                    }
+                    let _ = tx
+                        .send(CoreEvent::ErrorMessage(
+                            "Could not generate radio for current track — connect built-in player first."
+                                .to_string(),
+                        ))
+                        .await;
+                });
+            }
+
+            UiCommand::LoadDevices => {
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.devices().await {
+                            Ok(list) => {
+                                let _ = tx.send(CoreEvent::DevicesLoaded(list)).await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        }
+                    });
+                } else {
+                    let _ = event_tx.send(CoreEvent::DevicesLoaded(Vec::new())).await;
+                }
+            }
+
+            UiCommand::TransferPlayback {
+                device_id,
+                device_name,
+            } => {
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                    let api_clone = api.clone();
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match api_clone.transfer_playback(&device_id).await {
+                            Ok(()) => {
+                                let _ = tx
+                                    .send(CoreEvent::StatusMessage(format!(
+                                        "Transferred playback to {device_name}"
+                                    )))
+                                    .await;
+                                if let Ok(list) = api_clone.devices().await {
+                                    let _ = tx.send(CoreEvent::DevicesLoaded(list)).await;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        }
+                    });
                 }
             }
 
@@ -1749,8 +1844,13 @@ fn save_cached_tracks(cache: &SharedCache, key: &str, tracks: &[Track]) {
     }
 }
 
+enum SeedKind {
+    Track(Track),
+    Artist(crate::models::TopArtist),
+}
+
 struct SeedSpec {
-    track: Track,
+    kind: SeedKind,
     seed_badge: String,
     tag_label: String,
     monogram: String,
@@ -1767,14 +1867,8 @@ fn primary_artist_key(track: &Track) -> String {
         .to_lowercase()
 }
 
-fn monogram_for_track(track: &Track, idx_1_based: usize) -> String {
-    let artist = track
-        .artists
-        .split(',')
-        .next()
-        .map(str::trim)
-        .unwrap_or("MIX");
-    let clean: String = artist
+fn monogram_for_text(text: &str, idx_1_based: usize) -> String {
+    let clean: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == ' ')
         .collect::<String>()
@@ -1789,6 +1883,17 @@ fn monogram_for_track(track: &Track, idx_1_based: usize) -> String {
     format!("{tag} · {idx_1_based:02}")
 }
 
+fn monogram_for_track(track: &Track, idx_1_based: usize) -> String {
+    let artist = track
+        .artists
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or("MIX");
+    monogram_for_text(artist, idx_1_based)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_home_mixes_refresh(
     api: SpotifyWebApi,
     session_opt: Option<Session>,
@@ -1799,21 +1904,26 @@ fn spawn_home_mixes_refresh(
     in_flight: Arc<StdMutex<HashSet<String>>>,
     event_tx: EventSender<CoreEvent>,
     home_gen: Arc<AtomicU64>,
+    randomize_seeds: bool,
 ) {
     let my_gen = home_gen.fetch_add(1, Ordering::Relaxed) + 1;
 
     tokio::spawn(async move {
         let mut seen_artists = HashSet::new();
-        let mut seeds: Vec<SeedSpec> = Vec::with_capacity(10);
+        let mut seeds: Vec<SeedSpec> = Vec::with_capacity(14);
 
-        // 1. Gather up to 5 Top Track seeds (with automatic fallback to Liked Songs if user-top-read isn't granted yet)
-        let (top_candidates, used_top_scope) = match api.top_tracks(25).await {
+        // 1. Gather Top Track seeds (with smart random rotation on manual Refresh [R]!)
+        let (mut top_candidates, used_top_scope) = match api.top_tracks(40).await {
             Ok(list) if !list.is_empty() => (list, true),
-            _ => match api.liked_songs_page(30, 0).await {
+            _ => match api.liked_songs_page(40, 0).await {
                 Ok((liked, _)) => (liked, false),
                 Err(_) => (Vec::new(), false),
             },
         };
+        if randomize_seeds {
+            let mut rng = rand::thread_rng();
+            top_candidates.shuffle(&mut rng);
+        }
 
         for t in &top_candidates {
             if seeds.len() >= 5 {
@@ -1823,11 +1933,11 @@ fn spawn_home_mixes_refresh(
             if !key.is_empty() && seen_artists.insert(key) {
                 let rank = seeds.len() + 1;
                 seeds.push(SeedSpec {
-                    track: t.clone(),
+                    kind: SeedKind::Track(t.clone()),
                     seed_badge: if used_top_scope {
-                        format!("◉ Top #{rank}")
+                        format!("● Top #{rank}")
                     } else {
-                        format!("◉ Library #{rank}")
+                        format!("● Library #{rank}")
                     },
                     tag_label: format!("TOP MIX · {rank:02}"),
                     monogram: monogram_for_track(t, rank),
@@ -1836,11 +1946,39 @@ fn spawn_home_mixes_refresh(
             }
         }
 
-        // 2. Gather up to 5 Recently Played seeds from distinct artists
-        let recent_candidates = api.recently_played(35).await.unwrap_or_default();
+        // 2. Gather up to 4 Top Artist Radio seeds (distinct from already-picked track artists)
+        let mut artist_candidates = api.top_artists(20).await.unwrap_or_default();
+        if randomize_seeds {
+            let mut rng = rand::thread_rng();
+            artist_candidates.shuffle(&mut rng);
+        }
+        let mut artist_count = 0usize;
+        for a in &artist_candidates {
+            if artist_count >= 4 {
+                break;
+            }
+            let key = a.name.trim().to_lowercase();
+            if !key.is_empty() && seen_artists.insert(key) {
+                artist_count += 1;
+                seeds.push(SeedSpec {
+                    kind: SeedKind::Artist(a.clone()),
+                    seed_badge: format!("★ Artist #{artist_count}"),
+                    tag_label: "ARTIST RADIO".to_string(),
+                    monogram: monogram_for_text(&a.name, artist_count),
+                    source: HomeMixSource::TopArtist,
+                });
+            }
+        }
+
+        // 3. Gather up to 4 Recently Played seeds from distinct artists
+        let mut recent_candidates = api.recently_played(40).await.unwrap_or_default();
+        if randomize_seeds {
+            let mut rng = rand::thread_rng();
+            recent_candidates.shuffle(&mut rng);
+        }
         let mut recent_count = 0usize;
         for t in recent_candidates.iter().chain(top_candidates.iter()) {
-            if recent_count >= 5 {
+            if recent_count >= 4 {
                 break;
             }
             let key = primary_artist_key(t);
@@ -1848,7 +1986,7 @@ fn spawn_home_mixes_refresh(
                 recent_count += 1;
                 let global_idx = seeds.len() + 1;
                 seeds.push(SeedSpec {
-                    track: t.clone(),
+                    kind: SeedKind::Track(t.clone()),
                     seed_badge: format!("↺ Recent #{recent_count}"),
                     tag_label: "RECENT MIX".to_string(),
                     monogram: monogram_for_track(t, global_idx),
@@ -1872,47 +2010,78 @@ fn spawn_home_mixes_refresh(
 
             handles.push(tokio::spawn(async move {
                 let _permit = r_sem.acquire().await.ok();
-                if let Some(ref s) = sess {
-                    if let Some(mix) = resolve_radio_mix_via_librespot(
-                        s,
-                        &spec.track,
-                        spec.seed_badge.clone(),
-                        spec.tag_label.clone(),
-                        spec.monogram.clone(),
-                        spec.source,
-                    )
-                    .await
-                    {
-                        return (order_idx, Some(mix));
+                match spec.kind {
+                    SeedKind::Track(track) => {
+                        if let Some(ref s) = sess {
+                            if let Some(mix) = resolve_radio_mix_via_librespot(
+                                s,
+                                &track,
+                                spec.seed_badge.clone(),
+                                spec.tag_label.clone(),
+                                spec.monogram.clone(),
+                                spec.source,
+                            )
+                            .await
+                            {
+                                return (order_idx, Some(mix));
+                            }
+                        }
+                        let primary_artist = track
+                            .artists
+                            .split(',')
+                            .next()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&track.name);
+                        let query = format!("{primary_artist} Mix");
+                        if let Some(pl) = api_c.search_first_playlist(&query).await {
+                            let mix = HomeMix {
+                                playlist_uri: format!("spotify:playlist:{}", pl.id),
+                                playlist_id: pl.id,
+                                title: pl.name,
+                                subtitle: format!("Seed: {primary_artist} · {}", track.name),
+                                seed_badge: spec.seed_badge,
+                                tag_label: spec.tag_label,
+                                monogram: spec.monogram,
+                                track_count: pl.track_count.max(20),
+                                cover_url: pl.cover_url.or(track.cover_url),
+                                source: spec.source,
+                            };
+                            return (order_idx, Some(mix));
+                        }
+                    }
+                    SeedKind::Artist(artist) => {
+                        if let Some(ref s) = sess {
+                            if let Some(mix) = resolve_artist_radio_via_librespot(
+                                s,
+                                &artist,
+                                spec.seed_badge.clone(),
+                                spec.tag_label.clone(),
+                                spec.monogram.clone(),
+                            )
+                            .await
+                            {
+                                return (order_idx, Some(mix));
+                            }
+                        }
+                        let query = format!("{} Radio", artist.name);
+                        if let Some(pl) = api_c.search_first_playlist(&query).await {
+                            let mix = HomeMix {
+                                playlist_uri: format!("spotify:playlist:{}", pl.id),
+                                playlist_id: pl.id,
+                                title: pl.name,
+                                subtitle: format!("Artist Radio · {}", artist.name),
+                                seed_badge: spec.seed_badge,
+                                tag_label: spec.tag_label,
+                                monogram: spec.monogram,
+                                track_count: pl.track_count.max(20),
+                                cover_url: pl.cover_url.or(artist.image_url),
+                                source: HomeMixSource::TopArtist,
+                            };
+                            return (order_idx, Some(mix));
+                        }
                     }
                 }
-
-                // Fallback: Web API playlist search for "<Artist> Mix"
-                let primary_artist = spec
-                    .track
-                    .artists
-                    .split(',')
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&spec.track.name);
-                let query = format!("{primary_artist} Mix");
-                if let Some(pl) = api_c.search_first_playlist(&query).await {
-                    let mix = HomeMix {
-                        playlist_uri: format!("spotify:playlist:{}", pl.id),
-                        playlist_id: pl.id,
-                        title: pl.name,
-                        subtitle: format!("Seed: {primary_artist} · {}", spec.track.name),
-                        seed_badge: spec.seed_badge,
-                        tag_label: spec.tag_label,
-                        monogram: spec.monogram,
-                        track_count: pl.track_count.max(20),
-                        cover_url: pl.cover_url.or(spec.track.cover_url),
-                        source: spec.source,
-                    };
-                    return (order_idx, Some(mix));
-                }
-
                 (order_idx, None)
             }));
         }

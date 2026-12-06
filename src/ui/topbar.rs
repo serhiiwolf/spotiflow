@@ -1,4 +1,4 @@
-use crate::models::{ConnectionState, NavSection, UiCommand};
+use crate::models::{ConnectionState, NavSection};
 use crate::ui::app::{InputMode, OverlayKind, SpotiflowApp};
 use crate::ui::components::{chrome_kbd_badge, MONO_FONT};
 use gpui::{div, prelude::*, px, rgb, svg, Context, FontWeight, SharedString, WindowControlArea};
@@ -197,7 +197,7 @@ impl SpotiflowApp {
                             .bg(theme.chrome_surface)
                             .border_1()
                             .border_color(if search_active {
-                                theme.accent_primary
+                                theme.accent_info
                             } else {
                                 theme.chrome_border
                             })
@@ -213,7 +213,11 @@ impl SpotiflowApp {
                                 svg()
                                     .path("icons/search.svg")
                                     .size(px(14.0))
-                                    .text_color(theme.chrome_subtle),
+                                    .text_color(if search_active {
+                                        theme.accent_info
+                                    } else {
+                                        theme.chrome_subtle
+                                    }),
                             )
                             .child(
                                 div()
@@ -230,6 +234,27 @@ impl SpotiflowApp {
                                     .overflow_hidden()
                                     .child(SharedString::from(top_bar_text)),
                             )
+                            .when(!self.search_query.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("topbar-search-clear")
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .text_size(px(12.0))
+                                        .text_color(theme.chrome_subtle)
+                                        .hover(|s| s.text_color(theme.chrome_text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_handle.focus(window);
+                                            this.search_query.clear();
+                                            this.search_results.clear();
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                )
+                            })
                             .child(chrome_kbd_badge("/", &theme))
                             .child(
                                 div()
@@ -261,7 +286,11 @@ impl SpotiflowApp {
                                     .rounded(px(6.0))
                                     .bg(theme.chrome_surface)
                                     .border_1()
-                                    .border_color(theme.chrome_border)
+                                    .border_color(if self.overlay == OverlayKind::DevicesMenu {
+                                        theme.accent_connected
+                                    } else {
+                                        theme.chrome_border
+                                    })
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -269,14 +298,7 @@ impl SpotiflowApp {
                                     .hover(|s| s.border_color(theme.accent_connected))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.focus_handle.focus(window);
-                                        if matches!(
-                                            this.player_connection,
-                                            ConnectionState::Connected { .. }
-                                        ) {
-                                            this.select_section(NavSection::Settings, cx);
-                                        } else {
-                                            this.bridge.send(UiCommand::ConnectPlayer);
-                                        }
+                                        this.toggle_devices_menu(cx);
                                     }))
                                     .child(
                                         svg()
