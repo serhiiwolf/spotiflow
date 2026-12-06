@@ -706,7 +706,7 @@ impl SpotiflowApp {
                 self.trigger_radio_similar(n, cx);
             }
             "viz" | "visualizer" => {
-                let arg = rest.trim().to_lowercase();
+                let arg = normalize_uk_command(&rest.trim().to_lowercase());
                 if arg == "off" || arg == "close" {
                     self.close_visualizer(cx);
                     return;
@@ -717,6 +717,7 @@ impl SpotiflowApp {
                     "3" | "radial" | "circle" => self.viz.mode = VizMode::Radial,
                     "4" | "particles" => self.viz.mode = VizMode::Particles,
                     "5" | "plasma" => self.viz.mode = VizMode::Plasma,
+                    "6" | "ncs" | "sphere" => self.viz.mode = VizMode::Ncs,
                     _ => {}
                 }
                 self.open_visualizer(cx);
@@ -874,6 +875,11 @@ impl SpotiflowApp {
                     }
                     "5" => {
                         self.viz.mode = VizMode::Plasma;
+                        cx.notify();
+                        return;
+                    }
+                    "6" => {
+                        self.viz.mode = VizMode::Ncs;
                         cx.notify();
                         return;
                     }

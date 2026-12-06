@@ -88,6 +88,7 @@ fn paint_visualizer_canvas(bounds: Bounds<Pixels>, snap: &VizRenderSnapshot, win
         VizMode::Radial => paint_radial(ox, oy, w, h, snap, window),
         VizMode::Particles => paint_particles(ox, oy, w, h, snap, window),
         VizMode::Plasma => paint_plasma(ox, oy, w, h, snap, window),
+        VizMode::Ncs => paint_ncs(ox, oy, w, h, snap, window),
     }
 }
 
@@ -432,6 +433,139 @@ fn paint_plasma(
                     with_alpha(color, 0.14 + intensity * 0.72),
                 )
                 .corner_radii(px((bw.min(bh) * 0.32).min(8.0))),
+            );
+        }
+    }
+}
+
+/// Iconic 3D displaced dotted-sphere NCS visualizer (inspired by Konsl/spicetify-visualizer),
+/// driven directly by Spotiflow's real-time PCM FFT bands, bass/mid/treble energy, and kicks.
+fn paint_ncs(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    snap: &VizRenderSnapshot,
+    window: &mut Window,
+) {
+    let theme = &snap.theme;
+    let cx = ox + w * 0.5;
+    let cy = oy + h * 0.5;
+    let min_dim = w.min(h);
+    let base_r = min_dim * (0.355 + snap.bass * 0.042 + snap.beat_pulse * 0.028);
+
+    // Classic cyan/aqua NCS glow color blended with theme info/connected accent
+    let core_color = theme.accent_info;
+    let rim_color = theme.accent_connected;
+
+    // 1. Soft multi-layer outer halo ring hugging the sphere silhouette
+    for (dr, width, alpha) in [
+        (10.0_f32, 16.0_f32, 0.06 + snap.beat_pulse * 0.06),
+        (5.0_f32, 10.0_f32, 0.13 + snap.bass * 0.09),
+        (0.0_f32, 5.5_f32, 0.28 + snap.beat_pulse * 0.14),
+    ] {
+        let mut ring = PathBuilder::stroke(px(width));
+        let segs = 72_usize;
+        for i in 0..=segs {
+            let a = (i as f32 / segs as f32) * 2.0 * PI;
+            let band_ix = (i * NUM_BANDS / segs) % NUM_BANDS;
+            let ripple = (a * 5.0 + snap.phase * 1.4).sin() * (3.0 + snap.mid * 7.0)
+                + snap.bars[band_ix] * (8.0 + snap.bass * 10.0);
+            let r = base_r + dr + ripple * 0.55;
+            let pt = point(px(cx + a.cos() * r), px(cy + a.sin() * r));
+            if i == 0 {
+                ring.move_to(pt);
+            } else {
+                ring.line_to(pt);
+            }
+        }
+        if let Ok(path) = ring.build() {
+            window.paint_path(path, with_alpha(core_color, alpha));
+        }
+    }
+
+    // 2. 3D rotating dotted sphere (20 latitude rings × 30 longitude points)
+    // Back-to-front subtle depth feel via alpha & size scaling, with intense limb/rim glow
+    let lat_rings = 20_usize;
+    let lon_steps = 30_usize;
+    let rot_y = snap.phase * 0.42;
+    let rot_x = 0.34 + (snap.phase * 0.21).sin() * 0.22;
+    let (sin_y, cos_y) = rot_y.sin_cos();
+    let (sin_x, cos_x) = rot_x.sin_cos();
+    let disp_amp = 0.045 + snap.bass * 0.10 + snap.beat_pulse * 0.04;
+
+    for lat in 1..lat_rings {
+        let v = lat as f32 / lat_rings as f32; // 0..1 from pole to pole
+        let phi = v * PI;
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        let band_lat = ((v * (NUM_BANDS - 1) as f32) as usize).min(NUM_BANDS - 1);
+
+        for lon in 0..lon_steps {
+            let u = lon as f32 / lon_steps as f32;
+            let theta = u * 2.0 * PI;
+            let sin_theta = theta.sin();
+            let cos_theta = theta.cos();
+
+            // Base unit sphere coordinates
+            let sx = sin_phi * cos_theta;
+            let sy = cos_phi;
+            let sz = sin_phi * sin_theta;
+
+            // Smooth organic 3D surface wave driven by real FFT bands & time
+            let band_lon = ((u * (NUM_BANDS - 1) as f32) as usize).min(NUM_BANDS - 1);
+            let band_energy = snap.bars[band_lat] * 0.55 + snap.bars[band_lon] * 0.45;
+            let wave1 = (sx * 3.8 + snap.phase * 1.6).sin() * (sy * 3.4 - snap.phase * 1.1).cos();
+            let wave2 = (sz * 4.2 + snap.phase * 1.3).sin() * (0.4 + snap.mid * 0.9);
+            let disp = 1.0 + (wave1 * 0.65 + wave2 * 0.35) * disp_amp + band_energy * 0.11;
+
+            let dx = sx * disp;
+            let dy = sy * disp;
+            let dz = sz * disp;
+
+            // Rotate around Y then X
+            let rx = dx * cos_y + dz * sin_y;
+            let rz1 = -dx * sin_y + dz * cos_y;
+            let ry = dy * cos_x - rz1 * sin_x;
+            let rz = dy * sin_x + rz1 * cos_x;
+
+            // Perspective projection
+            let persp = 2.65 / (2.65 - rz * 0.65);
+            let px_c = cx + rx * base_r * persp;
+            let py_c = cy + ry * base_r * persp;
+
+            // Depth & limb factor (dots near the outer silhouette z ≈ 0 glow brightest!)
+            let depth = ((rz + 1.1) * 0.5).clamp(0.0, 1.0);
+            let rim = (1.0 - rz.abs().clamp(0.0, 1.0)).powf(1.65);
+
+            let dot_r = (1.5 + depth * 1.85 + rim * 1.35 + band_energy * 0.9) * (min_dim / 540.0).clamp(0.7, 1.35);
+            let alpha = (0.12 + depth * 0.52 + rim * 0.42 + band_energy * 0.16).clamp(0.08, 0.96);
+            let color = if rim > 0.45 { core_color } else { rim_color };
+
+            // Subtle halo on bright front/rim dots
+            if rim > 0.38 || depth > 0.72 {
+                let hr = dot_r * 2.1;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(px_c - hr), px(py_c - hr)),
+                            size(px(hr * 2.0), px(hr * 2.0)),
+                        ),
+                        with_alpha(core_color, alpha * 0.18),
+                    )
+                    .corner_radii(px(hr)),
+                );
+            }
+
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(px_c - dot_r), px(py_c - dot_r)),
+                        size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                    ),
+                    with_alpha(color, alpha),
+                )
+                .corner_radii(px(dot_r)),
             );
         }
     }
@@ -1093,9 +1227,10 @@ impl SpotiflowApp {
                                     .text_size(px(11.0))
                                     .text_color(theme.chrome_secondary)
                                     .child(format!(
-                                        ":viz · {} ({}/5)",
+                                        ":viz · {} ({}/{})",
                                         viz.mode.label(),
-                                        viz.mode.index() + 1
+                                        viz.mode.index() + 1,
+                                        VizMode::ALL.len()
                                     )),
                             ),
                     )
@@ -1104,7 +1239,7 @@ impl SpotiflowApp {
                             .font_family(MONO_FONT)
                             .text_size(px(11.0))
                             .text_color(theme.chrome_subtle)
-                            .child("1-5 Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
+                            .child("1-6 Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
                     ),
             )
     }
