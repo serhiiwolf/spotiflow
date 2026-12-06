@@ -1,8 +1,8 @@
 use crate::audio_viz::NUM_BANDS;
 use std::f32::consts::PI;
 
-pub const FLUID_W: usize = 56;
-pub const FLUID_H: usize = 32;
+pub const FLUID_W: usize = 80;
+pub const FLUID_H: usize = 45;
 pub const FLUID_LEN: usize = FLUID_W * FLUID_H;
 
 pub const REACT_W: usize = 68;
@@ -52,8 +52,8 @@ impl FluidSim {
             vel_decay: 0.975,
         };
         // Seed gentle initial ink swirl so opening Fluid mode looks alive immediately
-        sim.splat(0.35, 0.50, 15.0, -8.5, 0.9, 0.7, 0.3, 6.2);
-        sim.splat(0.65, 0.50, -15.0, 8.5, 0.3, 0.85, 0.7, 6.2);
+        sim.splat(0.35, 0.50, 22.0, -12.0, 0.9, 0.7, 0.3, 8.5);
+        sim.splat(0.65, 0.50, -22.0, 12.0, 0.3, 0.85, 0.7, 8.5);
         sim
     }
 
@@ -68,9 +68,9 @@ impl FluidSim {
             self.dye_b[i] *= 0.45;
         }
         let (cr, cg, cb) = palette_weights(self.hue_shift);
-        self.splat(0.35, 0.50, 18.0, -10.0, cr, cg, cb, 6.0);
+        self.splat(0.35, 0.50, 24.0, -14.0, cr, cg, cb, 8.0);
         let (kr, kg, kb) = palette_weights((self.hue_shift + 0.42).fract());
-        self.splat(0.65, 0.50, -18.0, 10.0, kr, kg, kb, 6.0);
+        self.splat(0.65, 0.50, -24.0, 14.0, kr, kg, kb, 8.0);
     }
 
     pub fn formula_label(&self) -> &'static str {
@@ -100,11 +100,11 @@ impl FluidSim {
                 let w = (-d2 / r2).exp();
                 if w > 0.01 {
                     let i = y * FLUID_W + x;
-                    self.vx[i] += fx * w;
-                    self.vy[i] += fy * w;
-                    self.dye_r[i] = (self.dye_r[i] + r * w).min(1.6);
-                    self.dye_g[i] = (self.dye_g[i] + g * w).min(1.6);
-                    self.dye_b[i] = (self.dye_b[i] + b * w).min(1.6);
+                    self.vx[i] = (self.vx[i] + fx * w).clamp(-75.0, 75.0);
+                    self.vy[i] = (self.vy[i] + fy * w).clamp(-75.0, 75.0);
+                    self.dye_r[i] = (self.dye_r[i] + r * w).min(1.8);
+                    self.dye_g[i] = (self.dye_g[i] + g * w).min(1.8);
+                    self.dye_b[i] = (self.dye_b[i] + b * w).min(1.8);
                 }
             }
         }
@@ -137,15 +137,15 @@ impl FluidSim {
         let hue = (centroid + self.hue_shift).fract();
         let (cr, cg, cb) = palette_weights(hue);
         let (kr, kg, kb) = palette_weights((hue + 0.38).fract());
-        let energy = (bass * 0.65 + mid * 0.35).clamp(0.05, 1.0);
-        let dye_amt = 0.30 + energy * 0.75;
+        let energy = (bass * 0.65 + mid * 0.35).clamp(0.08, 1.0);
+        let dye_amt = 0.40 + energy * 0.95;
 
         match self.formula % 5 {
-            // 0: Orbital Twin Jets
+            // 0: Orbital Twin Jets (scaled for high-res 80×45 grid)
             0 => {
                 let jx1 = 0.5 + angle.cos() * 0.28;
                 let jy1 = 0.5 + angle.sin() * 0.24;
-                let force = 20.0 + energy * 58.0;
+                let force = 26.0 + energy * 64.0;
                 self.splat(
                     jx1,
                     jy1,
@@ -154,37 +154,43 @@ impl FluidSim {
                     cr * dye_amt,
                     cg * dye_amt,
                     cb * dye_amt,
-                    4.5,
+                    6.2,
                 );
             }
-            // 1: Colliding Crossfire (opposing jets creating Kelvin-Helmholtz vortices)
+            // 1: Offset Tangential Crossfire (sheared jets that spin up a massive central vortex
+            // instead of cancelling head-on!)
             1 => {
-                let force = 26.0 + bass * 68.0;
-                let sway = (phase * 0.6).sin() * 0.16;
+                let force = 24.0 + energy * 48.0;
+                let sway = (phase * 0.75).sin() * 0.08;
+                // Left jet fires upper-right, right jet fires lower-left -> continuous Kelvin-Helmholtz swirl!
                 self.splat(
-                    0.12,
-                    0.5 + sway,
+                    0.18,
+                    0.38 + sway,
                     force,
-                    -sway * 28.0,
+                    10.0 + bass * 22.0,
                     cr * dye_amt,
                     cg * dye_amt,
                     cb * dye_amt,
-                    4.4,
+                    6.4,
                 );
                 self.splat(
-                    0.88,
-                    0.5 - sway,
+                    0.82,
+                    0.62 - sway,
                     -force,
-                    sway * 28.0,
+                    -(10.0 + bass * 22.0),
                     kr * dye_amt,
                     kg * dye_amt,
                     kb * dye_amt,
-                    4.4,
+                    6.4,
                 );
+                // Center counter-swirl keeps ink churning vividly in the middle
+                let cx_f = (phase * 1.4).cos() * (14.0 + mid * 34.0);
+                let cy_f = (phase * 1.4).sin() * (14.0 + mid * 34.0);
+                self.splat(0.5, 0.5, cx_f, cy_f, cb * dye_amt * 0.7, cr * dye_amt * 0.7, cg * dye_amt * 0.7, 5.2);
             }
             // 2: Central Starburst Fountain (360° frequency-aimed geyser)
             2 => {
-                let force = 28.0 + energy * 76.0;
+                let force = 32.0 + energy * 68.0;
                 self.splat(
                     0.5,
                     0.5,
@@ -193,17 +199,17 @@ impl FluidSim {
                     cr * (dye_amt * 1.1),
                     cg * (dye_amt * 1.1),
                     cb * (dye_amt * 1.1),
-                    4.8,
+                    6.6,
                 );
                 self.splat(
                     0.5,
                     0.5,
-                    -spec_angle.cos() * force * 0.7,
-                    -spec_angle.sin() * force * 0.7,
+                    -spec_angle.cos() * force * 0.75,
+                    -spec_angle.sin() * force * 0.75,
                     kr * dye_amt,
                     kg * dye_amt,
                     kb * dye_amt,
-                    4.0,
+                    5.6,
                 );
             }
             // 3: Figure-8 Lemniscate Ribbon
@@ -213,7 +219,7 @@ impl FluidSim {
                 let denom = 1.0 + s * s;
                 let lx = 0.5 + (c / denom) * 0.36;
                 let ly = 0.5 + ((s * c) / denom) * 0.42;
-                let force = 22.0 + mid * 56.0 + treble * 24.0;
+                let force = 28.0 + mid * 58.0 + treble * 30.0;
                 self.splat(
                     lx,
                     ly,
@@ -222,45 +228,54 @@ impl FluidSim {
                     cr * dye_amt,
                     cg * dye_amt,
                     cb * dye_amt,
-                    4.6,
+                    6.4,
                 );
             }
             // 4: Rising Thermal Plumes (bass / mid / treble rising fire & smoke columns)
             _ => {
-                let f_l = 20.0 + bass * 68.0;
-                let f_m = 18.0 + mid * 62.0;
-                let f_r = 18.0 + treble * 64.0;
-                let swirl = (phase * 1.2).sin() * 14.0;
-                self.splat(0.26, 0.86, swirl, -f_l, cr * dye_amt, cg * dye_amt, cb * dye_amt, 4.4);
-                self.splat(0.50, 0.88, -sway_sin(phase) * 16.0, -f_m, kr * dye_amt, kg * dye_amt, kb * dye_amt, 4.4);
-                self.splat(0.74, 0.86, -swirl, -f_r, cb * dye_amt, cr * dye_amt, cg * dye_amt, 4.4);
+                let f_l = 26.0 + bass * 64.0;
+                let f_m = 24.0 + mid * 58.0;
+                let f_r = 24.0 + treble * 60.0;
+                let swirl = (phase * 1.2).sin() * 18.0;
+                self.splat(0.26, 0.84, swirl, -f_l, cr * dye_amt, cg * dye_amt, cb * dye_amt, 6.0);
+                self.splat(0.50, 0.86, -sway_sin(phase) * 20.0, -f_m, kr * dye_amt, kg * dye_amt, kb * dye_amt, 6.0);
+                self.splat(0.74, 0.84, -swirl, -f_r, cb * dye_amt, cr * dye_amt, cg * dye_amt, 6.0);
             }
         }
 
-        if onset || bass > 0.42 {
+        if onset || bass > 0.38 {
             let jx2 = 0.5 + spec_angle.cos() * 0.22;
             let jy2 = 0.5 + spec_angle.sin() * 0.20;
-            let burst = 46.0 + bass * 90.0;
+            let burst = 44.0 + bass * 68.0;
             self.splat(
                 jx2,
                 jy2,
                 spec_angle.cos() * burst,
                 spec_angle.sin() * burst,
-                kr * 1.15,
-                kg * 1.15,
-                kb * 1.15,
-                5.8,
+                kr * 1.25,
+                kg * 1.25,
+                kb * 1.25,
+                7.6,
             );
         }
 
-        // 2. Semi-Lagrangian velocity advection
+        // 2. Semi-Lagrangian velocity advection + soft wall reflection so ink swirls back in
         let v_decay = self.vel_decay;
         advect_field(&self.vx, &self.vy, &self.vx, &mut self.vx0, dt, v_decay);
         advect_field(&self.vx, &self.vy, &self.vy, &mut self.vy0, dt, v_decay);
         self.vx.copy_from_slice(&self.vx0);
         self.vy.copy_from_slice(&self.vy0);
 
-        // 3. Divergence + Jacobi pressure solver (5 iterations -> incompressible swirling curls!)
+        for x in 0..FLUID_W {
+            self.vy[x] = 0.0;
+            self.vy[(FLUID_H - 1) * FLUID_W + x] = 0.0;
+        }
+        for y in 0..FLUID_H {
+            self.vx[y * FLUID_W] = 0.0;
+            self.vx[y * FLUID_W + (FLUID_W - 1)] = 0.0;
+        }
+
+        // 3. Divergence + Jacobi pressure solver (3 iterations -> fast, silky incompressible curls!)
         for y in 1..(FLUID_H - 1) {
             for x in 1..(FLUID_W - 1) {
                 let i = y * FLUID_W + x;
@@ -271,7 +286,7 @@ impl FluidSim {
                 self.p[i] = 0.0;
             }
         }
-        for _ in 0..4 {
+        for _ in 0..3 {
             for y in 1..(FLUID_H - 1) {
                 for x in 1..(FLUID_W - 1) {
                     let i = y * FLUID_W + x;
@@ -293,8 +308,8 @@ impl FluidSim {
             }
         }
 
-        // 4. Advect & decay dye channels
-        let dye_decay = (-dt * 0.95).exp();
+        // 4. Advect & decay dye channels (gentle decay so rich ink swirls linger on screen)
+        let dye_decay = (-dt * 0.65).exp();
         advect_field(&self.vx, &self.vy, &self.dye_r, &mut self.dye_r0, dt, dye_decay);
         advect_field(&self.vx, &self.vy, &self.dye_g, &mut self.dye_g0, dt, dye_decay);
         advect_field(&self.vx, &self.vy, &self.dye_b, &mut self.dye_b0, dt, dye_decay);
@@ -551,6 +566,26 @@ mod tests {
         }
         assert!(fluid.dye_r.iter().all(|v| v.is_finite()));
         assert!(fluid.dye_r.iter().any(|&v| v > 0.05));
+    }
+
+    #[test]
+    fn fluid_crossfire_stays_alive_and_does_not_cancel_out() {
+        let mut fluid = FluidSim::new();
+        fluid.apply_track_seed(1 << 3); // selects formula 1 = Crossfire
+        assert_eq!(fluid.formula_label(), "Crossfire");
+        let bars = [0.75_f32; NUM_BANDS];
+        for i in 0..120 {
+            fluid.step(&bars, 0.85, 0.65, 0.55, 0.5, i % 6 == 0, i as f32 * 0.08, 0.022);
+        }
+        assert!(fluid.dye_r.iter().all(|v| v.is_finite()));
+        let active_cells = fluid
+            .dye_r
+            .iter()
+            .zip(fluid.dye_g.iter())
+            .zip(fluid.dye_b.iter())
+            .filter(|((&r, &g), &b)| (r + g + b) * 0.46 > 0.045)
+            .count();
+        assert!(active_cells > 200, "Crossfire should keep >200 active ink cells, got {active_cells}");
     }
 
     #[test]

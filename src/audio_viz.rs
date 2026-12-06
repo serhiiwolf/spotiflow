@@ -387,7 +387,7 @@ impl VizState {
     pub fn update(&mut self, tap: &AudioVizTap, is_playing: bool, dt: f32) {
         let dt = dt.clamp(0.004, 0.1);
         self.elapsed_sec += dt;
-        self.phase += dt * (1.1 + self.bass * 2.2);
+        self.phase += dt * (1.1 + self.bass * 3.8 + self.beat_pulse * 2.4);
 
         let seq = tap.snapshot(&mut self.pcm_scratch);
         if seq == self.last_seq {
@@ -467,11 +467,11 @@ impl VizState {
         }
         fft_radix2(&mut self.fft_re, &mut self.fft_im);
 
-        // Extract 48 log-spaced perceptual bands with snappy attack & punchy dynamic contrast
+        // Extract 48 log-spaced perceptual bands with aggressive attack & punchy dynamic contrast
         let norm = 2.0 / FFT_SIZE as f32;
-        let attack = 1.0 - (-dt * 55.0).exp(); // 1-frame snap on kicks/transients!
-        let release = 1.0 - (-dt * 14.0).exp();
-        let peak_fall = dt * 0.45;
+        let attack = 1.0 - (-dt * 72.0).exp(); // instant snap on kicks & snares
+        let release = 1.0 - (-dt * 20.0).exp(); // fast recovery so every beat punches cleanly
+        let peak_fall = dt * 0.55;
 
         let mut bass_acc = 0.0_f32;
         let mut mid_acc = 0.0_f32;
@@ -495,10 +495,10 @@ impl VizState {
             }
             // Blend peak & mean + gentle high-frequency tilt + punchy contrast curve
             let avg_mag = sum_mag / count;
-            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(1.25) * 2.8;
-            let blended = (max_mag * 0.68 + avg_mag * 0.32) * tilt;
-            let log_val = ((1.0 + blended * 24.0).ln() / 3.35).clamp(0.0, 1.0);
-            let val = log_val.powf(1.30);
+            let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(1.20) * 3.2;
+            let blended = (max_mag * 0.72 + avg_mag * 0.28) * tilt;
+            let log_val = ((1.0 + blended * 34.0).ln() / 3.15).clamp(0.0, 1.0);
+            let val = (log_val.powf(1.12) * 1.15).clamp(0.0, 1.0);
 
             let prev = self.bars[b];
             let alpha = if val > prev { attack } else { release };
@@ -523,17 +523,17 @@ impl VizState {
             }
         }
 
-        self.bass = (bass_acc / 10.0).clamp(0.0, 1.0);
-        self.mid = (mid_acc / 18.0).clamp(0.0, 1.0);
-        self.treble = (treble_acc / 20.0).clamp(0.0, 1.0);
+        self.bass = ((bass_acc / 10.0) * 1.32).clamp(0.0, 1.0);
+        self.mid = ((mid_acc / 18.0) * 1.28).clamp(0.0, 1.0);
+        self.treble = ((treble_acc / 20.0) * 1.32).clamp(0.0, 1.0);
         let target_centroid = (centroid_num / centroid_den).clamp(0.0, 1.0);
-        self.centroid = self.centroid * 0.80 + target_centroid * 0.20;
+        self.centroid = self.centroid * 0.72 + target_centroid * 0.28;
 
-        // Kick/bass onset detection + BPM estimator (70..200 BPM)
+        // Aggressive kick/bass onset detection + BPM estimator (70..200 BPM)
         let bass_flux = (self.bass - self.prev_bass).max(0.0);
         self.prev_bass = self.bass;
         let since_last = self.elapsed_sec - self.last_onset_sec;
-        let onset_fired = bass_flux > 0.065 && self.bass > 0.24 && since_last > 0.24;
+        let onset_fired = bass_flux > 0.042 && self.bass > 0.18 && since_last > 0.18;
         if onset_fired {
             self.beat_pulse = 1.0;
             if since_last >= 0.30 && since_last <= 1.0 {
@@ -558,7 +558,7 @@ impl VizState {
             }
             self.last_onset_sec = self.elapsed_sec;
         } else {
-            self.beat_pulse *= (-dt * 7.5).exp();
+            self.beat_pulse *= (-dt * 10.5).exp();
         }
 
         self.step_active_sim(dt, onset_fired);
@@ -604,12 +604,12 @@ impl VizState {
             x * x * (3.0 - 2.0 * x)
         };
 
-        let pulse_scale = 1.0 + self.bass * 0.16 + self.beat_pulse * 0.12;
-        let rot = t * 0.18;
+        let pulse_scale = 1.0 + self.bass * 0.32 + self.beat_pulse * 0.24;
+        let rot = t * 0.22;
         let (sin_r, cos_r) = rot.sin_cos();
-        let turb = 0.025 + self.treble * 0.045;
-        let spring = 5.2 + self.mid * 3.0;
-        let damping = (-dt * 5.2).exp();
+        let turb = 0.035 + self.treble * 0.085;
+        let spring = 6.2 + self.mid * 4.0;
+        let damping = (-dt * 5.6).exp();
 
         for (i, p) in self.particles.iter_mut().enumerate() {
             let band = self.bars[(i * NUM_BANDS) / NUM_PARTICLES];
@@ -652,13 +652,14 @@ impl VizState {
             p.vx = (p.vx + ax_f * dt) * damping;
             p.vy = (p.vy + ay_f * dt) * damping;
 
-            // Punchy outward kick shimmer on beats (springs right back into the figure!)
-            if onset_fired && i % 2 == 0 {
+            // Punchy outward kick shockwave on beats (springs right back into the figure!)
+            if onset_fired {
                 let dx = p.x - 0.5;
                 let dy = p.y - 0.5;
                 let len = (dx * dx + dy * dy).sqrt().max(0.04);
-                p.vx += (dx / len) * (0.14 + self.bass * 0.20);
-                p.vy += (dy / len) * (0.14 + self.bass * 0.20);
+                let kick = 0.28 + self.bass * 0.38;
+                p.vx += (dx / len) * kick;
+                p.vy += (dy / len) * kick;
             }
 
             p.x = (p.x + p.vx * dt * (1.6 + band * 1.1)).clamp(0.02, 0.98);

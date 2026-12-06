@@ -526,10 +526,12 @@ fn paint_plasma(
             };
 
             let field = (raw_wave + 1.0) * 0.5;
-            let intensity = (field * 0.65 + band * 0.45 + snap.beat_pulse * 0.18).clamp(0.0, 1.0);
+            let intensity =
+                (field * 0.48 + band * 0.68 + snap.bass * 0.22 + snap.beat_pulse * 0.34)
+                    .clamp(0.0, 1.0);
 
             let color = band_color((field * 0.72 + nx * 0.22 + color_shift).fract(), theme);
-            let inset = (1.0 - intensity) * 2.6 + 0.9;
+            let inset = (1.0 - intensity) * 3.4 + 0.6;
             let bw = (cell_w - inset * 2.0).max(2.5);
             let bh = (cell_h - inset * 2.0).max(2.5);
             let bx = ox + pad_x + c as f32 * cell_w + (cell_w - bw) * 0.5;
@@ -562,7 +564,7 @@ fn paint_black_hole(
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
     let min_dim = w.min(h);
-    let event_r = min_dim * (0.148 + snap.bass * 0.022 + snap.beat_pulse * 0.015);
+    let event_r = min_dim * (0.145 + snap.bass * 0.048 + snap.beat_pulse * 0.036);
 
     let hot_core = theme.text_bright;
     let gold = theme.accent_secondary;
@@ -808,8 +810,8 @@ fn paint_fractal(
 
     // Inverted Fisheye (Concave Pincushion / Hyperspace Tunnel warp):
     // pulls the center inward into depth while curving & stretching outer fractal edges
-    // outward toward the corners of the screen, breathing with bass & beat transients!
-    let pin_k = 0.62 + snap.bass * 0.55 + snap.beat_pulse * 0.32;
+    // outward toward the corners of the screen, punching aggressively with bass & beats!
+    let pin_k = 0.58 + snap.bass * 0.95 + snap.beat_pulse * 0.55;
     let fisheye = |x: f32, y: f32| -> (f32, f32) {
         let dx = (x - cx) / lens_r;
         let dy = (y - cy) / lens_r;
@@ -881,9 +883,9 @@ fn paint_fractal(
         } else {
             -1.0_f32
         };
-        let rot = snap.phase * 0.22 * dir + depth * 0.24 + snap.mid * 0.16 * dir;
-        let pulse_r = radius * (1.0 + band_energy * 0.18 + snap.beat_pulse * 0.07);
-        let inner_ratio = 0.58 + 0.14 * (snap.phase * 0.75 + depth * 0.35).sin() + snap.bass * 0.08;
+        let rot = snap.phase * 0.26 * dir + depth * 0.24 + snap.mid * 0.32 * dir;
+        let pulse_r = radius * (1.0 + band_energy * 0.34 + snap.beat_pulse * 0.18);
+        let inner_ratio = 0.55 + 0.16 * (snap.phase * 0.85 + depth * 0.35).sin() + snap.bass * 0.15;
 
         // Build raw star vertices, then subdivide edges (3 steps/edge) through fisheye lens
         // so straight fractal edges bend into lush spherical arcs!
@@ -1072,8 +1074,8 @@ fn paint_fluid(
             let dr = fluid.dye_r[i];
             let dg = fluid.dye_g[i];
             let db = fluid.dye_b[i];
-            let density = (dr + dg + db) * 0.42;
-            if density < 0.03 {
+            let density = (dr + dg + db) * 0.46;
+            if density < 0.045 {
                 continue;
             }
             let sum = (dr + dg + db).max(1e-4);
@@ -1084,12 +1086,12 @@ fn paint_fluid(
                 r: (c0.r * wr + c1.r * wg + c2.r * wb).clamp(0.0, 1.0),
                 g: (c0.g * wr + c1.g * wg + c2.g * wb).clamp(0.0, 1.0),
                 b: (c0.b * wr + c1.b * wg + c2.b * wb).clamp(0.0, 1.0),
-                a: (density * 0.58).clamp(0.03, 0.78),
+                a: (density * (0.58 + snap.beat_pulse * 0.22)).clamp(0.04, 0.86),
             };
             let cx = ox + (x as f32 + 0.5) * cell_w;
             // Overlapping soft circular blobs blend smoothly with zero blocky edges!
-            let rx = cell_w * (0.95 + density.min(1.0) * 0.45);
-            let ry = cell_h * (0.95 + density.min(1.0) * 0.45);
+            let rx = cell_w * (0.92 + density.min(1.0) * 0.42 + snap.bass * 0.16);
+            let ry = cell_h * (0.92 + density.min(1.0) * 0.42 + snap.bass * 0.16);
             window.paint_quad(
                 fill(
                     Bounds::new(point(px(cx - rx), px(cy - ry)), size(px(rx * 2.0), px(ry * 2.0))),
