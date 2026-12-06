@@ -15,17 +15,19 @@ pub enum VizMode {
     Radial,
     Particles,
     Plasma,
-    Ncs,
+    BlackHole,
+    Fractal,
 }
 
 impl VizMode {
-    pub const ALL: [VizMode; 6] = [
+    pub const ALL: [VizMode; 7] = [
         VizMode::Spectrum,
         VizMode::Waveform,
         VizMode::Radial,
         VizMode::Particles,
         VizMode::Plasma,
-        VizMode::Ncs,
+        VizMode::BlackHole,
+        VizMode::Fractal,
     ];
 
     pub fn index(self) -> usize {
@@ -35,7 +37,8 @@ impl VizMode {
             VizMode::Radial => 2,
             VizMode::Particles => 3,
             VizMode::Plasma => 4,
-            VizMode::Ncs => 5,
+            VizMode::BlackHole => 5,
+            VizMode::Fractal => 6,
         }
     }
 
@@ -58,7 +61,8 @@ impl VizMode {
             VizMode::Radial => "Radial",
             VizMode::Particles => "Particles",
             VizMode::Plasma => "Plasma",
-            VizMode::Ncs => "NCS",
+            VizMode::BlackHole => "Black Hole",
+            VizMode::Fractal => "Fractal",
         }
     }
 }

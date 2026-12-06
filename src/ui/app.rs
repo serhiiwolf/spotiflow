@@ -750,7 +750,10 @@ impl SpotiflowApp {
                     "3" | "radial" | "circle" => self.viz.mode = VizMode::Radial,
                     "4" | "particles" => self.viz.mode = VizMode::Particles,
                     "5" | "plasma" => self.viz.mode = VizMode::Plasma,
-                    "6" | "ncs" | "sphere" => self.viz.mode = VizMode::Ncs,
+                    "6" | "blackhole" | "hole" | "singularity" | "ncs" => {
+                        self.viz.mode = VizMode::BlackHole
+                    }
+                    "7" | "fractal" => self.viz.mode = VizMode::Fractal,
                     _ => {}
                 }
                 self.open_visualizer(cx);
@@ -912,7 +915,12 @@ impl SpotiflowApp {
                         return;
                     }
                     "6" => {
-                        self.viz.mode = VizMode::Ncs;
+                        self.viz.mode = VizMode::BlackHole;
+                        cx.notify();
+                        return;
+                    }
+                    "7" => {
+                        self.viz.mode = VizMode::Fractal;
                         cx.notify();
                         return;
                     }
