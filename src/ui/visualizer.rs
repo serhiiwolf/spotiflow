@@ -3,9 +3,7 @@ use crate::models::{format_ms, NavSection, UiCommand};
 use crate::ui::app::SpotiflowApp;
 use crate::ui::components::{cover_thumbnail, play_circle_icon, MONO_FONT};
 use crate::ui::theme::ThemePalette;
-use crate::viz_sims::{
-    FluidSim, ReactionSim, SpectrogramBuf, FLUID_H, FLUID_W, REACT_H, REACT_W, SPEC_COLS, SPEC_ROWS,
-};
+use crate::viz_sims::{FluidSim, ReactionSim, FLUID_H, FLUID_W, REACT_H, REACT_W};
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, svg, Bounds, Context, FontWeight,
     PathBuilder, Pixels, Rgba, SharedString, Window, WindowControlArea,
@@ -17,12 +15,10 @@ struct VizRenderSnapshot {
     mode: VizMode,
     bars: [f32; NUM_BANDS],
     peaks: [f32; NUM_BANDS],
-    raw_db_bars: [f32; NUM_BANDS],
     waveform: [f32; WAVEFORM_LEN],
     particles: [VizParticle; NUM_PARTICLES],
     fluid: Option<FluidSim>,
     reaction: Option<ReactionSim>,
-    spectrogram: Option<SpectrogramBuf>,
     bass: f32,
     mid: f32,
     treble: f32,
@@ -99,8 +95,6 @@ fn paint_visualizer_canvas(bounds: Bounds<Pixels>, snap: &VizRenderSnapshot, win
         VizMode::Fractal => paint_fractal(ox, oy, w, h, snap, window),
         VizMode::Fluid => paint_fluid(ox, oy, w, h, snap, window),
         VizMode::Reaction => paint_reaction(ox, oy, w, h, snap, window),
-        VizMode::Spectrogram => paint_spectrogram(ox, oy, w, h, snap, window),
-        VizMode::Analyzer => paint_analyzer(ox, oy, w, h, snap, window),
     }
 }
 
@@ -1061,141 +1055,6 @@ fn paint_reaction(
     }
 }
 
-/// Scrolling Time × Frequency Spectrogram Waterfall (`0 · Spectrogram`, inspired by prototype/visuals/spectrogram.js).
-fn paint_spectrogram(
-    ox: f32,
-    oy: f32,
-    w: f32,
-    h: f32,
-    snap: &VizRenderSnapshot,
-    window: &mut Window,
-) {
-    let Some(ref spec) = snap.spectrogram else {
-        return;
-    };
-    let theme = &snap.theme;
-    let pad_x = (w * 0.04).clamp(16.0, 48.0);
-    let pad_y = (h * 0.09).clamp(24.0, 72.0);
-    let usable_w = (w - pad_x * 2.0).max(120.0);
-    let usable_h = (h - pad_y * 2.0).max(120.0);
-    let col_w = usable_w / SPEC_COLS as f32;
-    let row_h = usable_h / SPEC_ROWS as f32;
-
-    // Subtle frame border
-    window.paint_quad(fill(
-        Bounds::new(
-            point(px(ox + pad_x), px(oy + pad_y)),
-            size(px(usable_w), px(usable_h)),
-        ),
-        with_alpha(theme.surface_chrome, 0.55),
-    ));
-
-    for c in 0..SPEC_COLS {
-        let col = spec.column(c);
-        let x = ox + pad_x + c as f32 * col_w;
-        for r in 0..SPEC_ROWS {
-            let val = col[r];
-            if val < 0.04 {
-                continue;
-            }
-            // Low frequencies at bottom, high frequencies at top
-            let y = oy + pad_y + (SPEC_ROWS - 1 - r) as f32 * row_h;
-            let color = if val > 0.82 {
-                theme.text_bright
-            } else if val > 0.62 {
-                theme.accent_command
-            } else if val > 0.40 {
-                theme.accent_secondary
-            } else if val > 0.20 {
-                theme.accent_connected
-            } else {
-                theme.accent_info
-            };
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(x), px(y)),
-                    size(px(col_w + 0.6), px(row_h + 0.6)),
-                ),
-                with_alpha(color, (0.14 + val * 0.84).clamp(0.10, 0.98)),
-            ));
-        }
-    }
-
-    // Subtle horizontal octave guide lines
-    for step in 1..4 {
-        let gy = oy + pad_y + usable_h * (step as f32 / 4.0);
-        window.paint_quad(fill(
-            Bounds::new(point(px(ox + pad_x), px(gy)), size(px(usable_w), px(1.0))),
-            with_alpha(theme.border_strong, 0.35),
-        ));
-    }
-}
-
-/// Technical Spectrum Analyzer (`- · Analyzer`, inspired by prototype/visuals/analyzer.js):
-/// compares raw un-AGC'd dB bars + peak-hold against the smoothed post-AGC visual curve.
-fn paint_analyzer(
-    ox: f32,
-    oy: f32,
-    w: f32,
-    h: f32,
-    snap: &VizRenderSnapshot,
-    window: &mut Window,
-) {
-    let theme = &snap.theme;
-    let pad_x = (w * 0.06).clamp(24.0, 88.0);
-    let pad_top = (h * 0.14).clamp(40.0, 96.0);
-    let pad_bot = (h * 0.19).clamp(64.0, 140.0);
-    let usable_w = (w - pad_x * 2.0).max(120.0);
-    let usable_h = (h - pad_top - pad_bot).max(100.0);
-    let base_y = oy + pad_top + usable_h;
-
-    // 1. Horizontal dB reference grid (-72 dB to 0 dB in 6 steps)
-    for g in 0..=6 {
-        let gy = oy + pad_top + usable_h * (g as f32 / 6.0);
-        window.paint_quad(fill(
-            Bounds::new(point(px(ox + pad_x), px(gy)), size(px(usable_w), px(1.0))),
-            with_alpha(theme.border_strong, if g == 6 { 0.75 } else { 0.30 }),
-        ));
-    }
-
-    // 2. Raw un-AGC'd dB bars + crisp peak-hold ticks
-    let step = usable_w / NUM_BANDS as f32;
-    let bar_w = (step * 0.68).clamp(3.0, 20.0);
-    let bar_off = (step - bar_w) * 0.5;
-    for i in 0..NUM_BANDS {
-        let raw_v = snap.raw_db_bars[i].clamp(0.0, 1.0);
-        let agc_peak = snap.peaks[i].clamp(0.0, 1.0);
-        let bx = ox + pad_x + i as f32 * step + bar_off;
-        let bh = (raw_v * usable_h).max(2.0);
-        window.paint_quad(fill(
-            Bounds::new(point(px(bx), px(base_y - bh)), size(px(bar_w), px(bh))),
-            with_alpha(theme.accent_info, 0.58),
-        ));
-
-        // Peak-hold marker (post-AGC peak)
-        let py = base_y - (agc_peak * usable_h).max(2.0) - 3.0;
-        window.paint_quad(fill(
-            Bounds::new(point(px(bx), px(py)), size(px(bar_w), px(2.5))),
-            with_alpha(theme.accent_command, 0.90),
-        ));
-    }
-
-    // 3. Post-AGC visual mapping comparison curve (what the visualizers see!)
-    let mut curve = PathBuilder::stroke(px(2.6));
-    for i in 0..NUM_BANDS {
-        let cx = ox + pad_x + (i as f32 + 0.5) * step;
-        let cy = base_y - snap.bars[i].clamp(0.0, 1.0) * usable_h;
-        if i == 0 {
-            curve.move_to(point(px(cx), px(cy)));
-        } else {
-            curve.line_to(point(px(cx), px(cy)));
-        }
-    }
-    if let Ok(path) = curve.build() {
-        window.paint_path(path, with_alpha(theme.accent_primary, 0.95));
-    }
-}
-
 impl SpotiflowApp {
     /// Fullscreen Now Playing + Real-Time Audio Visualizer Overlay (`Spotiflow — 11 Visualizer Overlay`, `50:1010`).
     /// The visualization fills 100% of the window; all HUD chrome (top bar, floating dock,
@@ -1215,7 +1074,6 @@ impl SpotiflowApp {
             mode: viz.mode,
             bars: viz.bars,
             peaks: viz.peaks,
-            raw_db_bars: viz.raw_db_bars,
             waveform: viz.waveform,
             particles: viz.particles,
             fluid: if viz.mode == VizMode::Fluid {
@@ -1225,11 +1083,6 @@ impl SpotiflowApp {
             },
             reaction: if viz.mode == VizMode::Reaction {
                 Some(viz.reaction.clone())
-            } else {
-                None
-            },
-            spectrogram: if viz.mode == VizMode::Spectrogram {
-                Some(viz.spectrogram.clone())
             } else {
                 None
             },
@@ -1537,7 +1390,7 @@ impl SpotiflowApp {
                         .right_0()
                         .flex()
                         .flex_col()
-                        .when(viz.mode == VizMode::Spectrum || viz.mode == VizMode::Analyzer, |d| {
+                        .when(viz.mode == VizMode::Spectrum, |d| {
                             d.child(
                                 div()
                                     .w_full()
@@ -1910,7 +1763,7 @@ impl SpotiflowApp {
                                             .font_family(MONO_FONT)
                                             .text_size(px(11.0))
                                             .text_color(theme.chrome_subtle)
-                                            .child("1-9,0,A Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
+                                            .child("1-9 Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
                                     ),
                             )
                         }),

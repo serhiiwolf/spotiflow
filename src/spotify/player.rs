@@ -47,10 +47,12 @@ struct TapSink {
 
 impl Sink for TapSink {
     fn start(&mut self) -> SinkResult<()> {
+        self.tap.reset();
         self.inner.start()
     }
 
     fn stop(&mut self) -> SinkResult<()> {
+        self.tap.reset();
         self.inner.stop()
     }
 

@@ -762,6 +762,14 @@ impl SpotiflowApp {
                     self.close_visualizer(cx);
                     return;
                 }
+                if let Some(ms_str) = arg.strip_prefix("sync") {
+                    if let Ok(ms) = ms_str.trim().parse::<u32>() {
+                        self.bridge.viz_tap().set_sync_delay_ms(ms);
+                        self.status_banner = Some((format!("Visualizer sync delay: {ms} ms"), false));
+                    }
+                    self.open_visualizer(cx);
+                    return;
+                }
                 match arg.as_str() {
                     "1" | "spectrum" => self.viz.mode = VizMode::Spectrum,
                     "2" | "waveform" | "wave" => self.viz.mode = VizMode::Waveform,
@@ -774,10 +782,6 @@ impl SpotiflowApp {
                     "7" | "fractal" => self.viz.mode = VizMode::Fractal,
                     "8" | "fluid" | "ink" => self.viz.mode = VizMode::Fluid,
                     "9" | "reaction" | "react" | "grayscott" => self.viz.mode = VizMode::Reaction,
-                    "0" | "10" | "spectrogram" | "gram" | "waterfall" => {
-                        self.viz.mode = VizMode::Spectrogram
-                    }
-                    "11" | "analyzer" | "db" => self.viz.mode = VizMode::Analyzer,
                     _ => {}
                 }
                 self.open_visualizer(cx);
@@ -955,16 +959,6 @@ impl SpotiflowApp {
                     }
                     "9" => {
                         self.viz.mode = VizMode::Reaction;
-                        cx.notify();
-                        return;
-                    }
-                    "0" => {
-                        self.viz.mode = VizMode::Spectrogram;
-                        cx.notify();
-                        return;
-                    }
-                    "a" | "ф" => {
-                        self.viz.mode = VizMode::Analyzer;
                         cx.notify();
                         return;
                     }

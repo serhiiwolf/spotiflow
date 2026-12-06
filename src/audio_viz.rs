@@ -1,10 +1,17 @@
-use crate::viz_sims::{FluidSim, ReactionSim, SpectrogramBuf};
+use crate::viz_sims::{FluidSim, ReactionSim};
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const FFT_SIZE: usize = 1024;
+/// Power-of-two 1.48-second mono ring buffer so we can delay-read the exact PCM window
+/// currently exiting the speakers (compensating for librespot RodioSink's ~480ms queue!).
+const RING_CAPACITY: usize = 65_536;
+const RING_MASK: usize = RING_CAPACITY - 1;
+const DEFAULT_SYNC_DELAY_MS: u32 = 480;
+
 pub const NUM_BANDS: usize = 48;
 pub const WAVEFORM_LEN: usize = 64;
 pub const NUM_PARTICLES: usize = 56;
@@ -21,12 +28,10 @@ pub enum VizMode {
     Fractal,
     Fluid,
     Reaction,
-    Spectrogram,
-    Analyzer,
 }
 
 impl VizMode {
-    pub const ALL: [VizMode; 11] = [
+    pub const ALL: [VizMode; 9] = [
         VizMode::Spectrum,
         VizMode::Waveform,
         VizMode::Radial,
@@ -36,8 +41,6 @@ impl VizMode {
         VizMode::Fractal,
         VizMode::Fluid,
         VizMode::Reaction,
-        VizMode::Spectrogram,
-        VizMode::Analyzer,
     ];
 
     pub fn index(self) -> usize {
@@ -51,8 +54,6 @@ impl VizMode {
             VizMode::Fractal => 6,
             VizMode::Fluid => 7,
             VizMode::Reaction => 8,
-            VizMode::Spectrogram => 9,
-            VizMode::Analyzer => 10,
         }
     }
 
@@ -79,8 +80,6 @@ impl VizMode {
             VizMode::Fractal => "7",
             VizMode::Fluid => "8",
             VizMode::Reaction => "9",
-            VizMode::Spectrogram => "0",
-            VizMode::Analyzer => "A",
         }
     }
 
@@ -95,38 +94,39 @@ impl VizMode {
             VizMode::Fractal => "Fractal",
             VizMode::Fluid => "Fluid",
             VizMode::Reaction => "Reaction",
-            VizMode::Spectrogram => "Spectrogram",
-            VizMode::Analyzer => "Analyzer",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            VizMode::Spectrum => "Spec",
+            VizMode::Spectrum => "Spectrum",
             VizMode::Waveform => "Wave",
             VizMode::Radial => "Radial",
             VizMode::Particles => "Flow",
             VizMode::Plasma => "Plasma",
-            VizMode::BlackHole => "Hole",
+            VizMode::BlackHole => "Black Hole",
             VizMode::Fractal => "Fractal",
             VizMode::Fluid => "Fluid",
-            VizMode::Reaction => "React",
-            VizMode::Spectrogram => "Gram",
-            VizMode::Analyzer => "dB",
+            VizMode::Reaction => "Reaction",
         }
     }
 }
 
 struct RingBuffer {
-    samples: [f32; FFT_SIZE],
+    samples: Vec<f32>,
     write_pos: usize,
+    total_written: usize,
+    last_write_at: Option<Instant>,
 }
 
-/// Zero-overhead PCM audio tap shared between `librespot`'s audio sink and the GPUI visualizer.
+/// Speaker-synchronized PCM audio tap shared between `librespot`'s audio sink and the GPUI visualizer.
+/// Compensates for `RodioSink`'s ~480ms pre-buffering queue using a 1.48s delay-line ring buffer
+/// so visual kicks land in exact lockstep with the sound exiting the speakers.
 /// When `enabled` is false (visualizer closed), `push_stereo_f64` returns immediately after a
 /// single relaxed atomic load — zero locks, zero allocations, 0% CPU overhead.
 pub struct AudioVizTap {
     enabled: AtomicBool,
+    sync_delay_ms: AtomicU32,
     write_seq: AtomicU64,
     ring: Mutex<RingBuffer>,
 }
@@ -135,16 +135,33 @@ impl AudioVizTap {
     pub fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
             write_seq: AtomicU64::new(0),
             ring: Mutex::new(RingBuffer {
-                samples: [0.0; FFT_SIZE],
+                samples: vec![0.0; RING_CAPACITY],
                 write_pos: 0,
+                total_written: 0,
+                last_write_at: None,
             }),
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.reset();
+        }
+    }
+
+    pub fn set_sync_delay_ms(&self, ms: u32) {
+        self.sync_delay_ms.store(ms.min(1200), Ordering::Relaxed);
+    }
+
+    pub fn reset(&self) {
+        if let Ok(mut guard) = self.ring.try_lock() {
+            guard.total_written = 0;
+            guard.last_write_at = None;
+        }
     }
 
     /// Called from the `librespot` audio playback thread with interleaved stereo f64 PCM samples.
@@ -155,25 +172,50 @@ impl AudioVizTap {
         }
         if let Ok(mut guard) = self.ring.try_lock() {
             let mut pos = guard.write_pos;
+            let mut count = 0_usize;
             for frame in interleaved.chunks_exact(2) {
                 let mono = ((frame[0] + frame[1]) * 0.5) as f32;
                 guard.samples[pos] = mono;
-                pos = (pos + 1) & (FFT_SIZE - 1);
+                pos = (pos + 1) & RING_MASK;
+                count += 1;
             }
             guard.write_pos = pos;
+            guard.total_written = guard.total_written.saturating_add(count).min(RING_CAPACITY);
+            guard.last_write_at = Some(Instant::now());
             self.write_seq.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Copies the latest `FFT_SIZE` chronological mono samples into `out`.
-    /// Returns the monotonic sequence number so the UI knows whether fresh audio arrived.
+    /// Copies the `FFT_SIZE` mono samples currently exiting the speakers (reading `sync_delay_ms`
+    /// behind `write_pos`, smoothly interpolated by wall-clock time since the last write).
     pub fn snapshot(&self, out: &mut [f32; FFT_SIZE]) -> u64 {
         let seq = self.write_seq.load(Ordering::Relaxed);
+        let delay_ms = self.sync_delay_ms.load(Ordering::Relaxed);
         if let Ok(guard) = self.ring.lock() {
-            let pos = guard.write_pos;
-            let tail = FFT_SIZE - pos;
-            out[..tail].copy_from_slice(&guard.samples[pos..]);
-            out[tail..].copy_from_slice(&guard.samples[..pos]);
+            if guard.total_written < FFT_SIZE {
+                out.fill(0.0);
+                return seq;
+            }
+            let target_delay_samples = ((delay_ms as f32 / 1000.0) * SAMPLE_RATE) as usize;
+            let elapsed_samples = guard
+                .last_write_at
+                .map(|t| (t.elapsed().as_secs_f32() * SAMPLE_RATE) as usize)
+                .unwrap_or(0)
+                .min(target_delay_samples);
+            let effective_delay = target_delay_samples
+                .saturating_sub(elapsed_samples)
+                .min(guard.total_written.saturating_sub(FFT_SIZE));
+
+            // Read window ends at `write_pos - effective_delay`
+            let end_pos = guard.write_pos.wrapping_sub(effective_delay) & RING_MASK;
+            let start_pos = end_pos.wrapping_sub(FFT_SIZE) & RING_MASK;
+            if start_pos + FFT_SIZE <= RING_CAPACITY {
+                out.copy_from_slice(&guard.samples[start_pos..start_pos + FFT_SIZE]);
+            } else {
+                let first = RING_CAPACITY - start_pos;
+                out[..first].copy_from_slice(&guard.samples[start_pos..]);
+                out[first..].copy_from_slice(&guard.samples[..FFT_SIZE - first]);
+            }
         }
         seq
     }
@@ -201,7 +243,6 @@ pub struct VizState {
     pub mode: VizMode,
     pub bars: [f32; NUM_BANDS],
     pub peaks: [f32; NUM_BANDS],
-    pub raw_db_bars: [f32; NUM_BANDS],
     pub waveform: [f32; WAVEFORM_LEN],
     pub bass: f32,
     pub mid: f32,
@@ -214,7 +255,6 @@ pub struct VizState {
     pub particles: [VizParticle; NUM_PARTICLES],
     pub fluid: FluidSim,
     pub reaction: ReactionSim,
-    pub spectrogram: SpectrogramBuf,
     // Internal DSP state
     agc_gain: f32,
     prev_bass: f32,
@@ -281,7 +321,6 @@ impl VizState {
             mode: VizMode::Spectrum,
             bars: [0.0; NUM_BANDS],
             peaks: [0.0; NUM_BANDS],
-            raw_db_bars: [0.0; NUM_BANDS],
             waveform: [0.0; WAVEFORM_LEN],
             bass: 0.0,
             mid: 0.0,
@@ -294,7 +333,6 @@ impl VizState {
             particles,
             fluid: FluidSim::new(),
             reaction: ReactionSim::new(),
-            spectrogram: SpectrogramBuf::new(),
             agc_gain: 3.5,
             prev_bass: 0.0,
             elapsed_sec: 0.0,
@@ -335,10 +373,6 @@ impl VizState {
                 self.bars[i] *= decay;
                 if self.bars[i] < 0.002 {
                     self.bars[i] = 0.0;
-                }
-                self.raw_db_bars[i] *= decay;
-                if self.raw_db_bars[i] < 0.002 {
-                    self.raw_db_bars[i] = 0.0;
                 }
                 self.peaks[i] = (self.peaks[i] * peak_decay).max(self.bars[i]);
                 if self.peaks[i] < 0.002 {
@@ -399,11 +433,11 @@ impl VizState {
         }
         fft_radix2(&mut self.fft_re, &mut self.fft_im);
 
-        // Extract 48 log-spaced perceptual bands
+        // Extract 48 log-spaced perceptual bands with snappy attack & punchy dynamic contrast
         let norm = 2.0 / FFT_SIZE as f32;
-        let attack = 1.0 - (-dt * 28.0).exp();
-        let release = 1.0 - (-dt * 10.0).exp();
-        let peak_fall = dt * 0.42;
+        let attack = 1.0 - (-dt * 55.0).exp(); // 1-frame snap on kicks/transients!
+        let release = 1.0 - (-dt * 14.0).exp();
+        let peak_fall = dt * 0.45;
 
         let mut bass_acc = 0.0_f32;
         let mut mid_acc = 0.0_f32;
@@ -425,18 +459,12 @@ impl VizState {
                 }
                 sum_mag += mag;
             }
-            // Raw un-AGC'd dB bar (-78..0 dB mapped to 0..1) for diagnostic Spectrum Analyzer
-            let raw_mag = (max_mag / gain.max(0.5)).max(1e-6);
-            let db = 20.0 * raw_mag.log10(); // typically -90..0 dBFS
-            let raw_norm = ((db + 78.0) / 72.0).clamp(0.0, 1.0);
-            self.raw_db_bars[b] = self.raw_db_bars[b] * 0.45 + raw_norm * 0.55;
-
-            // Blend peak & mean + gentle high-frequency tilt so treble stays lively
+            // Blend peak & mean + gentle high-frequency tilt + punchy contrast curve
             let avg_mag = sum_mag / count;
             let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(1.25) * 2.8;
-            let blended = (max_mag * 0.65 + avg_mag * 0.35) * tilt;
-            // Log/perceptual compression to 0..1
-            let val = ((1.0 + blended * 26.0).ln() / 3.4).clamp(0.0, 1.0);
+            let blended = (max_mag * 0.68 + avg_mag * 0.32) * tilt;
+            let log_val = ((1.0 + blended * 24.0).ln() / 3.35).clamp(0.0, 1.0);
+            let val = log_val.powf(1.30);
 
             let prev = self.bars[b];
             let alpha = if val > prev { attack } else { release };
@@ -465,13 +493,13 @@ impl VizState {
         self.mid = (mid_acc / 18.0).clamp(0.0, 1.0);
         self.treble = (treble_acc / 20.0).clamp(0.0, 1.0);
         let target_centroid = (centroid_num / centroid_den).clamp(0.0, 1.0);
-        self.centroid = self.centroid * 0.85 + target_centroid * 0.15;
+        self.centroid = self.centroid * 0.80 + target_centroid * 0.20;
 
         // Kick/bass onset detection + BPM estimator (70..200 BPM)
         let bass_flux = (self.bass - self.prev_bass).max(0.0);
         self.prev_bass = self.bass;
         let since_last = self.elapsed_sec - self.last_onset_sec;
-        let onset_fired = bass_flux > 0.085 && self.bass > 0.32 && since_last > 0.27;
+        let onset_fired = bass_flux > 0.065 && self.bass > 0.24 && since_last > 0.24;
         if onset_fired {
             self.beat_pulse = 1.0;
             if since_last >= 0.30 && since_last <= 1.0 {
@@ -518,9 +546,6 @@ impl VizState {
             VizMode::Reaction => {
                 self.reaction
                     .step(&self.bars, self.bass, self.treble, onset_fired, self.phase);
-            }
-            VizMode::Spectrogram => {
-                self.spectrogram.push_from_bars(&self.bars);
             }
             _ => {}
         }

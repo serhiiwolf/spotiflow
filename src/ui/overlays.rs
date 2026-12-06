@@ -5,7 +5,7 @@ use crate::ui::theme::ThemeKind;
 use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
 const COMMAND_HINTS: [(&str, &str, &str); 8] = [
-    (":viz [1-11]", "Open fullscreen real-time audio visualizer overlay", "viz"),
+    (":viz [1-9]", "Open fullscreen real-time audio visualizer overlay", "viz"),
     (":theme <scheme>", "Switch color scheme (gruvbox-dark | gruvbox-light | redbull-suzuka)", "theme "),
     (":pl <query>", "Jump to playlist by name or open Playlists", "pl "),
     (":recently", "Open Recently Played tracks history", "recently"),

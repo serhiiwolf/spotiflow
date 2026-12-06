@@ -9,9 +9,6 @@ pub const REACT_W: usize = 42;
 pub const REACT_H: usize = 24;
 pub const REACT_LEN: usize = REACT_W * REACT_H;
 
-pub const SPEC_COLS: usize = 64;
-pub const SPEC_ROWS: usize = 24;
-
 /// Stam Stable Fluids (2D incompressible Navier-Stokes + dye advection) in pure Rust.
 /// Runs only when `VizMode::Fluid` is active (< 0.4ms/frame).
 #[derive(Clone)]
@@ -345,43 +342,6 @@ impl ReactionSim {
             std::mem::swap(&mut self.u, &mut self.u_next);
             std::mem::swap(&mut self.v, &mut self.v_next);
         }
-    }
-}
-
-/// Scrolling time × frequency spectrogram waterfall ring buffer (`SPEC_COLS × SPEC_ROWS`).
-#[derive(Clone)]
-pub struct SpectrogramBuf {
-    cols: Vec<[f32; SPEC_ROWS]>,
-    head: usize,
-}
-
-impl SpectrogramBuf {
-    pub fn new() -> Self {
-        Self {
-            cols: vec![[0.0; SPEC_ROWS]; SPEC_COLS],
-            head: 0,
-        }
-    }
-
-    pub fn push_from_bars(&mut self, bars: &[f32; NUM_BANDS]) {
-        let mut col = [0.0_f32; SPEC_ROWS];
-        for r in 0..SPEC_ROWS {
-            let b0 = (r * NUM_BANDS) / SPEC_ROWS;
-            let b1 = (((r + 1) * NUM_BANDS) / SPEC_ROWS).max(b0 + 1).min(NUM_BANDS);
-            let mut sum = 0.0;
-            for b in b0..b1 {
-                sum += bars[b];
-            }
-            col[r] = (sum / (b1 - b0) as f32).clamp(0.0, 1.0);
-        }
-        self.cols[self.head] = col;
-        self.head = (self.head + 1) % SPEC_COLS;
-    }
-
-    /// Returns column `0..SPEC_COLS` in chronological left-to-right order (oldest at 0, newest at SPEC_COLS-1).
-    #[inline]
-    pub fn column(&self, chronological_ix: usize) -> &[f32; SPEC_ROWS] {
-        &self.cols[(self.head + chronological_ix) % SPEC_COLS]
     }
 }
 
