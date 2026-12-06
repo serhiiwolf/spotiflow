@@ -65,23 +65,27 @@ impl SpotiflowApp {
                 .into_any_element(),
             NavSection::Playlist { id, name } => {
                 let pl_meta = self.playlists.iter().find(|p| &p.id == id);
+                let mix_meta = self.home_mixes.iter().find(|m| &m.playlist_id == id);
                 let owner = pl_meta
                     .map(|p| p.owner.clone())
                     .unwrap_or_else(|| "Spotify".to_string());
                 let cover = pl_meta
                     .and_then(|p| p.cover_url.as_deref())
+                    .or_else(|| mix_meta.and_then(|m| m.cover_url.as_deref()))
                     .and_then(|u| self.cover_paths.get(u).cloned());
                 let title = name.clone();
-                let desc = format!("Curated playlist by {owner} · native 320kbps playback.");
-                self.render_collection_screen(
-                    "PLAYLIST · PUBLIC",
-                    &title,
-                    &desc,
-                    "SYNTH // 84",
-                    cover,
-                    cx,
-                )
-                .into_any_element()
+                let desc = mix_meta
+                    .map(|m| m.subtitle.clone())
+                    .unwrap_or_else(|| {
+                        format!("Curated playlist by {owner} · native 320kbps playback.")
+                    });
+                let tag = if mix_meta.is_some() {
+                    "RADIO MIX · SPCLIENT"
+                } else {
+                    "PLAYLIST · PUBLIC"
+                };
+                self.render_collection_screen(tag, &title, &desc, "SYNTH // 84", cover, cx)
+                    .into_any_element()
             }
         };
 
@@ -93,8 +97,8 @@ impl SpotiflowApp {
             .h_full()
             .bg(theme.surface_canvas)
             .px(px(24.0))
-            .pt(px(20.0))
-            .pb(px(18.0))
+            .pt(px(16.0))
+            .pb(px(12.0))
             .overflow_hidden()
             .child(body)
     }
@@ -261,7 +265,7 @@ impl SpotiflowApp {
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .gap(px(18.0))
+            .gap(px(14.0))
             .w_full()
             // Section A: HomeHeader (`37:1196`)
             .child(
@@ -380,7 +384,7 @@ impl SpotiflowApp {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
-                    .gap(px(18.0))
+                    .gap(px(14.0))
                     .overflow_y_scroll()
                     .children(shelves),
             )
@@ -433,12 +437,12 @@ impl SpotiflowApp {
                 .id((shelf_key, local_ix))
                 .flex_1()
                 .min_w(px(148.0))
-                .h(px(256.0))
-                .p(px(12.0))
+                .h(px(226.0))
+                .p(px(10.0))
                 .rounded(px(8.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .cursor_pointer();
 
             let card_styled = if is_selected {
@@ -507,11 +511,11 @@ impl SpotiflowApp {
                     this.selected_mix_index = global_ix;
                     this.activate_home_mix(global_ix, false, cx);
                 }))
-                // 1. CoverArt (`148px` height, rounded `6px`)
+                // 1. CoverArt (`126px` height, rounded `6px` — fits both shelves cleanly at 1260×780)
                 .child(
                     div()
                         .w_full()
-                        .h(px(148.0))
+                        .h(px(126.0))
                         .rounded(px(6.0))
                         .overflow_hidden()
                         .relative()
@@ -797,7 +801,21 @@ impl SpotiflowApp {
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.9))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.activate_visible_row(0, false, cx);
+                                                let current_in_view = this
+                                                    .playback
+                                                    .current_track
+                                                    .as_ref()
+                                                    .map(|ct| {
+                                                        this.visible_tracks()
+                                                            .iter()
+                                                            .any(|t| t.uri == ct.uri)
+                                                    })
+                                                    .unwrap_or(false);
+                                                if current_in_view {
+                                                    this.bridge.send(UiCommand::TogglePlayPause);
+                                                } else {
+                                                    this.activate_visible_row(0, false, cx);
+                                                }
                                             }))
                                             .child(play_circle_icon(self.playback.is_playing, &theme)),
                                     )
@@ -1109,6 +1127,7 @@ impl SpotiflowApp {
 
                                         div()
                                             .id(("overview-pl", ix))
+                                            .w_full()
                                             .h(px(56.0))
                                             .px(px(14.0))
                                             .rounded(px(6.0))
@@ -1603,6 +1622,7 @@ impl SpotiflowApp {
 
                                         let base = div()
                                             .id(("track-row", ix))
+                                            .w_full()
                                             .h(px(52.0))
                                             .px(px(14.0))
                                             .rounded(px(6.0))

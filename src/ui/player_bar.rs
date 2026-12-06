@@ -153,12 +153,24 @@ impl SpotiflowApp {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .child(cover_thumbnail(
-                                mini_cover,
-                                48.0,
-                                4.0,
-                                theme.accent_command,
-                            ))
+                            .child(if pb.current_track.is_some() {
+                                cover_thumbnail(mini_cover, 48.0, 4.0, theme.accent_command)
+                            } else {
+                                div()
+                                    .size(px(48.0))
+                                    .flex_none()
+                                    .rounded(px(4.0))
+                                    .bg(theme.surface_elevated)
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(18.0))
+                                    .text_color(theme.accent_primary)
+                                    .child("♬")
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex_1()

@@ -226,6 +226,7 @@ impl SpotiflowApp {
 
                                                             div()
                                                                 .id(("playlist-row", ix))
+                                                                .w_full()
                                                                 .h(px(46.0))
                                                                 .px(px(8.0))
                                                                 .rounded(px(6.0))

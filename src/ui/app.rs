@@ -551,10 +551,11 @@ impl SpotiflowApp {
         }
         self.last_command_hint = raw.clone();
 
-        let (cmd, rest) = match raw.split_once(char::is_whitespace) {
-            Some((a, b)) => (a.to_ascii_lowercase(), b.trim().to_string()),
-            None => (raw.to_ascii_lowercase(), String::new()),
+        let (cmd_raw, rest) = match raw.split_once(char::is_whitespace) {
+            Some((a, b)) => (a.to_lowercase(), b.trim().to_string()),
+            None => (raw.to_lowercase(), String::new()),
         };
+        let cmd = normalize_uk_command(&cmd_raw);
 
         match cmd.as_str() {
             "theme" | "colorscheme" => {
@@ -786,10 +787,10 @@ impl SpotiflowApp {
             }
         }
 
-        // 3. NORMAL TUI-hybrid mode (`SpotitUI` + Figma shortcuts)
+        // 3. NORMAL TUI-hybrid mode (`SpotitUI` + Figma shortcuts, supporting both EN and UK keyboard layouts)
         if let Some(ch) = &event.keystroke.key_char {
             match ch.as_str() {
-                ":" => {
+                ":" | "Ж" => {
                     self.open_command_palette(cx);
                     return;
                 }
@@ -809,15 +810,15 @@ impl SpotiflowApp {
                     self.select_section(NavSection::PlaylistsOverview, cx);
                     return;
                 }
-                "h" if self.active_section == NavSection::Home => {
+                "h" | "р" if self.active_section == NavSection::Home => {
                     self.move_home_cursor(-1, cx);
                     return;
                 }
-                "l" if self.active_section == NavSection::Home => {
+                "l" | "д" if self.active_section == NavSection::Home => {
                     self.move_home_cursor(1, cx);
                     return;
                 }
-                "j" => {
+                "j" | "о" => {
                     if self.active_section == NavSection::Home {
                         self.move_home_cursor(5, cx);
                     } else {
@@ -825,7 +826,7 @@ impl SpotiflowApp {
                     }
                     return;
                 }
-                "k" => {
+                "k" | "л" => {
                     if self.active_section == NavSection::Home {
                         self.move_home_cursor(-5, cx);
                     } else {
@@ -833,21 +834,21 @@ impl SpotiflowApp {
                     }
                     return;
                 }
-                "s" => {
+                "s" | "і" => {
                     let next = !self.playback.shuffle;
                     self.playback.shuffle = next;
                     self.bridge.send(UiCommand::SetShuffle(next));
                     cx.notify();
                     return;
                 }
-                "r" => {
+                "r" | "к" => {
                     let next = self.playback.repeat_mode.next();
                     self.playback.repeat_mode = next;
                     self.bridge.send(UiCommand::SetRepeat(next));
                     cx.notify();
                     return;
                 }
-                "R" => {
+                "R" | "К" => {
                     if self.active_section == NavSection::Home {
                         self.refresh_home_mixes(cx);
                     } else {
@@ -855,11 +856,11 @@ impl SpotiflowApp {
                     }
                     return;
                 }
-                "n" | ">" => {
+                "n" | "т" | ">" | "Ю" => {
                     self.bridge.send(UiCommand::NextTrack);
                     return;
                 }
-                "p" | "<" => {
+                "p" | "з" | "<" | "Б" => {
                     self.bridge.send(UiCommand::PrevTrack);
                     return;
                 }
@@ -934,6 +935,45 @@ impl SpotiflowApp {
             .scroll_to_item(next, ScrollStrategy::Center);
         cx.notify();
     }
+}
+
+/// Maps Ukrainian QWERTY keystrokes typed in `:` Command Palette back to ASCII command names
+/// (e.g. `:рщьу` -> `home`, `:кусутедн` -> `recently`, `:ещз` -> `top`).
+fn normalize_uk_command(cmd: &str) -> String {
+    if cmd.is_ascii() {
+        return cmd.to_string();
+    }
+    cmd.chars()
+        .map(|c| match c {
+            'й' => 'q',
+            'ц' => 'w',
+            'у' => 'e',
+            'к' => 'r',
+            'е' => 't',
+            'н' => 'y',
+            'г' => 'u',
+            'ш' => 'i',
+            'щ' => 'o',
+            'з' => 'p',
+            'ф' => 'a',
+            'і' => 's',
+            'в' => 'd',
+            'а' => 'f',
+            'п' => 'g',
+            'р' => 'h',
+            'о' => 'j',
+            'л' => 'k',
+            'д' => 'l',
+            'я' => 'z',
+            'ч' => 'x',
+            'с' => 'c',
+            'м' => 'v',
+            'и' => 'b',
+            'т' => 'n',
+            'ь' => 'm',
+            other => other,
+        })
+        .collect()
 }
 
 impl Render for SpotiflowApp {
