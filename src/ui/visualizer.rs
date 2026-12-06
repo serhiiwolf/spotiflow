@@ -24,6 +24,7 @@ struct VizRenderSnapshot {
     treble: f32,
     beat_pulse: f32,
     phase: f32,
+    track_seed: u64,
     theme: ThemePalette,
 }
 
@@ -460,6 +461,18 @@ fn paint_plasma(
     let cell_h = ((h - pad_y * 2.0) / rows as f32).max(5.0);
     let t = snap.phase;
 
+    // Song-adaptive plasma formula + per-track frequency & palette DNA
+    let formula = (snap.track_seed % 5) as usize;
+    let freq_mul = 0.85 + (((snap.track_seed >> 8) & 0x3F) as f32 / 63.0) * 0.45;
+    let color_shift = (((snap.track_seed >> 16) & 0xFF) as f32 / 255.0) * 0.35;
+    let arms = 3.0 + ((snap.track_seed >> 24) % 4) as f32;
+
+    // Orbiting dual wave sources for Formula 3 (Twin Ripples)
+    let s1x = 0.5 + (t * 0.65).cos() * (0.22 + snap.mid * 0.10);
+    let s1y = 0.5 + (t * 0.50).sin() * (0.20 + snap.bass * 0.10);
+    let s2x = 0.5 - (t * 0.55).cos() * (0.24 + snap.treble * 0.08);
+    let s2y = 0.5 - (t * 0.72).sin() * (0.18 + snap.mid * 0.10);
+
     for r in 0..rows {
         let ny = r as f32 / (rows - 1) as f32;
         for c in 0..cols {
@@ -469,13 +482,53 @@ fn paint_plasma(
             let dy = ny - 0.5;
             let dist = (dx * dx + dy * dy).sqrt();
 
-            let v1 = (nx * 7.4 + t * 1.15).sin();
-            let v2 = (ny * 6.0 - t * 0.90).cos();
-            let v3 = ((dist * 12.5) - t * (1.85 + snap.bass * 1.45 + snap.treble * 0.85)).sin();
-            let field = ((v1 + v2 + v3) / 3.0 + 1.0) * 0.5;
+            let raw_wave = match formula {
+                // 0: Concentric Wave Rings
+                0 => {
+                    let v1 = (nx * 7.4 * freq_mul + t * 1.15).sin();
+                    let v2 = (ny * 6.0 * freq_mul - t * 0.90).cos();
+                    let v3 = ((dist * 12.5 * freq_mul)
+                        - t * (1.85 + snap.bass * 1.45 + snap.treble * 0.85))
+                        .sin();
+                    (v1 + v2 + v3) / 3.0
+                }
+                // 1: Spiral Vortex Plasma
+                1 => {
+                    let ang = dy.atan2(dx);
+                    let v1 = (ang * arms + dist * 13.0 * freq_mul - t * (2.0 + snap.bass * 1.4)).sin();
+                    let v2 = (dist * 10.0 * freq_mul - t * 1.35 + snap.mid * 2.2).cos();
+                    v1 * 0.62 + v2 * 0.38
+                }
+                // 2: Diamond / Kaleidoscope Grid
+                2 => {
+                    let u = (nx + ny) * 8.5 * freq_mul;
+                    let v = (nx - ny) * 8.5 * freq_mul;
+                    let v1 = (u + t * (1.2 + snap.mid)).sin() * (v - t * (1.0 + snap.treble)).cos();
+                    let v2 = (dist * 14.0 - t * (1.9 + snap.bass * 1.6)).sin();
+                    v1 * 0.65 + v2 * 0.35
+                }
+                // 3: Twin-Source Ripple Interference
+                3 => {
+                    let d1 = ((nx - s1x).powi(2) + (ny - s1y).powi(2)).sqrt();
+                    let d2 = ((nx - s2x).powi(2) + (ny - s2y).powi(2)).sqrt();
+                    let v1 = (d1 * 16.0 * freq_mul - t * (2.2 + snap.bass * 1.5)).sin();
+                    let v2 = (d2 * 16.0 * freq_mul - t * (1.8 + snap.treble * 1.2)).sin();
+                    (v1 + v2) * 0.5
+                }
+                // 4: Hyperbolic Warp Field
+                _ => {
+                    let ang = dy.atan2(dx);
+                    let v1 = ((dx * dx - dy * dy) * 24.0 * freq_mul + t * (1.5 + snap.bass * 1.3)).sin();
+                    let v2 = ((2.0 * dx * dy) * 24.0 * freq_mul - t * (1.2 + snap.mid)).cos();
+                    let v3 = (ang * 2.0 + dist * 9.0 - t * 1.6).sin();
+                    (v1 + v2 + v3) / 3.0
+                }
+            };
+
+            let field = (raw_wave + 1.0) * 0.5;
             let intensity = (field * 0.65 + band * 0.45 + snap.beat_pulse * 0.18).clamp(0.0, 1.0);
 
-            let color = band_color((field * 0.75 + nx * 0.25).clamp(0.0, 1.0), theme);
+            let color = band_color((field * 0.72 + nx * 0.22 + color_shift).fract(), theme);
             let inset = (1.0 - intensity) * 2.6 + 0.9;
             let bw = (cell_w - inset * 2.0).max(2.5);
             let bh = (cell_h - inset * 2.0).max(2.5);
@@ -753,10 +806,10 @@ fn paint_fractal(
     let lens_r = w.min(h) * 0.50;
     let max_dim = (w * w + h * h).sqrt() * 0.68;
 
-    // Reactive spherical Fisheye lens warp: bulges center toward viewer and curves outer edges
-    // into a wide-angle dome that breathes with bass & beat transients!
-    let fish_k = 1.65 + snap.bass * 0.85 + snap.beat_pulse * 0.45;
-    let fish_norm = 1.0 / fish_k.atan();
+    // Inverted Fisheye (Concave Pincushion / Hyperspace Tunnel warp):
+    // pulls the center inward into depth while curving & stretching outer fractal edges
+    // outward toward the corners of the screen, breathing with bass & beat transients!
+    let pin_k = 0.62 + snap.bass * 0.55 + snap.beat_pulse * 0.32;
     let fisheye = |x: f32, y: f32| -> (f32, f32) {
         let dx = (x - cx) / lens_r;
         let dy = (y - cy) / lens_r;
@@ -764,7 +817,8 @@ fn paint_fractal(
         if r < 1e-4 {
             return (cx, cy);
         }
-        let r_warped = (r * fish_k).atan() * fish_norm * 1.18;
+        let r_clamped = r.min(2.2);
+        let r_warped = r * (0.48 + pin_k * r_clamped * r_clamped);
         let scale = r_warped / r;
         (cx + dx * scale * lens_r, cy + dy * scale * lens_r)
     };
@@ -957,23 +1011,6 @@ fn paint_fractal(
         prev_outer_pts = Some(outer_pts);
     }
 
-    // 4. Subtle glass fisheye lens aperture rim framing the spherical warp
-    let rim_r = lens_r * 1.14;
-    let mut rim_pb = PathBuilder::stroke(px(2.0 + snap.beat_pulse * 1.5));
-    let rim_segs = 56_usize;
-    for s in 0..=rim_segs {
-        let a = (s as f32 / rim_segs as f32) * 2.0 * PI;
-        let pt = point(px(cx + a.cos() * rim_r), px(cy + a.sin() * rim_r));
-        if s == 0 {
-            rim_pb.move_to(pt);
-        } else {
-            rim_pb.line_to(pt);
-        }
-    }
-    if let Ok(path) = rim_pb.build() {
-        window.paint_path(path, with_alpha(theme.accent_info, 0.18 + snap.bass * 0.16));
-    }
-
     // 5. Radiant multi-ring fractal origin core pulsing at center
     let seed_r = (6.0 + snap.bass * 10.0 + snap.beat_pulse * 8.0).clamp(5.0, 26.0);
     window.paint_quad(
@@ -1153,16 +1190,21 @@ impl SpotiflowApp {
             treble: viz.treble,
             beat_pulse: viz.beat_pulse,
             phase: viz.phase,
+            track_seed: viz.track_seed,
             theme,
         };
 
-        let bpm_label = if viz.estimated_bpm > 0 {
+        let mut bpm_label = if viz.estimated_bpm > 0 {
             format!("PCM LIVE · 320k · {} BPM", viz.estimated_bpm)
         } else if pb.is_playing {
             "PCM LIVE · 320k".to_string()
         } else {
             "PCM READY · PAUSED".to_string()
         };
+        if let Some(formula) = viz.active_formula_label() {
+            bpm_label.push_str(" · ");
+            bpm_label.push_str(formula);
+        }
 
         let (title, subtitle, current_uri, mini_cover) = match &pb.current_track {
             Some(t) => {

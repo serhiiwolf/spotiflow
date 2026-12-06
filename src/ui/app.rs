@@ -415,6 +415,8 @@ impl SpotiflowApp {
                             .send(UiCommand::PrefetchCovers(vec![url.clone()]));
                     }
                 }
+                self.viz
+                    .set_track(snapshot.current_track.as_ref().map(|t| t.uri.as_str()));
                 self.playback = snapshot;
             }
             CoreEvent::PositionTick {

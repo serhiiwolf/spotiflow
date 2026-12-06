@@ -252,6 +252,8 @@ pub struct VizState {
     pub beat_pulse: f32,
     pub estimated_bpm: u16,
     pub phase: f32,
+    pub track_seed: u64,
+    track_uri: String,
     pub particles: [VizParticle; NUM_PARTICLES],
     pub fluid: FluidSim,
     pub reaction: ReactionSim,
@@ -330,6 +332,8 @@ impl VizState {
             beat_pulse: 0.0,
             estimated_bpm: 0,
             phase: 0.0,
+            track_seed: 0x517C_C1B7_2722_0A95,
+            track_uri: String::new(),
             particles,
             fluid: FluidSim::new(),
             reaction: ReactionSim::new(),
@@ -347,6 +351,36 @@ impl VizState {
             pcm_scratch: [0.0; FFT_SIZE],
             fft_re: [0.0; FFT_SIZE],
             fft_im: [0.0; FFT_SIZE],
+        }
+    }
+
+    /// Updates per-song visual DNA when the playing track changes so Plasma, Fluid, and Reaction
+    /// each adapt their mathematical formula & chemistry to the current song.
+    pub fn set_track(&mut self, uri: Option<&str>) {
+        let next = uri.unwrap_or("");
+        if next.is_empty() || next == self.track_uri {
+            return;
+        }
+        self.track_uri = next.to_string();
+        let seed = fnv1a_64(next.as_bytes());
+        self.track_seed = seed;
+        self.fluid.apply_track_seed(seed);
+        self.reaction.apply_track_seed(seed);
+    }
+
+    /// Short human-readable label for the current song's formula in Plasma / Fluid / Reaction.
+    pub fn active_formula_label(&self) -> Option<&'static str> {
+        match self.mode {
+            VizMode::Plasma => Some(match (self.track_seed % 5) as usize {
+                0 => "Wave Rings",
+                1 => "Spiral Vortex",
+                2 => "Diamond Grid",
+                3 => "Twin Ripples",
+                _ => "Hyperbolic Warp",
+            }),
+            VizMode::Fluid => Some(self.fluid.formula_label()),
+            VizMode::Reaction => Some(self.reaction.formula_label()),
+            _ => None,
         }
     }
 
@@ -538,6 +572,7 @@ impl VizState {
                 &self.bars,
                 self.bass,
                 self.mid,
+                self.treble,
                 self.centroid,
                 onset_fired,
                 self.phase,
@@ -545,7 +580,7 @@ impl VizState {
             ),
             VizMode::Reaction => {
                 self.reaction
-                    .step(&self.bars, self.bass, self.treble, onset_fired, self.phase);
+                    .step(&self.bars, self.bass, self.mid, self.treble, onset_fired, self.phase);
             }
             _ => {}
         }
@@ -685,6 +720,15 @@ impl Default for VizState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// In-place iterative radix-2 Cooley-Tukey FFT (`re.len() == im.len() == 2^k`).

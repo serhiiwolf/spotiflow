@@ -26,6 +26,9 @@ pub struct FluidSim {
     dye_r0: Vec<f32>,
     dye_g0: Vec<f32>,
     dye_b0: Vec<f32>,
+    formula: usize,
+    hue_shift: f32,
+    vel_decay: f32,
 }
 
 impl FluidSim {
@@ -44,11 +47,40 @@ impl FluidSim {
             dye_r0: vec![0.0; FLUID_LEN],
             dye_g0: vec![0.0; FLUID_LEN],
             dye_b0: vec![0.0; FLUID_LEN],
+            formula: 0,
+            hue_shift: 0.0,
+            vel_decay: 0.975,
         };
         // Seed gentle initial ink swirl so opening Fluid mode looks alive immediately
         sim.splat(0.35, 0.50, 15.0, -8.5, 0.9, 0.7, 0.3, 6.2);
         sim.splat(0.65, 0.50, -15.0, 8.5, 0.3, 0.85, 0.7, 6.2);
         sim
+    }
+
+    pub fn apply_track_seed(&mut self, seed: u64) {
+        self.formula = ((seed >> 3) % 5) as usize;
+        self.hue_shift = ((seed >> 11) & 0xFF) as f32 / 255.0;
+        self.vel_decay = 0.962 + (((seed >> 19) & 0x1F) as f32 / 31.0) * 0.024;
+        // Softly dim old ink and introduce a fresh signature splash for the new song
+        for i in 0..FLUID_LEN {
+            self.dye_r[i] *= 0.45;
+            self.dye_g[i] *= 0.45;
+            self.dye_b[i] *= 0.45;
+        }
+        let (cr, cg, cb) = palette_weights(self.hue_shift);
+        self.splat(0.35, 0.50, 18.0, -10.0, cr, cg, cb, 6.0);
+        let (kr, kg, kb) = palette_weights((self.hue_shift + 0.42).fract());
+        self.splat(0.65, 0.50, -18.0, 10.0, kr, kg, kb, 6.0);
+    }
+
+    pub fn formula_label(&self) -> &'static str {
+        match self.formula % 5 {
+            0 => "Orbital Jets",
+            1 => "Crossfire",
+            2 => "Starburst",
+            3 => "Figure-8 Ribbon",
+            _ => "Thermal Plumes",
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -84,6 +116,7 @@ impl FluidSim {
         bars: &[f32; NUM_BANDS],
         bass: f32,
         mid: f32,
+        treble: f32,
         centroid: f32,
         onset: bool,
         phase: f32,
@@ -91,7 +124,7 @@ impl FluidSim {
     ) {
         let dt = dt.clamp(0.008, 0.04);
 
-        // 1. Audio-driven ink splats (continuous ambient emitters + explosive kick bursts)
+        // 1. Song-adaptive ink emitter formula (5 distinct Navier-Stokes flow dynamics)
         let angle = phase * 0.85;
         let peak_band = bars
             .iter()
@@ -101,30 +134,113 @@ impl FluidSim {
             .unwrap_or(0.3);
         let spec_angle = peak_band * 2.0 * PI + phase * 0.4;
 
-        // Centroid-shifted RGB palette weights (mapped to theme accents during rendering)
-        let (cr, cg, cb) = palette_weights(centroid);
+        let hue = (centroid + self.hue_shift).fract();
+        let (cr, cg, cb) = palette_weights(hue);
+        let (kr, kg, kb) = palette_weights((hue + 0.38).fract());
         let energy = (bass * 0.65 + mid * 0.35).clamp(0.05, 1.0);
+        let dye_amt = 0.30 + energy * 0.75;
 
-        // Two orbiting spectral jets (scaled for 56×32 high-res fluid grid)
-        let jx1 = 0.5 + angle.cos() * 0.28;
-        let jy1 = 0.5 + angle.sin() * 0.24;
-        let force = 20.0 + energy * 58.0;
-        self.splat(
-            jx1,
-            jy1,
-            -angle.sin() * force,
-            angle.cos() * force,
-            cr * (0.30 + energy * 0.75),
-            cg * (0.30 + energy * 0.75),
-            cb * (0.30 + energy * 0.75),
-            4.5,
-        );
+        match self.formula % 5 {
+            // 0: Orbital Twin Jets
+            0 => {
+                let jx1 = 0.5 + angle.cos() * 0.28;
+                let jy1 = 0.5 + angle.sin() * 0.24;
+                let force = 20.0 + energy * 58.0;
+                self.splat(
+                    jx1,
+                    jy1,
+                    -angle.sin() * force,
+                    angle.cos() * force,
+                    cr * dye_amt,
+                    cg * dye_amt,
+                    cb * dye_amt,
+                    4.5,
+                );
+            }
+            // 1: Colliding Crossfire (opposing jets creating Kelvin-Helmholtz vortices)
+            1 => {
+                let force = 26.0 + bass * 68.0;
+                let sway = (phase * 0.6).sin() * 0.16;
+                self.splat(
+                    0.12,
+                    0.5 + sway,
+                    force,
+                    -sway * 28.0,
+                    cr * dye_amt,
+                    cg * dye_amt,
+                    cb * dye_amt,
+                    4.4,
+                );
+                self.splat(
+                    0.88,
+                    0.5 - sway,
+                    -force,
+                    sway * 28.0,
+                    kr * dye_amt,
+                    kg * dye_amt,
+                    kb * dye_amt,
+                    4.4,
+                );
+            }
+            // 2: Central Starburst Fountain (360° frequency-aimed geyser)
+            2 => {
+                let force = 28.0 + energy * 76.0;
+                self.splat(
+                    0.5,
+                    0.5,
+                    spec_angle.cos() * force,
+                    spec_angle.sin() * force,
+                    cr * (dye_amt * 1.1),
+                    cg * (dye_amt * 1.1),
+                    cb * (dye_amt * 1.1),
+                    4.8,
+                );
+                self.splat(
+                    0.5,
+                    0.5,
+                    -spec_angle.cos() * force * 0.7,
+                    -spec_angle.sin() * force * 0.7,
+                    kr * dye_amt,
+                    kg * dye_amt,
+                    kb * dye_amt,
+                    4.0,
+                );
+            }
+            // 3: Figure-8 Lemniscate Ribbon
+            3 => {
+                let s = angle.sin();
+                let c = angle.cos();
+                let denom = 1.0 + s * s;
+                let lx = 0.5 + (c / denom) * 0.36;
+                let ly = 0.5 + ((s * c) / denom) * 0.42;
+                let force = 22.0 + mid * 56.0 + treble * 24.0;
+                self.splat(
+                    lx,
+                    ly,
+                    -s * force,
+                    (c * c - s * s) * force,
+                    cr * dye_amt,
+                    cg * dye_amt,
+                    cb * dye_amt,
+                    4.6,
+                );
+            }
+            // 4: Rising Thermal Plumes (bass / mid / treble rising fire & smoke columns)
+            _ => {
+                let f_l = 20.0 + bass * 68.0;
+                let f_m = 18.0 + mid * 62.0;
+                let f_r = 18.0 + treble * 64.0;
+                let swirl = (phase * 1.2).sin() * 14.0;
+                self.splat(0.26, 0.86, swirl, -f_l, cr * dye_amt, cg * dye_amt, cb * dye_amt, 4.4);
+                self.splat(0.50, 0.88, -sway_sin(phase) * 16.0, -f_m, kr * dye_amt, kg * dye_amt, kb * dye_amt, 4.4);
+                self.splat(0.74, 0.86, -swirl, -f_r, cb * dye_amt, cr * dye_amt, cg * dye_amt, 4.4);
+            }
+        }
 
         if onset || bass > 0.42 {
             let jx2 = 0.5 + spec_angle.cos() * 0.22;
             let jy2 = 0.5 + spec_angle.sin() * 0.20;
             let burst = 46.0 + bass * 90.0;
-            let (kr, kg, kb) = palette_weights((centroid + 0.38).fract());
             self.splat(
                 jx2,
                 jy2,
@@ -138,8 +254,9 @@ impl FluidSim {
         }
 
         // 2. Semi-Lagrangian velocity advection
-        advect_field(&self.vx, &self.vy, &self.vx, &mut self.vx0, dt, 0.975);
-        advect_field(&self.vx, &self.vy, &self.vy, &mut self.vy0, dt, 0.975);
+        let v_decay = self.vel_decay;
+        advect_field(&self.vx, &self.vy, &self.vx, &mut self.vx0, dt, v_decay);
+        advect_field(&self.vx, &self.vy, &self.vy, &mut self.vy0, dt, v_decay);
         self.vx.copy_from_slice(&self.vx0);
         self.vy.copy_from_slice(&self.vy0);
 
@@ -217,6 +334,10 @@ fn advect_field(
     }
 }
 
+fn sway_sin(p: f32) -> f32 {
+    (p * 0.95).sin()
+}
+
 fn palette_weights(t: f32) -> (f32, f32, f32) {
     let a = t * 2.0 * PI;
     (
@@ -234,6 +355,7 @@ pub struct ReactionSim {
     pub v: Vec<f32>,
     u_next: Vec<f32>,
     v_next: Vec<f32>,
+    formula: usize,
 }
 
 impl ReactionSim {
@@ -243,14 +365,72 @@ impl ReactionSim {
             v: vec![0.0; REACT_LEN],
             u_next: vec![1.0; REACT_LEN],
             v_next: vec![0.0; REACT_LEN],
+            formula: 1, // Coral Labyrinth default
         };
-        // Seed initial Turing coral nuclei so the high-res 68×38 field has living structures immediately
-        sim.seed_circle(REACT_W / 2, REACT_H / 2, 6);
-        sim.seed_circle(REACT_W / 3, REACT_H / 2, 4);
-        sim.seed_circle((REACT_W * 2) / 3, REACT_H / 2, 4);
-        sim.seed_circle(REACT_W / 2, REACT_H / 3, 4);
-        sim.seed_circle(REACT_W / 2, (REACT_H * 2) / 3, 4);
+        sim.seed_pattern(1);
         sim
+    }
+
+    pub fn apply_track_seed(&mut self, seed: u64) {
+        self.formula = ((seed >> 5) % 5) as usize;
+        // Gently reset chemistry and seed the song's signature Turing pattern
+        self.u.fill(1.0);
+        self.v.fill(0.0);
+        self.seed_pattern(self.formula);
+    }
+
+    pub fn formula_label(&self) -> &'static str {
+        match self.formula % 5 {
+            0 => "Mitosis Cells",
+            1 => "Coral Labyrinth",
+            2 => "Pulsing Solitons",
+            3 => "Maze Worms",
+            _ => "Chaos Ripples",
+        }
+    }
+
+    fn seed_pattern(&mut self, pattern: usize) {
+        match pattern % 5 {
+            // 0: Mitosis — ring of dividing cell nuclei
+            0 => {
+                for k in 0..6 {
+                    let a = (k as f32 / 6.0) * 2.0 * PI;
+                    let x = (REACT_W as f32 * (0.5 + a.cos() * 0.24)) as usize;
+                    let y = (REACT_H as f32 * (0.5 + a.sin() * 0.24)) as usize;
+                    self.seed_circle(x, y, 4);
+                }
+            }
+            // 1: Coral Labyrinth — central cross of colonies
+            1 => {
+                self.seed_circle(REACT_W / 2, REACT_H / 2, 6);
+                self.seed_circle(REACT_W / 3, REACT_H / 2, 4);
+                self.seed_circle((REACT_W * 2) / 3, REACT_H / 2, 4);
+                self.seed_circle(REACT_W / 2, REACT_H / 3, 4);
+                self.seed_circle(REACT_W / 2, (REACT_H * 2) / 3, 4);
+            }
+            // 2: Pulsing Solitons — diagonal constellation
+            2 => {
+                for k in 1..=5 {
+                    let f = k as f32 / 6.0;
+                    self.seed_circle((REACT_W as f32 * f) as usize, (REACT_H as f32 * f) as usize, 4);
+                    self.seed_circle((REACT_W as f32 * f) as usize, (REACT_H as f32 * (1.0 - f)) as usize, 3);
+                }
+            }
+            // 3: Maze Worms — twin horizontal bars
+            3 => {
+                for k in 0..5 {
+                    let x = REACT_W / 6 + k * (REACT_W / 6);
+                    self.seed_circle(x, REACT_H / 3, 4);
+                    self.seed_circle(x, (REACT_H * 2) / 3, 4);
+                }
+            }
+            // 4: Chaos Ripples — dense core + satellite sparks
+            _ => {
+                self.seed_circle(REACT_W / 2, REACT_H / 2, 7);
+                self.seed_circle(REACT_W / 4, REACT_H / 4, 4);
+                self.seed_circle((REACT_W * 3) / 4, (REACT_H * 3) / 4, 4);
+            }
+        }
     }
 
     fn seed_circle(&mut self, cx: usize, cy: usize, rad: usize) {
@@ -272,14 +452,25 @@ impl ReactionSim {
         &mut self,
         bars: &[f32; NUM_BANDS],
         bass: f32,
+        mid: f32,
         treble: f32,
         onset: bool,
         phase: f32,
     ) {
-        // Modulate Gray-Scott chemistry with music:
-        // bass -> feed (growth), treble -> kill (branching/dissolution)
-        let feed = 0.030 + bass * 0.026;
-        let kill = 0.056 + treble * 0.008;
+        // Song-adaptive Gray-Scott chemistry: each song picks one of 5 classic Turing regimes
+        // with distinct (feed, kill) response curves to bass, mid, and treble!
+        let (feed, kill) = match self.formula % 5 {
+            // 0: Mitosis (dividing cells)
+            0 => (0.032 + bass * 0.014, 0.062 + treble * 0.004),
+            // 1: Coral Labyrinth (branching organic reefs)
+            1 => (0.044 + bass * 0.020, 0.059 + treble * 0.006),
+            // 2: Pulsing Solitons (bioluminescent drifting spots)
+            2 => (0.026 + mid * 0.016, 0.059 + treble * 0.005),
+            // 3: Maze Worms (writhing striped labyrinths)
+            3 => (0.029 + bass * 0.018, 0.055 + mid * 0.006),
+            // 4: Chaos Ripples (fast-moving spiral waves)
+            _ => (0.052 + bass * 0.018, 0.058 + treble * 0.005),
+        };
         let du = 0.205_f32;
         let dv = 0.102_f32;
 
@@ -356,7 +547,7 @@ mod tests {
         let mut fluid = FluidSim::new();
         let bars = [0.5_f32; NUM_BANDS];
         for i in 0..10 {
-            fluid.step(&bars, 0.7, 0.5, 0.4, i % 3 == 0, i as f32 * 0.1, 0.016);
+            fluid.step(&bars, 0.7, 0.5, 0.4, 0.4, i % 3 == 0, i as f32 * 0.1, 0.016);
         }
         assert!(fluid.dye_r.iter().all(|v| v.is_finite()));
         assert!(fluid.dye_r.iter().any(|&v| v > 0.05));
@@ -367,7 +558,7 @@ mod tests {
         let mut react = ReactionSim::new();
         let bars = [0.4_f32; NUM_BANDS];
         for i in 0..10 {
-            react.step(&bars, 0.6, 0.3, i == 0, i as f32 * 0.1);
+            react.step(&bars, 0.6, 0.4, 0.3, i == 0, i as f32 * 0.1);
         }
         assert!(react.v.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
         assert!(react.v.iter().any(|&v| v > 0.1));
