@@ -16,7 +16,11 @@ const COMMAND_HINTS: [(&str, &str, &str); 8] = [
 ];
 
 impl SpotiflowApp {
-    pub fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_overlay(
+        &self,
+        is_fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         match self.overlay {
             OverlayKind::None => None,
             OverlayKind::BrandMenu => Some(self.render_brand_menu_overlay(cx).into_any_element()),
@@ -24,9 +28,10 @@ impl SpotiflowApp {
             OverlayKind::CommandPalette => {
                 Some(self.render_command_palette_overlay(cx).into_any_element())
             }
-            OverlayKind::Visualizer => {
-                Some(self.render_visualizer_overlay(cx).into_any_element())
-            }
+            OverlayKind::Visualizer => Some(
+                self.render_visualizer_overlay(is_fullscreen, cx)
+                    .into_any_element(),
+            ),
         }
     }
 

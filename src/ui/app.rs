@@ -70,6 +70,8 @@ pub struct SpotiflowApp {
     pub cover_image_cache: Entity<BoundedLruImageCache>,
     pub device_name: String,
     pub viz: VizState,
+    pub viz_last_mouse_move: Instant,
+    pub viz_hud_visible: bool,
     viz_task: Option<Task<()>>,
     pre_mute_volume: f32,
 }
@@ -141,6 +143,8 @@ impl SpotiflowApp {
             cover_image_cache,
             device_name,
             viz: VizState::new(),
+            viz_last_mouse_move: Instant::now(),
+            viz_hud_visible: true,
             viz_task: None,
             pre_mute_volume: 0.7,
         }
@@ -189,6 +193,8 @@ impl SpotiflowApp {
     pub fn open_visualizer(&mut self, cx: &mut Context<Self>) {
         self.input_mode = InputMode::Normal;
         self.overlay = OverlayKind::Visualizer;
+        self.viz_last_mouse_move = Instant::now();
+        self.viz_hud_visible = true;
         self.last_command_hint = format!("viz {}", self.viz.mode.label().to_lowercase());
         let tap = self.bridge.viz_tap();
         tap.set_enabled(true);
@@ -213,6 +219,8 @@ impl SpotiflowApp {
                             }
                             let tap = app.bridge.viz_tap();
                             app.viz.update(&tap, app.playback.is_playing, dt);
+                            app.viz_hud_visible =
+                                app.viz_last_mouse_move.elapsed() < Duration::from_millis(2200);
                             cx.notify();
                             true
                         })
@@ -225,6 +233,14 @@ impl SpotiflowApp {
             self.viz_task = Some(task);
         }
         cx.notify();
+    }
+
+    pub fn notify_visualizer_mouse_move(&mut self, cx: &mut Context<Self>) {
+        self.viz_last_mouse_move = Instant::now();
+        if !self.viz_hud_visible {
+            self.viz_hud_visible = true;
+            cx.notify();
+        }
     }
 
     pub fn close_visualizer(&mut self, cx: &mut Context<Self>) {
@@ -1205,8 +1221,9 @@ fn normalize_uk_command(cmd: &str) -> String {
 impl Render for SpotiflowApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let is_maximized = window.is_maximized() || window.is_fullscreen();
-        let overlay = self.render_overlay(cx);
+        let is_fullscreen = window.is_fullscreen();
+        let is_maximized = window.is_maximized() || is_fullscreen;
+        let overlay = self.render_overlay(is_fullscreen, cx);
 
         let mut root = div()
             .id("spotiflow-root")

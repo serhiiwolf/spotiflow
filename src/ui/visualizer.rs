@@ -573,10 +573,18 @@ fn paint_ncs(
 
 impl SpotiflowApp {
     /// Fullscreen Now Playing + Real-Time Audio Visualizer Overlay (`Spotiflow — 11 Visualizer Overlay`, `50:1010`).
-    pub fn render_visualizer_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The visualization fills 100% of the window; all HUD chrome (top bar, floating dock,
+    /// and status strip) automatically hides when the cursor is idle and reappears on mouse movement.
+    pub fn render_visualizer_overlay(
+        &self,
+        is_fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme();
         let pb = &self.playback;
         let viz = &self.viz;
+        let show_hud = self.viz_hud_visible;
+        let show_status_bar = show_hud && !is_fullscreen;
 
         let snapshot = VizRenderSnapshot {
             mode: viz.mode,
@@ -735,30 +743,47 @@ impl SpotiflowApp {
             .occlude()
             .absolute()
             .inset_0()
-            .flex()
-            .flex_col()
+            .overflow_hidden()
             .bg(theme.surface_canvas)
-            // === FLOATING TOP HUD BAR (64px, empty space acts as window drag handle) ===
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                this.notify_visualizer_mouse_move(cx);
+            }))
+            // === FULL-BLEED GPU VISUALIZER CANVAS (always 100% size, zero layout jump) ===
             .child(
-                div()
-                    .relative()
-                    .h(px(64.0))
-                    .w_full()
-                    .px(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .id("viz-top-drag-region")
-                            .window_control_area(WindowControlArea::Drag)
-                            .absolute()
-                            .top(px(6.0))
-                            .left(px(6.0))
-                            .right(px(6.0))
-                            .bottom(px(0.0)),
+                div().absolute().inset_0().size_full().child(
+                    canvas(
+                        move |_bounds, _window, _cx| snapshot.clone(),
+                        move |bounds, snap, window, _cx| {
+                            paint_visualizer_canvas(bounds, &snap, window);
+                        },
                     )
+                    .size_full(),
+                ),
+            )
+            // === FLOATING TOP HUD BAR (auto-hides when cursor is still) ===
+            .when(show_hud, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(64.0))
+                        .px(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .id("viz-top-drag-region")
+                                .window_control_area(WindowControlArea::Drag)
+                                .absolute()
+                                .top(px(6.0))
+                                .left(px(6.0))
+                                .right(px(6.0))
+                                .bottom(px(0.0)),
+                        )
                     // Left: Brand + Live PCM Telemetry
                     .child(
                         div()
@@ -859,59 +884,49 @@ impl SpotiflowApp {
                                     .child("Close ×"),
                             ),
                     ),
-            )
-            // === CENTER HERO GPU VISUALIZER STAGE ===
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(180.0))
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div().flex_1().w_full().child(
-                            canvas(
-                                move |_bounds, _window, _cx| snapshot.clone(),
-                                move |bounds, snap, window, _cx| {
-                                    paint_visualizer_canvas(bounds, &snap, window);
-                                },
+                )
+            })
+            // === FLOATING BOTTOM CHROME (Freq axis + Now Playing Dock + optional Status Bar) ===
+            .when(show_hud, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .when(viz.mode == VizMode::Spectrum, |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .px(px(76.0))
+                                    .pb(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .children(freq_labels.iter().map(|hz| {
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_subtle)
+                                            .child(*hz)
+                                    })),
                             )
-                            .size_full(),
-                        ),
-                    )
-                    .when(viz.mode == VizMode::Spectrum, |d| {
-                        d.child(
+                        })
+                        // Floating Now Playing + Transport Dock
+                        .child(
                             div()
                                 .w_full()
-                                .px(px(76.0))
-                                .pb(px(10.0))
+                                .px(px(28.0))
+                                .pb(if show_status_bar { px(18.0) } else { px(26.0) })
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .children(freq_labels.iter().map(|hz| {
+                                .justify_center()
+                                .child(
                                     div()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(10.0))
-                                        .text_color(theme.text_subtle)
-                                        .child(*hz)
-                                })),
-                        )
-                    }),
-            )
-            // === FLOATING NOW PLAYING + TRANSPORT DOCK ===
-            .child(
-                div()
-                    .w_full()
-                    .px(px(28.0))
-                    .pb(px(18.0))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(920.0))
-                            .h(px(84.0))
+                                        .w_full()
+                                        .max_w(px(920.0))
+                                        .h(px(84.0))
                             .px(px(20.0))
                             .rounded(px(14.0))
                             .bg(theme.surface_panel)
@@ -1206,55 +1221,59 @@ impl SpotiflowApp {
                             ),
                     ),
             )
-            // === BOTTOM TUI STATUS BAR (28px) ===
-            .child(
-                div()
-                    .h(px(28.0))
-                    .w_full()
-                    .px(px(16.0))
-                    .bg(theme.surface_chrome)
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
+                        // === BOTTOM TUI STATUS BAR (hidden in fullscreen and when cursor is idle) ===
+                        .when(show_status_bar, |d| {
+                            d.child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.accent_primary)
-                                    .font_family(MONO_FONT)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_on_accent)
-                                    .child("VISUALIZER"),
+                                    .h(px(28.0))
+                                    .w_full()
+                                    .px(px(16.0))
+                                    .bg(theme.surface_chrome)
+                                    .border_t_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.accent_primary)
+                                                    .font_family(MONO_FONT)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.text_on_accent)
+                                                    .child("VISUALIZER"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.chrome_secondary)
+                                                    .child(format!(
+                                                        ":viz · {} ({}/{})",
+                                                        viz.mode.label(),
+                                                        viz.mode.index() + 1,
+                                                        VizMode::ALL.len()
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.chrome_subtle)
+                                            .child("1-6 Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.0))
-                                    .text_color(theme.chrome_secondary)
-                                    .child(format!(
-                                        ":viz · {} ({}/{})",
-                                        viz.mode.label(),
-                                        viz.mode.index() + 1,
-                                        VizMode::ALL.len()
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.0))
-                            .text_color(theme.chrome_subtle)
-                            .child("1-6 Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
-                    ),
-            )
+                        }),
+                )
+            })
     }
 }
