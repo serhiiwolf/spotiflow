@@ -7,6 +7,7 @@ mod config;
 mod models;
 mod spotify;
 mod ui;
+mod viz_sims;
 
 use crate::bridge::CoreBridge;
 use crate::config::AppConfig;

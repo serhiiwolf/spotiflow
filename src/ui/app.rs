@@ -748,12 +748,18 @@ impl SpotiflowApp {
                     "1" | "spectrum" => self.viz.mode = VizMode::Spectrum,
                     "2" | "waveform" | "wave" => self.viz.mode = VizMode::Waveform,
                     "3" | "radial" | "circle" => self.viz.mode = VizMode::Radial,
-                    "4" | "particles" => self.viz.mode = VizMode::Particles,
+                    "4" | "particles" | "flow" => self.viz.mode = VizMode::Particles,
                     "5" | "plasma" => self.viz.mode = VizMode::Plasma,
                     "6" | "blackhole" | "hole" | "singularity" | "ncs" => {
                         self.viz.mode = VizMode::BlackHole
                     }
                     "7" | "fractal" => self.viz.mode = VizMode::Fractal,
+                    "8" | "fluid" | "ink" => self.viz.mode = VizMode::Fluid,
+                    "9" | "reaction" | "react" | "grayscott" => self.viz.mode = VizMode::Reaction,
+                    "0" | "10" | "spectrogram" | "gram" | "waterfall" => {
+                        self.viz.mode = VizMode::Spectrogram
+                    }
+                    "11" | "analyzer" | "db" => self.viz.mode = VizMode::Analyzer,
                     _ => {}
                 }
                 self.open_visualizer(cx);
@@ -921,6 +927,26 @@ impl SpotiflowApp {
                     }
                     "7" => {
                         self.viz.mode = VizMode::Fractal;
+                        cx.notify();
+                        return;
+                    }
+                    "8" => {
+                        self.viz.mode = VizMode::Fluid;
+                        cx.notify();
+                        return;
+                    }
+                    "9" => {
+                        self.viz.mode = VizMode::Reaction;
+                        cx.notify();
+                        return;
+                    }
+                    "0" => {
+                        self.viz.mode = VizMode::Spectrogram;
+                        cx.notify();
+                        return;
+                    }
+                    "a" | "ф" => {
+                        self.viz.mode = VizMode::Analyzer;
                         cx.notify();
                         return;
                     }

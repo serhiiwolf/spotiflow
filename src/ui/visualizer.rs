@@ -1,8 +1,11 @@
-use crate::audio_viz::{VizMode, VizParticle, NUM_BANDS, NUM_PARTICLES, WAVEFORM_LEN};
+use crate::audio_viz::{VizMode, VizParticle, NUM_BANDS, NUM_PARTICLES, TRAIL_LEN, WAVEFORM_LEN};
 use crate::models::{format_ms, NavSection, UiCommand};
 use crate::ui::app::SpotiflowApp;
 use crate::ui::components::{cover_thumbnail, play_circle_icon, MONO_FONT};
 use crate::ui::theme::ThemePalette;
+use crate::viz_sims::{
+    FluidSim, ReactionSim, SpectrogramBuf, FLUID_H, FLUID_W, REACT_H, REACT_W, SPEC_COLS, SPEC_ROWS,
+};
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, svg, Bounds, Context, FontWeight,
     PathBuilder, Pixels, Rgba, SharedString, Window, WindowControlArea,
@@ -14,8 +17,12 @@ struct VizRenderSnapshot {
     mode: VizMode,
     bars: [f32; NUM_BANDS],
     peaks: [f32; NUM_BANDS],
+    raw_db_bars: [f32; NUM_BANDS],
     waveform: [f32; WAVEFORM_LEN],
     particles: [VizParticle; NUM_PARTICLES],
+    fluid: Option<FluidSim>,
+    reaction: Option<ReactionSim>,
+    spectrogram: Option<SpectrogramBuf>,
     bass: f32,
     mid: f32,
     treble: f32,
@@ -90,6 +97,10 @@ fn paint_visualizer_canvas(bounds: Bounds<Pixels>, snap: &VizRenderSnapshot, win
         VizMode::Plasma => paint_plasma(ox, oy, w, h, snap, window),
         VizMode::BlackHole => paint_black_hole(ox, oy, w, h, snap, window),
         VizMode::Fractal => paint_fractal(ox, oy, w, h, snap, window),
+        VizMode::Fluid => paint_fluid(ox, oy, w, h, snap, window),
+        VizMode::Reaction => paint_reaction(ox, oy, w, h, snap, window),
+        VizMode::Spectrogram => paint_spectrogram(ox, oy, w, h, snap, window),
+        VizMode::Analyzer => paint_analyzer(ox, oy, w, h, snap, window),
     }
 }
 
@@ -321,6 +332,21 @@ fn paint_radial(
             .corner_radii(px(2.5)),
         );
     }
+
+    // Onset burst sparks radiating around the radial ring (inspired by prototype/visuals/radial.js)
+    for p in snap.particles.iter().take(28) {
+        let px_c = ox + p.x * w;
+        let py_c = oy + p.y * h;
+        let pr = (1.6 + p.energy * 3.0 + snap.beat_pulse * 1.8).clamp(1.5, 6.0);
+        let col = slot_color(p.color_ix, theme);
+        window.paint_quad(
+            fill(
+                Bounds::new(point(px(px_c - pr), px(py_c - pr)), size(px(pr * 2.0), px(pr * 2.0))),
+                with_alpha(col, (0.28 + p.energy * 0.55).clamp(0.1, 0.88)),
+            )
+            .corner_radii(px(pr)),
+        );
+    }
 }
 
 fn paint_particles(
@@ -333,19 +359,51 @@ fn paint_particles(
 ) {
     let theme = &snap.theme;
 
-    // Connecting harmonic threads between nearby energetic particles
+    // 1. Glowing Curl-Noise Flow Field trails (inspired by prototype/visuals/particles.js)
+    for p in &snap.particles {
+        let color = slot_color(p.color_ix, theme);
+        let mut trail_pb = PathBuilder::stroke(px((1.4 + p.energy * 2.4).clamp(1.2, 4.2)));
+        let head_x = ox + p.x * w;
+        let head_y = oy + p.y * h;
+        trail_pb.move_to(point(px(head_x), px(head_y)));
+        let mut drew_seg = false;
+        let mut prev_x = head_x;
+        let mut prev_y = head_y;
+        for &(tx, ty) in p.trail.iter().take(TRAIL_LEN) {
+            let sx = ox + tx * w;
+            let sy = oy + ty * h;
+            let jump = ((sx - prev_x).powi(2) + (sy - prev_y).powi(2)).sqrt();
+            if jump > w * 0.18 {
+                break; // skip wrapped respawn jump
+            }
+            trail_pb.line_to(point(px(sx), px(sy)));
+            prev_x = sx;
+            prev_y = sy;
+            drew_seg = true;
+        }
+        if drew_seg {
+            if let Ok(path) = trail_pb.build() {
+                window.paint_path(
+                    path,
+                    with_alpha(color, (0.24 + p.energy * 0.52).clamp(0.12, 0.78)),
+                );
+            }
+        }
+    }
+
+    // 2. Subtle harmonic threads between nearby energetic particles
     for i in 0..NUM_PARTICLES {
         let a = snap.particles[i];
         let ax = ox + a.x * w;
         let ay = oy + a.y * h;
-        for j in (i + 1)..(i + 6).min(NUM_PARTICLES) {
+        for j in (i + 1)..(i + 5).min(NUM_PARTICLES) {
             let b = snap.particles[j];
             let bx = ox + b.x * w;
             let by = oy + b.y * h;
             let dist = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
-            if dist < 150.0 {
-                let alpha = (1.0 - dist / 150.0) * (0.14 + snap.mid * 0.25);
-                let mut line = PathBuilder::stroke(px(1.2));
+            if dist < 130.0 {
+                let alpha = (1.0 - dist / 130.0) * (0.12 + snap.mid * 0.22);
+                let mut line = PathBuilder::stroke(px(1.0));
                 line.move_to(point(px(ax), px(ay)));
                 line.line_to(point(px(bx), px(by)));
                 if let Ok(path) = line.build() {
@@ -355,14 +413,13 @@ fn paint_particles(
         }
     }
 
-    // Glowing particle orbs
+    // 3. Glowing particle heads
     for p in &snap.particles {
         let px_c = ox + p.x * w;
         let py_c = oy + p.y * h;
-        let r = p.size * (0.75 + p.energy * 1.45 + snap.beat_pulse * 0.35);
+        let r = p.size * (0.65 + p.energy * 1.25 + snap.beat_pulse * 0.30);
         let color = slot_color(p.color_ix, theme);
 
-        // Soft outer halo
         let halo_r = r * 2.2;
         window.paint_quad(
             fill(
@@ -370,19 +427,17 @@ fn paint_particles(
                     point(px(px_c - halo_r), px(py_c - halo_r)),
                     size(px(halo_r * 2.0), px(halo_r * 2.0)),
                 ),
-                with_alpha(color, 0.14 + p.energy * 0.12),
+                with_alpha(color, 0.14 + p.energy * 0.14),
             )
             .corner_radii(px(halo_r)),
         );
-
-        // Core orb
         window.paint_quad(
             fill(
                 Bounds::new(
                     point(px(px_c - r), px(py_c - r)),
                     size(px(r * 2.0), px(r * 2.0)),
                 ),
-                with_alpha(color, 0.85),
+                with_alpha(color, 0.90),
             )
             .corner_radii(px(r)),
         );
@@ -949,6 +1004,250 @@ fn paint_fractal(
     );
 }
 
+/// Stam Stable Fluids visualizer (`8 · Fluid`, inspired by prototype/visuals/fluid.js):
+/// renders the live 2D incompressible Navier-Stokes dye field as silky overlapping ink clouds.
+fn paint_fluid(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    snap: &VizRenderSnapshot,
+    window: &mut Window,
+) {
+    let Some(ref fluid) = snap.fluid else {
+        return;
+    };
+    let theme = &snap.theme;
+    let cell_w = w / FLUID_W as f32;
+    let cell_h = h / FLUID_H as f32;
+    let c0 = theme.accent_command;
+    let c1 = theme.accent_connected;
+    let c2 = theme.accent_info;
+
+    for y in 0..FLUID_H {
+        let cy = oy + (y as f32 + 0.5) * cell_h;
+        for x in 0..FLUID_W {
+            let i = y * FLUID_W + x;
+            let dr = fluid.dye_r[i];
+            let dg = fluid.dye_g[i];
+            let db = fluid.dye_b[i];
+            let density = (dr + dg + db) * 0.42;
+            if density < 0.03 {
+                continue;
+            }
+            let sum = (dr + dg + db).max(1e-4);
+            let wr = dr / sum;
+            let wg = dg / sum;
+            let wb = db / sum;
+            let col = Rgba {
+                r: (c0.r * wr + c1.r * wg + c2.r * wb).clamp(0.0, 1.0),
+                g: (c0.g * wr + c1.g * wg + c2.g * wb).clamp(0.0, 1.0),
+                b: (c0.b * wr + c1.b * wg + c2.b * wb).clamp(0.0, 1.0),
+                a: (density * 0.58).clamp(0.03, 0.78),
+            };
+            let cx = ox + (x as f32 + 0.5) * cell_w;
+            // Overlapping soft circular blobs blend smoothly with zero blocky edges!
+            let rx = cell_w * (0.95 + density.min(1.0) * 0.45);
+            let ry = cell_h * (0.95 + density.min(1.0) * 0.45);
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(cx - rx), px(cy - ry)), size(px(rx * 2.0), px(ry * 2.0))),
+                    col,
+                )
+                .corner_radii(px(rx.min(ry))),
+            );
+        }
+    }
+}
+
+/// Gray-Scott Reaction-Diffusion visualizer (`9 · Reaction`, inspired by prototype/visuals/reaction.js):
+/// renders live chemical concentration `V` as organic glowing Turing corals & labyrinths.
+fn paint_reaction(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    snap: &VizRenderSnapshot,
+    window: &mut Window,
+) {
+    let Some(ref react) = snap.reaction else {
+        return;
+    };
+    let theme = &snap.theme;
+    let pad_x = (w * 0.03).clamp(12.0, 36.0);
+    let pad_y = (h * 0.04).clamp(12.0, 36.0);
+    let cell_w = (w - pad_x * 2.0) / REACT_W as f32;
+    let cell_h = (h - pad_y * 2.0) / REACT_H as f32;
+
+    for y in 0..REACT_H {
+        let cy = oy + pad_y + (y as f32 + 0.5) * cell_h;
+        for x in 0..REACT_W {
+            let v = react.v[y * REACT_W + x];
+            if v < 0.08 {
+                continue;
+            }
+            let t = ((v - 0.08) / 0.55).clamp(0.0, 1.0);
+            let color = if t > 0.78 {
+                theme.text_bright
+            } else if t > 0.52 {
+                theme.accent_secondary
+            } else if t > 0.28 {
+                theme.accent_connected
+            } else {
+                theme.accent_info
+            };
+            let cx = ox + pad_x + (x as f32 + 0.5) * cell_w;
+            let rad_x = cell_w * (0.38 + t * 0.46);
+            let rad_y = cell_h * (0.38 + t * 0.46);
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(cx - rad_x), px(cy - rad_y)),
+                        size(px(rad_x * 2.0), px(rad_y * 2.0)),
+                    ),
+                    with_alpha(color, (0.18 + t * 0.78).clamp(0.12, 0.96)),
+                )
+                .corner_radii(px(rad_x.min(rad_y))),
+            );
+        }
+    }
+}
+
+/// Scrolling Time × Frequency Spectrogram Waterfall (`0 · Spectrogram`, inspired by prototype/visuals/spectrogram.js).
+fn paint_spectrogram(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    snap: &VizRenderSnapshot,
+    window: &mut Window,
+) {
+    let Some(ref spec) = snap.spectrogram else {
+        return;
+    };
+    let theme = &snap.theme;
+    let pad_x = (w * 0.04).clamp(16.0, 48.0);
+    let pad_y = (h * 0.09).clamp(24.0, 72.0);
+    let usable_w = (w - pad_x * 2.0).max(120.0);
+    let usable_h = (h - pad_y * 2.0).max(120.0);
+    let col_w = usable_w / SPEC_COLS as f32;
+    let row_h = usable_h / SPEC_ROWS as f32;
+
+    // Subtle frame border
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(ox + pad_x), px(oy + pad_y)),
+            size(px(usable_w), px(usable_h)),
+        ),
+        with_alpha(theme.surface_chrome, 0.55),
+    ));
+
+    for c in 0..SPEC_COLS {
+        let col = spec.column(c);
+        let x = ox + pad_x + c as f32 * col_w;
+        for r in 0..SPEC_ROWS {
+            let val = col[r];
+            if val < 0.04 {
+                continue;
+            }
+            // Low frequencies at bottom, high frequencies at top
+            let y = oy + pad_y + (SPEC_ROWS - 1 - r) as f32 * row_h;
+            let color = if val > 0.82 {
+                theme.text_bright
+            } else if val > 0.62 {
+                theme.accent_command
+            } else if val > 0.40 {
+                theme.accent_secondary
+            } else if val > 0.20 {
+                theme.accent_connected
+            } else {
+                theme.accent_info
+            };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(x), px(y)),
+                    size(px(col_w + 0.6), px(row_h + 0.6)),
+                ),
+                with_alpha(color, (0.14 + val * 0.84).clamp(0.10, 0.98)),
+            ));
+        }
+    }
+
+    // Subtle horizontal octave guide lines
+    for step in 1..4 {
+        let gy = oy + pad_y + usable_h * (step as f32 / 4.0);
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + pad_x), px(gy)), size(px(usable_w), px(1.0))),
+            with_alpha(theme.border_strong, 0.35),
+        ));
+    }
+}
+
+/// Technical Spectrum Analyzer (`- · Analyzer`, inspired by prototype/visuals/analyzer.js):
+/// compares raw un-AGC'd dB bars + peak-hold against the smoothed post-AGC visual curve.
+fn paint_analyzer(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    snap: &VizRenderSnapshot,
+    window: &mut Window,
+) {
+    let theme = &snap.theme;
+    let pad_x = (w * 0.06).clamp(24.0, 88.0);
+    let pad_top = (h * 0.14).clamp(40.0, 96.0);
+    let pad_bot = (h * 0.19).clamp(64.0, 140.0);
+    let usable_w = (w - pad_x * 2.0).max(120.0);
+    let usable_h = (h - pad_top - pad_bot).max(100.0);
+    let base_y = oy + pad_top + usable_h;
+
+    // 1. Horizontal dB reference grid (-72 dB to 0 dB in 6 steps)
+    for g in 0..=6 {
+        let gy = oy + pad_top + usable_h * (g as f32 / 6.0);
+        window.paint_quad(fill(
+            Bounds::new(point(px(ox + pad_x), px(gy)), size(px(usable_w), px(1.0))),
+            with_alpha(theme.border_strong, if g == 6 { 0.75 } else { 0.30 }),
+        ));
+    }
+
+    // 2. Raw un-AGC'd dB bars + crisp peak-hold ticks
+    let step = usable_w / NUM_BANDS as f32;
+    let bar_w = (step * 0.68).clamp(3.0, 20.0);
+    let bar_off = (step - bar_w) * 0.5;
+    for i in 0..NUM_BANDS {
+        let raw_v = snap.raw_db_bars[i].clamp(0.0, 1.0);
+        let agc_peak = snap.peaks[i].clamp(0.0, 1.0);
+        let bx = ox + pad_x + i as f32 * step + bar_off;
+        let bh = (raw_v * usable_h).max(2.0);
+        window.paint_quad(fill(
+            Bounds::new(point(px(bx), px(base_y - bh)), size(px(bar_w), px(bh))),
+            with_alpha(theme.accent_info, 0.58),
+        ));
+
+        // Peak-hold marker (post-AGC peak)
+        let py = base_y - (agc_peak * usable_h).max(2.0) - 3.0;
+        window.paint_quad(fill(
+            Bounds::new(point(px(bx), px(py)), size(px(bar_w), px(2.5))),
+            with_alpha(theme.accent_command, 0.90),
+        ));
+    }
+
+    // 3. Post-AGC visual mapping comparison curve (what the visualizers see!)
+    let mut curve = PathBuilder::stroke(px(2.6));
+    for i in 0..NUM_BANDS {
+        let cx = ox + pad_x + (i as f32 + 0.5) * step;
+        let cy = base_y - snap.bars[i].clamp(0.0, 1.0) * usable_h;
+        if i == 0 {
+            curve.move_to(point(px(cx), px(cy)));
+        } else {
+            curve.line_to(point(px(cx), px(cy)));
+        }
+    }
+    if let Ok(path) = curve.build() {
+        window.paint_path(path, with_alpha(theme.accent_primary, 0.95));
+    }
+}
+
 impl SpotiflowApp {
     /// Fullscreen Now Playing + Real-Time Audio Visualizer Overlay (`Spotiflow — 11 Visualizer Overlay`, `50:1010`).
     /// The visualization fills 100% of the window; all HUD chrome (top bar, floating dock,
@@ -968,8 +1267,24 @@ impl SpotiflowApp {
             mode: viz.mode,
             bars: viz.bars,
             peaks: viz.peaks,
+            raw_db_bars: viz.raw_db_bars,
             waveform: viz.waveform,
             particles: viz.particles,
+            fluid: if viz.mode == VizMode::Fluid {
+                Some(viz.fluid.clone())
+            } else {
+                None
+            },
+            reaction: if viz.mode == VizMode::Reaction {
+                Some(viz.reaction.clone())
+            } else {
+                None
+            },
+            spectrogram: if viz.mode == VizMode::Spectrogram {
+                Some(viz.spectrogram.clone())
+            } else {
+                None
+            },
             bass: viz.bass,
             mid: viz.mid,
             treble: viz.treble,
@@ -1063,12 +1378,12 @@ impl SpotiflowApp {
             let active = viz.mode == mode;
             div()
                 .id(("viz-mode-pill", ix))
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(with_alpha(theme.accent_primary, 0.16))
@@ -1086,17 +1401,17 @@ impl SpotiflowApp {
                     div()
                         .font_family(MONO_FONT)
                         .font_weight(FontWeight::BOLD)
-                        .text_size(px(11.0))
+                        .text_size(px(10.0))
                         .text_color(if active {
                             theme.accent_primary
                         } else {
                             theme.text_muted
                         })
-                        .child(format!("{}", ix + 1)),
+                        .child(mode.key_hint()),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -1107,7 +1422,7 @@ impl SpotiflowApp {
                         } else {
                             theme.text_secondary
                         })
-                        .child(mode.label()),
+                        .child(mode.short_label()),
                 )
         });
 
@@ -1274,7 +1589,7 @@ impl SpotiflowApp {
                         .right_0()
                         .flex()
                         .flex_col()
-                        .when(viz.mode == VizMode::Spectrum, |d| {
+                        .when(viz.mode == VizMode::Spectrum || viz.mode == VizMode::Analyzer, |d| {
                             d.child(
                                 div()
                                     .w_full()
@@ -1647,7 +1962,7 @@ impl SpotiflowApp {
                                             .font_family(MONO_FONT)
                                             .text_size(px(11.0))
                                             .text_color(theme.chrome_subtle)
-                                            .child("1-7 Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
+                                            .child("1-9,0,A Mode · ←/→ Cycle · Space Play/Pause · m Mute · v / Esc Close"),
                                     ),
                             )
                         }),

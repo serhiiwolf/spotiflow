@@ -1,3 +1,4 @@
+use crate::viz_sims::{FluidSim, ReactionSim, SpectrogramBuf};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -6,7 +7,8 @@ pub const SAMPLE_RATE: f32 = 44_100.0;
 pub const FFT_SIZE: usize = 1024;
 pub const NUM_BANDS: usize = 48;
 pub const WAVEFORM_LEN: usize = 64;
-pub const NUM_PARTICLES: usize = 56;
+pub const NUM_PARTICLES: usize = 84;
+pub const TRAIL_LEN: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizMode {
@@ -17,10 +19,14 @@ pub enum VizMode {
     Plasma,
     BlackHole,
     Fractal,
+    Fluid,
+    Reaction,
+    Spectrogram,
+    Analyzer,
 }
 
 impl VizMode {
-    pub const ALL: [VizMode; 7] = [
+    pub const ALL: [VizMode; 11] = [
         VizMode::Spectrum,
         VizMode::Waveform,
         VizMode::Radial,
@@ -28,6 +34,10 @@ impl VizMode {
         VizMode::Plasma,
         VizMode::BlackHole,
         VizMode::Fractal,
+        VizMode::Fluid,
+        VizMode::Reaction,
+        VizMode::Spectrogram,
+        VizMode::Analyzer,
     ];
 
     pub fn index(self) -> usize {
@@ -39,6 +49,10 @@ impl VizMode {
             VizMode::Plasma => 4,
             VizMode::BlackHole => 5,
             VizMode::Fractal => 6,
+            VizMode::Fluid => 7,
+            VizMode::Reaction => 8,
+            VizMode::Spectrogram => 9,
+            VizMode::Analyzer => 10,
         }
     }
 
@@ -54,15 +68,51 @@ impl VizMode {
         Self::from_index((self.index() + Self::ALL.len() - 1) % Self::ALL.len())
     }
 
+    pub fn key_hint(self) -> &'static str {
+        match self {
+            VizMode::Spectrum => "1",
+            VizMode::Waveform => "2",
+            VizMode::Radial => "3",
+            VizMode::Particles => "4",
+            VizMode::Plasma => "5",
+            VizMode::BlackHole => "6",
+            VizMode::Fractal => "7",
+            VizMode::Fluid => "8",
+            VizMode::Reaction => "9",
+            VizMode::Spectrogram => "0",
+            VizMode::Analyzer => "A",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             VizMode::Spectrum => "Spectrum",
             VizMode::Waveform => "Waveform",
             VizMode::Radial => "Radial",
-            VizMode::Particles => "Particles",
+            VizMode::Particles => "Flow",
             VizMode::Plasma => "Plasma",
             VizMode::BlackHole => "Black Hole",
             VizMode::Fractal => "Fractal",
+            VizMode::Fluid => "Fluid",
+            VizMode::Reaction => "Reaction",
+            VizMode::Spectrogram => "Spectrogram",
+            VizMode::Analyzer => "Analyzer",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            VizMode::Spectrum => "Spec",
+            VizMode::Waveform => "Wave",
+            VizMode::Radial => "Radial",
+            VizMode::Particles => "Flow",
+            VizMode::Plasma => "Plasma",
+            VizMode::BlackHole => "Hole",
+            VizMode::Fractal => "Fractal",
+            VizMode::Fluid => "Fluid",
+            VizMode::Reaction => "React",
+            VizMode::Spectrogram => "Gram",
+            VizMode::Analyzer => "dB",
         }
     }
 }
@@ -137,28 +187,34 @@ impl Default for AudioVizTap {
 
 #[derive(Debug, Clone, Copy)]
 pub struct VizParticle {
-    pub x: f32,      // normalized 0.0..1.0
-    pub y: f32,      // normalized 0.0..1.0
-    pub vx: f32,     // normalized units/sec
-    pub vy: f32,     // normalized units/sec
-    pub size: f32,   // base radius px
-    pub color_ix: u8, // 0..3 theme accent slot
-    pub energy: f32, // 0.0..1.0
+    pub x: f32,                       // normalized 0.0..1.0
+    pub y: f32,                       // normalized 0.0..1.0
+    pub vx: f32,                      // normalized units/sec
+    pub vy: f32,                      // normalized units/sec
+    pub size: f32,                    // base radius px
+    pub color_ix: u8,                 // 0..3 theme accent slot
+    pub energy: f32,                  // 0.0..1.0
+    pub trail: [(f32, f32); TRAIL_LEN], // recent positions for glowing flow-field trails
 }
 
 pub struct VizState {
     pub mode: VizMode,
     pub bars: [f32; NUM_BANDS],
     pub peaks: [f32; NUM_BANDS],
+    pub raw_db_bars: [f32; NUM_BANDS],
     pub waveform: [f32; WAVEFORM_LEN],
     pub bass: f32,
     pub mid: f32,
     pub treble: f32,
+    pub centroid: f32,
     pub rms: f32,
     pub beat_pulse: f32,
     pub estimated_bpm: u16,
     pub phase: f32,
     pub particles: [VizParticle; NUM_PARTICLES],
+    pub fluid: FluidSim,
+    pub reaction: ReactionSim,
+    pub spectrogram: SpectrogramBuf,
     // Internal DSP state
     agc_gain: f32,
     prev_bass: f32,
@@ -203,9 +259,10 @@ impl VizState {
             y: 0.5,
             vx: 0.0,
             vy: 0.0,
-            size: 6.0,
+            size: 5.0,
             color_ix: 0,
             energy: 0.4,
+            trail: [(0.5, 0.5); TRAIL_LEN],
         }; NUM_PARTICLES];
         for (i, p) in particles.iter_mut().enumerate() {
             let a = (i as f32 / NUM_PARTICLES as f32) * 2.0 * PI;
@@ -214,24 +271,30 @@ impl VizState {
             p.y = 0.5 + a.sin() * r * 0.72;
             p.vx = a.cos() * (0.04 + (i % 5) as f32 * 0.014);
             p.vy = a.sin() * (0.04 + (i % 7) as f32 * 0.011);
-            p.size = 4.0 + (i % 6) as f32 * 2.2;
+            p.size = 3.2 + (i % 5) as f32 * 1.6;
             p.color_ix = (i % 4) as u8;
             p.energy = 0.35;
+            p.trail = [(p.x, p.y); TRAIL_LEN];
         }
 
         Self {
             mode: VizMode::Spectrum,
             bars: [0.0; NUM_BANDS],
             peaks: [0.0; NUM_BANDS],
+            raw_db_bars: [0.0; NUM_BANDS],
             waveform: [0.0; WAVEFORM_LEN],
             bass: 0.0,
             mid: 0.0,
             treble: 0.0,
+            centroid: 0.35,
             rms: 0.0,
             beat_pulse: 0.0,
             estimated_bpm: 0,
             phase: 0.0,
             particles,
+            fluid: FluidSim::new(),
+            reaction: ReactionSim::new(),
+            spectrogram: SpectrogramBuf::new(),
             agc_gain: 3.5,
             prev_bass: 0.0,
             elapsed_sec: 0.0,
@@ -273,6 +336,10 @@ impl VizState {
                 if self.bars[i] < 0.002 {
                     self.bars[i] = 0.0;
                 }
+                self.raw_db_bars[i] *= decay;
+                if self.raw_db_bars[i] < 0.002 {
+                    self.raw_db_bars[i] = 0.0;
+                }
                 self.peaks[i] = (self.peaks[i] * peak_decay).max(self.bars[i]);
                 if self.peaks[i] < 0.002 {
                     self.peaks[i] = 0.0;
@@ -289,7 +356,7 @@ impl VizState {
             if self.stale_frames > 90 {
                 self.estimated_bpm = 0;
             }
-            self.step_particles(dt, false);
+            self.step_active_sim(dt, false);
             return;
         }
 
@@ -341,6 +408,8 @@ impl VizState {
         let mut bass_acc = 0.0_f32;
         let mut mid_acc = 0.0_f32;
         let mut treble_acc = 0.0_f32;
+        let mut centroid_num = 0.0_f32;
+        let mut centroid_den = 1e-5_f32;
 
         for b in 0..NUM_BANDS {
             let (lo, hi) = self.band_ranges[b];
@@ -356,6 +425,12 @@ impl VizState {
                 }
                 sum_mag += mag;
             }
+            // Raw un-AGC'd dB bar (-78..0 dB mapped to 0..1) for diagnostic Spectrum Analyzer
+            let raw_mag = (max_mag / gain.max(0.5)).max(1e-6);
+            let db = 20.0 * raw_mag.log10(); // typically -90..0 dBFS
+            let raw_norm = ((db + 78.0) / 72.0).clamp(0.0, 1.0);
+            self.raw_db_bars[b] = self.raw_db_bars[b] * 0.45 + raw_norm * 0.55;
+
             // Blend peak & mean + gentle high-frequency tilt so treble stays lively
             let avg_mag = sum_mag / count;
             let tilt = 1.0 + (b as f32 / NUM_BANDS as f32).powf(1.25) * 2.8;
@@ -367,6 +442,9 @@ impl VizState {
             let alpha = if val > prev { attack } else { release };
             let next = prev + (val - prev) * alpha;
             self.bars[b] = next;
+
+            centroid_num += next * (b as f32 / (NUM_BANDS - 1) as f32);
+            centroid_den += next;
 
             if next >= self.peaks[b] {
                 self.peaks[b] = next;
@@ -386,6 +464,8 @@ impl VizState {
         self.bass = (bass_acc / 10.0).clamp(0.0, 1.0);
         self.mid = (mid_acc / 18.0).clamp(0.0, 1.0);
         self.treble = (treble_acc / 20.0).clamp(0.0, 1.0);
+        let target_centroid = (centroid_num / centroid_den).clamp(0.0, 1.0);
+        self.centroid = self.centroid * 0.85 + target_centroid * 0.15;
 
         // Kick/bass onset detection + BPM estimator (70..200 BPM)
         let bass_flux = (self.bass - self.prev_bass).max(0.0);
@@ -419,33 +499,79 @@ impl VizState {
             self.beat_pulse *= (-dt * 7.5).exp();
         }
 
-        self.step_particles(dt, onset_fired);
+        self.step_active_sim(dt, onset_fired);
+    }
+
+    /// Runs only the simulation belonging to the currently active mode (0% CPU waste on inactive sims).
+    fn step_active_sim(&mut self, dt: f32, onset_fired: bool) {
+        match self.mode {
+            VizMode::Particles | VizMode::Radial => self.step_particles(dt, onset_fired),
+            VizMode::Fluid => self.fluid.step(
+                &self.bars,
+                self.bass,
+                self.mid,
+                self.centroid,
+                onset_fired,
+                self.phase,
+                dt,
+            ),
+            VizMode::Reaction => {
+                self.reaction
+                    .step(&self.bars, self.bass, self.treble, onset_fired, self.phase);
+            }
+            VizMode::Spectrogram => {
+                self.spectrogram.push_from_bars(&self.bars);
+            }
+            _ => {}
+        }
     }
 
     fn step_particles(&mut self, dt: f32, onset_fired: bool) {
-        let boost = 1.0 + self.bass * 3.4 + self.beat_pulse * 1.8;
+        // 2D divergence-free curl-noise flow field (inspired by prototype/visuals/particles.js)
+        let freq_scale = 4.2 + self.treble * 5.0;
+        let turb = 0.08 + self.bass * 0.24 + self.beat_pulse * 0.14;
+        let t = self.phase * 0.55;
+
         for (i, p) in self.particles.iter_mut().enumerate() {
             let band = self.bars[(i * NUM_BANDS) / NUM_PARTICLES];
-            let swirl = (self.phase * 0.8 + i as f32 * 0.37).sin() * 0.06 * (0.2 + self.mid);
-            p.x += (p.vx * boost + swirl) * dt;
-            p.y += (p.vy * boost - swirl * 0.6) * dt;
-            p.energy = (p.energy * 0.82 + (band * 0.8 + self.beat_pulse * 0.35) * 0.18).clamp(0.12, 1.0);
+            // Shift trail history
+            for k in (1..TRAIL_LEN).rev() {
+                p.trail[k] = p.trail[k - 1];
+            }
+            p.trail[0] = (p.x, p.y);
 
-            if onset_fired && i % 4 == 0 {
+            // Analytic 2D stream-function curl: vx = d(psi)/dy, vy = -d(psi)/dx
+            let sx = p.x * freq_scale + t;
+            let sy = p.y * freq_scale - t * 0.7;
+            let curl_x = (sy.cos() * sx.sin() + (sy * 1.7 + t).cos() * 0.5) * turb;
+            let curl_y = -(sx.cos() * sy.sin() + (sx * 1.5 - t).sin() * 0.5) * turb;
+
+            p.vx = p.vx * 0.88 + curl_x * 0.24;
+            p.vy = p.vy * 0.88 + curl_y * 0.24;
+
+            // Radial kick burst on beat onset
+            if onset_fired && i % 3 == 0 {
                 let dx = p.x - 0.5;
                 let dy = p.y - 0.5;
-                let len = (dx * dx + dy * dy).sqrt().max(0.05);
-                p.vx = (p.vx * 0.7) + (dx / len) * 0.16;
-                p.vy = (p.vy * 0.7) + (dy / len) * 0.14;
+                let len = (dx * dx + dy * dy).sqrt().max(0.04);
+                p.vx += (dx / len) * (0.14 + self.bass * 0.18);
+                p.vy += (dy / len) * (0.12 + self.bass * 0.16);
             }
 
-            // Soft wrap back toward center when leaving bounds
-            if p.x < 0.04 || p.x > 0.96 || p.y < 0.06 || p.y > 0.94 {
-                let a = self.phase * 1.3 + i as f32 * 1.618;
-                p.x = 0.5 + a.cos() * 0.06;
-                p.y = 0.5 + a.sin() * 0.05;
-                p.vx = a.cos() * (0.06 + (i % 5) as f32 * 0.018);
-                p.vy = a.sin() * (0.06 + (i % 7) as f32 * 0.015);
+            p.x += p.vx * dt * (1.2 + band * 1.6);
+            p.y += p.vy * dt * (1.2 + band * 1.6);
+            p.energy =
+                (p.energy * 0.80 + (band * 0.85 + self.beat_pulse * 0.35) * 0.20).clamp(0.14, 1.0);
+
+            // Soft respawn near center when leaving screen bounds
+            if p.x < 0.02 || p.x > 0.98 || p.y < 0.03 || p.y > 0.97 {
+                let a = self.phase * 1.37 + i as f32 * 1.618;
+                let r = 0.05 + (i % 9) as f32 * 0.015;
+                p.x = 0.5 + a.cos() * r;
+                p.y = 0.5 + a.sin() * r * 0.78;
+                p.vx = a.cos() * 0.08;
+                p.vy = a.sin() * 0.07;
+                p.trail = [(p.x, p.y); TRAIL_LEN];
             }
         }
     }
