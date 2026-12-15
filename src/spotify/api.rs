@@ -385,8 +385,14 @@ impl SpotifyWebApi {
                 let path = format!(
                     "/search?q={encoded_artist}&type=artist&limit=10&offset={offset}"
                 );
-                let Ok(resp) = self.get_json::<SearchResponse>(&path).await else {
-                    break;
+                let resp: SearchResponse = match self.get_json(&path).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if offset == 0 {
+                            return Err(e);
+                        }
+                        break;
+                    }
                 };
                 let Some(art_page) = resp.artists else {
                     break;
@@ -402,12 +408,14 @@ impl SpotifyWebApi {
                     break;
                 }
             }
-            let tracks = self.search_artist_tracks(&artist_q).await.unwrap_or_default();
-            return Ok(SearchOutput { tracks, artists });
+            return Ok(SearchOutput {
+                tracks: Vec::new(),
+                artists,
+            });
         }
 
-        // Standard search: fetch up to 5 artists + existing multi-page tracks
-        if !encoded_artist.is_empty() {
+        // Standard All-mode search: fetch up to 5 artists + existing multi-page tracks
+        if parsed.fetch_artists && !encoded_artist.is_empty() {
             let art_path = format!("/search?q={encoded_artist}&type=artist&limit=5");
             if let Ok(resp) = self.get_json::<SearchResponse>(&art_path).await {
                 if let Some(art_page) = resp.artists {
@@ -621,10 +629,15 @@ impl SpotifyWebApi {
     }
 }
 
+pub fn is_artist_only_query(raw: &str) -> bool {
+    parse_search_modifiers(raw).artist_mode
+}
+
 struct ParsedSearch {
     spotify_query: String,
     playlist_mode: bool,
     artist_mode: bool,
+    fetch_artists: bool,
     artist_query: String,
 }
 
@@ -661,6 +674,7 @@ fn parse_search_modifiers(raw: &str) -> ParsedSearch {
         && track_part.is_empty()
         && album_part.is_empty()
         && free_part.is_empty();
+    let fetch_artists = !playlist_mode && track_part.is_empty() && album_part.is_empty();
     let artist_query = if !artist_part.is_empty() {
         artist_part.join(" ")
     } else {
@@ -689,6 +703,7 @@ fn parse_search_modifiers(raw: &str) -> ParsedSearch {
         },
         playlist_mode,
         artist_mode: artist_only,
+        fetch_artists,
         artist_query,
     }
 }
@@ -1070,5 +1085,15 @@ mod tests {
 
         let m2 = parse_search_modifiers("-a \"Daft Punk\" -s Veridis");
         assert!(!m2.artist_mode);
+        assert!(!m2.fetch_artists);
+
+        assert!(is_artist_only_query("-a M83"));
+        assert!(!is_artist_only_query("k-pop"));
+        assert!(!is_artist_only_query("post-punk"));
+        assert!(!is_artist_only_query("-s Midnight"));
+        assert!(!is_artist_only_query("-b Fantasy"));
+        assert!(parse_search_modifiers("M83").fetch_artists);
+        assert!(!parse_search_modifiers("-s Midnight").fetch_artists);
+        assert!(!parse_search_modifiers("-b Fantasy").fetch_artists);
     }
 }

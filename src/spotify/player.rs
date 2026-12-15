@@ -751,7 +751,11 @@ pub(crate) fn dedup_and_sort_artist_albums(albums: Vec<ArtistAlbum>) -> Vec<Arti
             out.push(al);
         }
     }
-    out.sort_by(|a, b| b.release_year.cmp(&a.release_year));
+    out.sort_by(|a, b| {
+        let ya = a.release_year.parse::<u32>().unwrap_or(0);
+        let yb = b.release_year.parse::<u32>().unwrap_or(0);
+        yb.cmp(&ya)
+    });
     out
 }
 
@@ -1429,10 +1433,19 @@ mod tests {
                 album_type: "ALBUM".to_string(),
                 cover_url: None,
             },
+            ArtistAlbum {
+                id: "4".to_string(),
+                uri: "spotify:album:4".to_string(),
+                name: "Unknown Year Demo".to_string(),
+                release_year: "—".to_string(),
+                album_type: "SINGLE".to_string(),
+                cover_url: None,
+            },
         ];
         let out = dedup_and_sort_artist_albums(albums);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 3);
         assert_eq!(out[0].name, "Reborn");
         assert_eq!(out[1].name, "OutRun");
+        assert_eq!(out[2].name, "Unknown Year Demo");
     }
 }

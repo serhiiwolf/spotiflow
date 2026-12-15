@@ -1690,10 +1690,8 @@ impl SpotiflowApp {
         } else {
             "Search Spotify".to_string()
         };
-        let is_artist_only_filter = self.search_query.contains("-a")
-            && !self.search_query.contains("-s")
-            && !self.search_query.contains("-p")
-            && !self.search_query.contains("-b");
+        let is_artist_only_filter =
+            crate::spotify::api::is_artist_only_query(&self.search_query);
         let artists = self.search_artists.clone();
 
         let render_artist_card = |idx: usize, artist: ArtistSummary, compact: bool, cx: &mut Context<Self>| {
@@ -2098,7 +2096,10 @@ impl SpotiflowApp {
         };
 
         div()
-            .id("artist-screen-scroll")
+            .id(SharedString::from(format!(
+                "artist-screen-scroll-{}",
+                artist.id
+            )))
             .flex()
             .flex_col()
             .flex_1()
@@ -2366,9 +2367,24 @@ impl SpotiflowApp {
                                                 theme.text_primary
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.bridge.send(UiCommand::MuteArtist {
-                                                    artist_name: mute_artist_name.clone(),
-                                                });
+                                                if is_muted {
+                                                    if this.can_undo_feedback {
+                                                        this.bridge
+                                                            .send(UiCommand::UndoLastFeedback);
+                                                    } else {
+                                                        this.status_banner = Some((
+                                                            format!(
+                                                                "'{}' is muted (manage in Settings).",
+                                                                mute_artist_name
+                                                            ),
+                                                            false,
+                                                        ));
+                                                    }
+                                                } else {
+                                                    this.bridge.send(UiCommand::MuteArtist {
+                                                        artist_name: mute_artist_name.clone(),
+                                                    });
+                                                }
                                                 cx.notify();
                                             }))
                                             .child(if is_muted {
@@ -2553,6 +2569,7 @@ impl SpotiflowApp {
                                         div()
                                             .id(SharedString::from(format!("artist-like-{ix}")))
                                             .w(px(28.0))
+                                            .cursor_pointer()
                                             .text_center()
                                             .text_size(px(14.0))
                                             .text_color(if is_liked {
@@ -2562,10 +2579,7 @@ impl SpotiflowApp {
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.bridge.send(UiCommand::ToggleLikeTrack {
-                                                    uri: like_uri.clone(),
-                                                    save: !is_liked,
-                                                });
+                                                this.toggle_like_uri(&like_uri, cx);
                                             }))
                                             .child(if is_liked { "♥" } else { "♡" }),
                                     )
