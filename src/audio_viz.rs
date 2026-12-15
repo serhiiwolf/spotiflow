@@ -1,4 +1,4 @@
-use crate::viz_sims::{FluidSim, ReactionSim};
+use crate::viz_sims::{FluidSim, ReactionSim, VizQuality};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -119,16 +119,206 @@ struct RingBuffer {
     last_write_at: Option<Instant>,
 }
 
+/// Ultra-lightweight passive PCM profiler that runs at ~25 Hz (decimated by PCM sample count)
+/// during playback even when the Visualizer is closed, capturing real sample-clock BPM &
+/// energy/bass/mid/treble features for Spotiflow's local recommendation engine (<0.1% CPU).
+struct PassiveProfiler {
+    lp_bass: f32,
+    lp_mid: f32,
+    prev_bass_rms: f32,
+    prev_energy: f32,
+    avg_bass: f32,
+    avg_energy: f32,
+    total_frames: u64,
+    last_onset_frame: u64,
+    has_onset: bool,
+    bpm_intervals: [f32; 16],
+    bpm_cursor: usize,
+    bpm_count: usize,
+    energy_sum: f64,
+    bass_sum: f64,
+    mid_sum: f64,
+    treble_sum: f64,
+    sample_count: u32,
+}
+
+impl PassiveProfiler {
+    fn new() -> Self {
+        Self {
+            lp_bass: 0.0,
+            lp_mid: 0.0,
+            prev_bass_rms: 0.0,
+            prev_energy: 0.0,
+            avg_bass: 0.0,
+            avg_energy: 0.0,
+            total_frames: 0,
+            last_onset_frame: 0,
+            has_onset: false,
+            bpm_intervals: [0.0; 16],
+            bpm_cursor: 0,
+            bpm_count: 0,
+            energy_sum: 0.0,
+            bass_sum: 0.0,
+            mid_sum: 0.0,
+            treble_sum: 0.0,
+            sample_count: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.lp_bass = 0.0;
+        self.lp_mid = 0.0;
+        self.prev_bass_rms = 0.0;
+        self.prev_energy = 0.0;
+        self.avg_bass = 0.0;
+        self.avg_energy = 0.0;
+        self.total_frames = 0;
+        self.last_onset_frame = 0;
+        self.has_onset = false;
+        self.bpm_cursor = 0;
+        self.bpm_count = 0;
+        self.energy_sum = 0.0;
+        self.bass_sum = 0.0;
+        self.mid_sum = 0.0;
+        self.treble_sum = 0.0;
+        self.sample_count = 0;
+    }
+
+    fn ingest_window(&mut self, interleaved: &[f64], elapsed_frames: u32) {
+        self.total_frames = self.total_frames.saturating_add(elapsed_frames as u64);
+
+        // 1-pole filters at 44.1 kHz: ~220 Hz lowpass for bass, ~2400 Hz lowpass for mid
+        const ALPHA_BASS: f32 = 0.030;
+        const ALPHA_MID: f32 = 0.255;
+
+        let mut e_sq = 0.0_f32;
+        let mut b_sq = 0.0_f32;
+        let mut m_sq = 0.0_f32;
+        let mut t_sq = 0.0_f32;
+        let mut n = 0_u32;
+
+        for frame in interleaved.chunks_exact(2).take(256) {
+            let x = ((frame[0] + frame[1]) * 0.5) as f32;
+            self.lp_bass += ALPHA_BASS * (x - self.lp_bass);
+            self.lp_mid += ALPHA_MID * (x - self.lp_mid);
+            let bass = self.lp_bass;
+            let mid = self.lp_mid - self.lp_bass;
+            let treble = x - self.lp_mid;
+
+            e_sq += x * x;
+            b_sq += bass * bass;
+            m_sq += mid * mid;
+            t_sq += treble * treble;
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        let inv = 1.0 / n as f32;
+        let rms = (e_sq * inv).sqrt();
+        if rms < 0.0005 {
+            // Skip pure silence / fade-in frames (low threshold supports quiet playback volume)
+            return;
+        }
+        // Normalize perceptual loudness (~0.0..1.0)
+        let energy = (rms * 3.4).clamp(0.0, 1.0);
+        let bass = ((b_sq * inv).sqrt() * 4.2).clamp(0.0, 1.0);
+        let mid = ((m_sq * inv).sqrt() * 4.2).clamp(0.0, 1.0);
+        let treble = ((t_sq * inv).sqrt() * 5.2).clamp(0.0, 1.0);
+
+        if self.sample_count == 0 {
+            self.avg_bass = bass;
+            self.avg_energy = energy;
+        } else {
+            self.avg_bass = self.avg_bass * 0.90 + bass * 0.10;
+            self.avg_energy = self.avg_energy * 0.90 + energy * 0.10;
+        }
+
+        let flux_bass = (bass - self.prev_bass_rms).max(0.0);
+        let flux_energy = (energy - self.prev_energy).max(0.0);
+        self.prev_bass_rms = bass;
+        self.prev_energy = energy;
+
+        // Measure inter-onset interval strictly in PCM sample-clock seconds (immune to RodioSink burstiness!)
+        let since_last = if self.has_onset {
+            (self.total_frames.saturating_sub(self.last_onset_frame)) as f32 / SAMPLE_RATE
+        } else {
+            10.0
+        };
+        // Scale-relative onset thresholds so beat detection works accurately even at low volume
+        let is_onset = (flux_bass > self.avg_bass * 0.12
+            && bass > self.avg_bass * 1.18
+            && bass > 0.004)
+            || (flux_energy > self.avg_energy * 0.14
+                && energy > self.avg_energy * 1.20
+                && energy > 0.005);
+        if is_onset && since_last > 0.24 {
+            if self.has_onset && since_last < 1.35 {
+                self.bpm_intervals[self.bpm_cursor] = since_last;
+                self.bpm_cursor = (self.bpm_cursor + 1) % self.bpm_intervals.len();
+                self.bpm_count = (self.bpm_count + 1).min(self.bpm_intervals.len());
+            }
+            self.last_onset_frame = self.total_frames;
+            self.has_onset = true;
+        }
+
+        self.energy_sum += energy as f64;
+        self.bass_sum += bass as f64;
+        self.mid_sum += mid as f64;
+        self.treble_sum += treble as f64;
+        self.sample_count = self.sample_count.saturating_add(1);
+    }
+
+    fn estimated_bpm(&self) -> f32 {
+        if self.bpm_count < 3 {
+            return 0.0;
+        }
+        let mut sorted = [0.0f32; 16];
+        let n = self.bpm_count;
+        sorted[..n].copy_from_slice(&self.bpm_intervals[..n]);
+        sorted[..n].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = sorted[n / 2];
+        if median <= 0.05 {
+            return 0.0;
+        }
+        let mut bpm = 60.0 / median;
+        while bpm < 72.0 {
+            bpm *= 2.0;
+        }
+        while bpm > 192.0 {
+            bpm *= 0.5;
+        }
+        bpm
+    }
+
+    fn summary(&self) -> Option<(f32, f32, f32, f32, f32, u32)> {
+        if self.sample_count < 8 {
+            return None;
+        }
+        let n = self.sample_count as f64;
+        let bpm = self.estimated_bpm();
+        Some((
+            bpm,
+            (self.energy_sum / n) as f32,
+            (self.bass_sum / n) as f32,
+            (self.mid_sum / n) as f32,
+            (self.treble_sum / n) as f32,
+            self.sample_count,
+        ))
+    }
+}
+
 /// Speaker-synchronized PCM audio tap shared between `librespot`'s audio sink and the GPUI visualizer.
 /// Compensates for `RodioSink`'s ~480ms pre-buffering queue using a 1.48s delay-line ring buffer
 /// so visual kicks land in exact lockstep with the sound exiting the speakers.
-/// When `enabled` is false (visualizer closed), `push_stereo_f64` returns immediately after a
-/// single relaxed atomic load — zero locks, zero allocations, 0% CPU overhead.
+/// Also feeds an ultra-lightweight (~8 Hz decimated) passive audio profiler for recommendations.
 pub struct AudioVizTap {
     enabled: AtomicBool,
     sync_delay_ms: AtomicU32,
     write_seq: AtomicU64,
+    passive_frames: AtomicU32,
     ring: Mutex<RingBuffer>,
+    passive: Mutex<PassiveProfiler>,
 }
 
 impl AudioVizTap {
@@ -137,13 +327,47 @@ impl AudioVizTap {
             enabled: AtomicBool::new(false),
             sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
             write_seq: AtomicU64::new(0),
+            passive_frames: AtomicU32::new(0),
             ring: Mutex::new(RingBuffer {
                 samples: vec![0.0; RING_CAPACITY],
                 write_pos: 0,
                 total_written: 0,
                 last_write_at: None,
             }),
+            passive: Mutex::new(PassiveProfiler::new()),
         }
+    }
+
+    pub fn reset_passive_profile(&self) {
+        self.passive_frames.store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.passive.lock() {
+            guard.reset();
+        }
+    }
+
+    /// Returns `(bpm, energy, bass, mid, treble, sample_count)` if enough frames were observed.
+    pub fn take_passive_profile(&self) -> Option<(f32, f32, f32, f32, f32, u32)> {
+        if let Ok(mut guard) = self.passive.lock() {
+            let out = guard.summary();
+            guard.reset();
+            out
+        } else {
+            None
+        }
+    }
+
+    /// Non-destructive live snapshot `(bpm, energy)` for UI badges.
+    pub fn current_passive_snapshot(&self) -> Option<(u16, f32)> {
+        let guard = self.passive.try_lock().ok()?;
+        let (bpm, energy, _, _, _, _) = guard.summary()?;
+        Some((bpm.round() as u16, energy))
+    }
+
+    /// Non-destructive full passive profile `(bpm, energy, bass, mid, treble, sample_count)`
+    /// for periodic mid-song persistence to SQLite.
+    pub fn peek_passive_profile(&self) -> Option<(f32, f32, f32, f32, f32, u32)> {
+        let guard = self.passive.try_lock().ok()?;
+        guard.summary()
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -157,6 +381,10 @@ impl AudioVizTap {
         self.sync_delay_ms.store(ms.min(1200), Ordering::Relaxed);
     }
 
+    pub fn sync_delay_ms(&self) -> u32 {
+        self.sync_delay_ms.load(Ordering::Relaxed)
+    }
+
     pub fn reset(&self) {
         if let Ok(mut guard) = self.ring.try_lock() {
             guard.total_written = 0;
@@ -167,7 +395,20 @@ impl AudioVizTap {
     /// Called from the `librespot` audio playback thread with interleaved stereo f64 PCM samples.
     #[inline]
     pub fn push_stereo_f64(&self, interleaved: &[f64]) {
-        if !self.enabled.load(Ordering::Relaxed) || interleaved.is_empty() {
+        if interleaved.is_empty() {
+            return;
+        }
+        // Decimated passive profiler: ~25 Hz (~1764 stereo frames at 44.1 kHz)
+        let frames = (interleaved.len() / 2) as u32;
+        let acc = self.passive_frames.fetch_add(frames, Ordering::Relaxed) + frames;
+        if acc >= 1_764 {
+            self.passive_frames.store(0, Ordering::Relaxed);
+            if let Ok(mut prof) = self.passive.try_lock() {
+                prof.ingest_window(interleaved, acc);
+            }
+        }
+
+        if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
         if let Ok(mut guard) = self.ring.try_lock() {
@@ -241,6 +482,7 @@ pub struct VizParticle {
 
 pub struct VizState {
     pub mode: VizMode,
+    pub quality: VizQuality,
     pub bars: [f32; NUM_BANDS],
     pub peaks: [f32; NUM_BANDS],
     pub waveform: [f32; WAVEFORM_LEN],
@@ -250,7 +492,10 @@ pub struct VizState {
     pub centroid: f32,
     pub rms: f32,
     pub beat_pulse: f32,
+    pub plasma_wave_r: f32,
+    pub plasma_wave_strength: f32,
     pub estimated_bpm: u16,
+    pub tempo_scale: f32,
     pub phase: f32,
     pub track_seed: u64,
     track_uri: String,
@@ -321,6 +566,7 @@ impl VizState {
 
         Self {
             mode: VizMode::Spectrum,
+            quality: VizQuality::Normal,
             bars: [0.0; NUM_BANDS],
             peaks: [0.0; NUM_BANDS],
             waveform: [0.0; WAVEFORM_LEN],
@@ -330,7 +576,10 @@ impl VizState {
             centroid: 0.35,
             rms: 0.0,
             beat_pulse: 0.0,
+            plasma_wave_r: 0.0,
+            plasma_wave_strength: 0.0,
             estimated_bpm: 0,
+            tempo_scale: 1.0,
             phase: 0.0,
             track_seed: 0x517C_C1B7_2722_0A95,
             track_uri: String::new(),
@@ -352,6 +601,13 @@ impl VizState {
             fft_re: [0.0; FFT_SIZE],
             fft_im: [0.0; FFT_SIZE],
         }
+    }
+
+    /// Sets the visual quality preset across Plasma, Fluid, and Reaction.
+    pub fn set_quality(&mut self, quality: VizQuality) {
+        self.quality = quality;
+        self.fluid.set_quality(quality);
+        self.reaction.set_quality(quality);
     }
 
     /// Updates per-song visual DNA when the playing track changes so Plasma, Fluid, and Reaction
@@ -387,7 +643,14 @@ impl VizState {
     pub fn update(&mut self, tap: &AudioVizTap, is_playing: bool, dt: f32) {
         let dt = dt.clamp(0.004, 0.1);
         self.elapsed_sec += dt;
-        self.phase += dt * (1.1 + self.bass * 3.8 + self.beat_pulse * 2.4);
+        // Smoothly track estimated BPM relative to 120 BPM (0.62x at 75 BPM .. 1.65x at 195 BPM)
+        let target_tempo = if self.estimated_bpm > 0 {
+            (self.estimated_bpm as f32 / 120.0).clamp(0.62, 1.65)
+        } else {
+            1.0
+        };
+        self.tempo_scale += (target_tempo - self.tempo_scale) * (dt * 2.5).min(1.0);
+        self.phase += dt * self.tempo_scale * (1.1 + self.bass * 3.8 + self.beat_pulse * 2.4);
 
         let seq = tap.snapshot(&mut self.pcm_scratch);
         if seq == self.last_seq {
@@ -421,6 +684,8 @@ impl VizState {
             self.treble *= decay;
             self.rms *= decay;
             self.beat_pulse *= (-dt * 8.0).exp();
+            self.plasma_wave_r += dt * 0.95;
+            self.plasma_wave_strength *= (-dt * 3.5).exp();
             if self.stale_frames > 90 {
                 self.estimated_bpm = 0;
             }
@@ -558,7 +823,23 @@ impl VizState {
             }
             self.last_onset_sec = self.elapsed_sec;
         } else {
-            self.beat_pulse *= (-dt * 10.5).exp();
+            self.beat_pulse *= (-dt * (10.5 * self.tempo_scale)).exp();
+        }
+
+        // Traveling physical beat shockwave for Plasma Extra
+        if onset_fired
+            && self.mode == VizMode::Plasma
+            && self.quality == VizQuality::Extra
+            && (self.plasma_wave_strength < 0.42 || self.plasma_wave_r > 0.38)
+        {
+            self.plasma_wave_r = 0.03;
+            self.plasma_wave_strength = (0.72 + self.bass * 0.28).clamp(0.0, 1.0);
+        } else if self.plasma_wave_strength > 0.005 {
+            self.plasma_wave_r += dt * (0.72 + self.tempo_scale * 0.42);
+            self.plasma_wave_strength *= (-dt * 1.85).exp();
+            if self.plasma_wave_r > 1.15 {
+                self.plasma_wave_strength = 0.0;
+            }
         }
 
         self.step_active_sim(dt, onset_fired);
@@ -566,6 +847,7 @@ impl VizState {
 
     /// Runs only the simulation belonging to the currently active mode (0% CPU waste on inactive sims).
     fn step_active_sim(&mut self, dt: f32, onset_fired: bool) {
+        let tempo = self.tempo_scale;
         match self.mode {
             VizMode::Particles | VizMode::Radial => self.step_particles(dt, onset_fired),
             VizMode::Fluid => self.fluid.step(
@@ -576,11 +858,19 @@ impl VizState {
                 self.centroid,
                 onset_fired,
                 self.phase,
+                tempo,
                 dt,
             ),
             VizMode::Reaction => {
-                self.reaction
-                    .step(&self.bars, self.bass, self.mid, self.treble, onset_fired, self.phase);
+                self.reaction.step(
+                    &self.bars,
+                    self.bass,
+                    self.mid,
+                    self.treble,
+                    onset_fired,
+                    self.phase,
+                    tempo,
+                );
             }
             _ => {}
         }
@@ -608,8 +898,8 @@ impl VizState {
         let rot = t * 0.22;
         let (sin_r, cos_r) = rot.sin_cos();
         let turb = 0.035 + self.treble * 0.085;
-        let spring = 6.2 + self.mid * 4.0;
-        let damping = (-dt * 5.6).exp();
+        let spring = (6.2 + self.mid * 4.0) * (0.82 + 0.20 * self.tempo_scale);
+        let damping = (-dt * (5.6 * self.tempo_scale)).exp();
 
         for (i, p) in self.particles.iter_mut().enumerate() {
             let band = self.bars[(i * NUM_BANDS) / NUM_PARTICLES];
@@ -851,5 +1141,41 @@ mod tests {
         }
         assert!(viz.rms < 0.01);
         assert!(viz.bars.iter().all(|&b| b < 0.01));
+    }
+
+    #[test]
+    fn passive_profiler_detects_120bpm_pulse() {
+        let tap = AudioVizTap::new();
+        // Synthesize 6 seconds of 120 BPM kick pulses (every 0.5s = 22050 frames) pushed in burst chunks
+        let total_frames = (SAMPLE_RATE as usize) * 6;
+        let beat_period = (SAMPLE_RATE as usize) / 2;
+        let chunk_frames = 1024;
+        let mut f = 0usize;
+        while f < total_frames {
+            let mut stereo = Vec::with_capacity(chunk_frames * 2);
+            for i in 0..chunk_frames {
+                let idx = f + i;
+                let phase_in_beat = idx % beat_period;
+                let env = if phase_in_beat < 2200 {
+                    1.0 - (phase_in_beat as f32 / 2200.0)
+                } else {
+                    0.06
+                };
+                let s = ((2.0 * PI * 80.0 * idx as f32 / SAMPLE_RATE).sin() * env * 0.65) as f64;
+                stereo.push(s);
+                stereo.push(s);
+            }
+            tap.push_stereo_f64(&stereo);
+            f += chunk_frames;
+        }
+
+        let (bpm, energy, _, _, _, _) = tap
+            .take_passive_profile()
+            .expect("Expected passive profile summary");
+        assert!(
+            (112.0..=128.0).contains(&bpm),
+            "Expected ~120 BPM from sample-clock passive profiler, got {bpm}"
+        );
+        assert!(energy > 0.1);
     }
 }

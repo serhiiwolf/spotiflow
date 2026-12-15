@@ -1,15 +1,17 @@
 use crate::models::{
-    format_total_duration, ConnectionState, HomeMix, HomeMixFilter, HomeMixSource, NavSection,
+    format_total_duration, ConnectionState, GenreCluster, HomeMix, HomeMixFilter, NavSection,
     UiCommand,
 };
+use crate::recommendations::primary_artist_key;
 use crate::ui::app::{InputMode, SpotiflowApp};
 use crate::ui::components::{
     cover_thumbnail, hero_cover_art, kbd_badge, play_circle_icon, MONO_FONT,
 };
 use crate::ui::theme::ThemeKind;
+use crate::viz_sims::VizQuality;
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, svg, uniform_list, AnyElement, Context, FontWeight,
-    ObjectFit, SharedString,
+    canvas, div, fill, img, point, prelude::*, px, rgb, rgba, size, svg, uniform_list, AnyElement,
+    Bounds, Context, FontWeight, ObjectFit, Rgba, SharedString,
 };
 
 impl SpotiflowApp {
@@ -79,7 +81,9 @@ impl SpotiflowApp {
                     .unwrap_or_else(|| {
                         format!("Curated playlist by {owner} · native 320kbps playback.")
                     });
-                let tag = if mix_meta.is_some() {
+                let tag = if id.starts_with("rec:") {
+                    "SMART MIX · LOCAL ENGINE"
+                } else if mix_meta.is_some() {
                     "RADIO MIX · SPCLIENT"
                 } else {
                     "PLAYLIST · PUBLIC"
@@ -178,38 +182,9 @@ impl SpotiflowApp {
             None => "SQLite cached".to_string(),
         };
 
-        // Partition mixes into Top Tracks, Top Artists, Recent
-        let all_top: Vec<&HomeMix> = self
-            .home_mixes
-            .iter()
-            .filter(|m| m.source == HomeMixSource::TopTrack)
-            .collect();
-        let all_artists: Vec<&HomeMix> = self
-            .home_mixes
-            .iter()
-            .filter(|m| m.source == HomeMixSource::TopArtist)
-            .collect();
-        let all_recent: Vec<&HomeMix> = self
-            .home_mixes
-            .iter()
-            .filter(|m| m.source == HomeMixSource::RecentTrack)
-            .collect();
-
-        // Featured Hero = first mix overall (when filter == All)
-        let featured_mix = if filter == HomeMixFilter::All {
-            all_top.first().copied().or_else(|| self.home_mixes.first())
-        } else {
-            None
-        };
-        let top_shelf_mixes: Vec<&HomeMix> = if featured_mix.is_some() && all_top.len() > 1 {
-            all_top[1..].iter().copied().take(4).collect()
-        } else {
-            all_top.iter().copied().take(4).collect()
-        };
-
-        let show_top = matches!(filter, HomeMixFilter::All | HomeMixFilter::TopSeeds);
-        let show_artists = matches!(filter, HomeMixFilter::All | HomeMixFilter::ArtistSeeds);
-        let show_recent = matches!(filter, HomeMixFilter::All | HomeMixFilter::RecentSeeds);
+        // Single source of truth for Home shelves & keyboard/click indices
+        let sections = self.home_shelf_sections();
+        let featured_mix = sections.featured;
         let show_liked = matches!(filter, HomeMixFilter::LikedSeeds);
 
         let mut body_sections: Vec<AnyElement> = Vec::new();
@@ -603,7 +578,7 @@ impl SpotiflowApp {
                                                     .text_color(theme.text_primary)
                                                     .child("⇄ Shuffle"),
                                             )
-                                            .child(kbd_badge("S", &theme)),
+                                            .child(kbd_badge("s", &theme)),
                                     )
                                     .child(
                                         div()
@@ -632,7 +607,7 @@ impl SpotiflowApp {
                                             )
                                             .child(kbd_badge("V", &theme)),
                                     )
-                                    .when_some(current_track_for_seed, |row, track| {
+                                    .when_some(current_track_for_seed, |row, _track| {
                                         row.child(
                                             div()
                                                 .id("home-hero-seed-current")
@@ -649,19 +624,13 @@ impl SpotiflowApp {
                                                 .hover(|s| s.border_color(theme.accent_command))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.focus_handle.focus(window);
-                                                    this.status_banner = Some((
-                                                        format!(
-                                                            "Generating radio from {}...",
-                                                            track.name
-                                                        ),
-                                                        false,
-                                                    ));
-                                                    this.bridge.send(UiCommand::SeedRadioFromTrack(
-                                                        track.clone(),
-                                                    ));
-                                                    cx.notify();
+                                                    this.trigger_seed_radio_current(cx);
                                                 }))
-                                                .child("+ Seed From Current"),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child("+ Seed From Current")
+                                                .child(kbd_badge("g", &theme)),
                                         )
                                     }),
                             ),
@@ -694,7 +663,50 @@ impl SpotiflowApp {
                     .into_any_element(),
             );
         } else {
-            if show_top && !top_shelf_mixes.is_empty() {
+            if !sections.for_you.is_empty() {
+                body_sections.push(
+                    self.render_mix_shelf(
+                        "for-you",
+                        "MADE FOR YOU · LOCAL TASTE ENGINE",
+                        "Daily Mixes, Discover Weekly & Fresh Picks scored from your SQLite listening graph",
+                        ":discover · :taste · x Dislike",
+                        theme.accent_command,
+                        &sections.for_you,
+                        cursor_base,
+                        1,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                cursor_base += sections.for_you.len();
+            }
+
+            if !sections.moods.is_empty() {
+                let mood_hint = match self.live_audio_vibe {
+                    Some((bpm, e)) if bpm > 0 => format!(
+                        "Live PCM: {bpm} BPM · {:.0}% energy",
+                        (e * 100.0).clamp(0.0, 100.0)
+                    ),
+                    _ => ":mood <focus|energy|chill|night|match>".to_string(),
+                };
+                body_sections.push(
+                    self.render_mix_shelf(
+                        "moods",
+                        "MOODS & TEMPO · PASSIVE PCM PROFILER",
+                        "Matched by real-time BPM, energy & spectral balance — zero external API limits",
+                        &mood_hint,
+                        theme.accent_info,
+                        &sections.moods,
+                        cursor_base,
+                        3,
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                cursor_base += sections.moods.len();
+            }
+
+            if !sections.top.is_empty() {
                 body_sections.push(
                     self.render_mix_shelf(
                         "top",
@@ -702,18 +714,17 @@ impl SpotiflowApp {
                         "Smart-rotated seeds via /inspiredby-mix/v2",
                         "h/j/k/l Move · Enter Open · Shift+Enter Play",
                         theme.accent_primary,
-                        &top_shelf_mixes,
+                        &sections.top,
                         cursor_base,
                         0,
                         cx,
                     )
                     .into_any_element(),
                 );
-                cursor_base += top_shelf_mixes.len();
+                cursor_base += sections.top.len();
             }
 
-            if show_artists && !all_artists.is_empty() {
-                let slice: Vec<&HomeMix> = all_artists.iter().copied().take(4).collect();
+            if !sections.artists.is_empty() {
                 body_sections.push(
                     self.render_mix_shelf(
                         "artists",
@@ -721,18 +732,17 @@ impl SpotiflowApp {
                         "Generated from your most-played artists · press R for fresh seeds",
                         &updated_hint,
                         theme.accent_connected,
-                        &slice,
+                        &sections.artists,
                         cursor_base,
                         2,
                         cx,
                     )
                     .into_any_element(),
                 );
-                cursor_base += slice.len();
+                cursor_base += sections.artists.len();
             }
 
-            if show_recent && !all_recent.is_empty() {
-                let slice: Vec<&HomeMix> = all_recent.iter().copied().take(4).collect();
+            if !sections.recent.is_empty() {
                 body_sections.push(
                     self.render_mix_shelf(
                         "recent",
@@ -740,7 +750,7 @@ impl SpotiflowApp {
                         "Fresh stations seeded from your latest listening session",
                         &updated_hint,
                         theme.accent_secondary,
-                        &slice,
+                        &sections.recent,
                         cursor_base,
                         4,
                         cx,
@@ -833,6 +843,18 @@ impl SpotiflowApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(filter_chip("home-chip-all", "All", HomeMixFilter::All, cx))
+                            .child(filter_chip(
+                                "home-chip-foryou",
+                                "For You",
+                                HomeMixFilter::ForYou,
+                                cx,
+                            ))
+                            .child(filter_chip(
+                                "home-chip-moods",
+                                "Moods",
+                                HomeMixFilter::Moods,
+                                cx,
+                            ))
                             .child(filter_chip(
                                 "home-chip-top",
                                 "Top Tracks",
@@ -994,9 +1016,104 @@ impl SpotiflowApp {
             };
 
             let cover_visual: AnyElement = if let Some(path) = cached_cover {
-                img(path)
+                let tint = rgb(bg_hex);
+                div()
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
+                    .relative()
+                    .bg(tint)
+                    // 1. Full-bleed cover art (no duplicate thumbnail or hard circles)
+                    .child(img(path).size_full().object_fit(ObjectFit::Cover))
+                    // 2. Retro CRT scanlines + smooth edge vignette + subtle theme color-grade
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let x0 = f32::from(bounds.origin.x);
+                                let y0 = f32::from(bounds.origin.y);
+                                let w = f32::from(bounds.size.width);
+                                let h = f32::from(bounds.size.height);
+                                if w <= 1.0 || h <= 1.0 {
+                                    return;
+                                }
+
+                                // Subtle theme color-grade so disparate low-res covers feel cohesive
+                                let mut grade = tint;
+                                grade.a = 0.14;
+                                window.paint_quad(fill(bounds, grade));
+
+                                // Fine horizontal CRT scanlines (1px every 3px) to mask upscaling blur
+                                let scan_color = Rgba {
+                                    r: 0.04,
+                                    g: 0.04,
+                                    b: 0.05,
+                                    a: 0.22,
+                                };
+                                let mut y = 0.0f32;
+                                while y < h {
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(x0), px(y0 + y)),
+                                            size: size(px(w), px(1.0)),
+                                        },
+                                        scan_color,
+                                    ));
+                                    y += 3.0;
+                                }
+
+                                // Smooth top vignette (under tag pill)
+                                let top_steps = 6usize;
+                                let top_h = (h * 0.28).min(36.0);
+                                let top_step_h = top_h / top_steps as f32;
+                                for i in 0..top_steps {
+                                    let t = 1.0 - (i as f32 / top_steps as f32);
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(x0), px(y0 + i as f32 * top_step_h)),
+                                            size: size(px(w), px(top_step_h + 0.5)),
+                                        },
+                                        Rgba {
+                                            r: 0.05,
+                                            g: 0.05,
+                                            b: 0.06,
+                                            a: 0.34 * t * t,
+                                        },
+                                    ));
+                                }
+
+                                // Smooth bottom vignette (melts cover into dark card body)
+                                let bot_steps = 10usize;
+                                let bot_h = (h * 0.48).min(60.0);
+                                let bot_step_h = bot_h / bot_steps as f32;
+                                let bot_start = y0 + h - bot_h;
+                                for i in 0..bot_steps {
+                                    let t = (i as f32 + 1.0) / bot_steps as f32;
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(x0), px(bot_start + i as f32 * bot_step_h)),
+                                            size: size(px(w), px(bot_step_h + 0.5)),
+                                        },
+                                        Rgba {
+                                            r: 0.07,
+                                            g: 0.07,
+                                            b: 0.08,
+                                            a: 0.62 * t * t,
+                                        },
+                                    ));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    // 3. Crisp inner hairline border
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF14)),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -1038,10 +1155,13 @@ impl SpotiflowApp {
                     .into_any_element()
             };
 
+            let mix_for_open = (*mix).clone();
+            let mix_for_play = (*mix).clone();
+
             card_styled
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_mix_index = global_ix;
-                    this.activate_home_mix(global_ix, false, cx);
+                    this.open_home_mix(mix_for_open.clone(), false, cx);
                 }))
                 // 1. CoverArt (`126px` height, rounded `6px`)
                 .child(
@@ -1113,7 +1233,7 @@ impl SpotiflowApp {
                                     if is_playing_this {
                                         this.bridge.send(UiCommand::TogglePlayPause);
                                     } else {
-                                        this.activate_home_mix(global_ix, true, cx);
+                                        this.open_home_mix(mix_for_play.clone(), true, cx);
                                     }
                                 }))
                                 .child(
@@ -1373,7 +1493,7 @@ impl SpotiflowApp {
                                                     .map(|ct| {
                                                         this.visible_tracks()
                                                             .iter()
-                                                            .any(|t| t.uri == ct.uri)
+                                                            .any(|t| t.matches_playback(ct))
                                                     })
                                                     .unwrap_or(false);
                                                 if current_in_view {
@@ -1702,7 +1822,9 @@ impl SpotiflowApp {
                                             .and_then(|u| this.cover_paths.get(u).cloned());
                                         let swatch = theme.swatch_for_index(ix);
 
-                                        div()
+                                        let is_cursor = this.selected_row == Some(ix);
+
+                                        let base = div()
                                             .id(("overview-pl", ix))
                                             .w_full()
                                             .h(px(56.0))
@@ -1711,9 +1833,19 @@ impl SpotiflowApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(14.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme.surface_elevated))
+                                            .cursor_pointer();
+
+                                        let styled = if is_cursor {
+                                            base.bg(theme.surface_selected)
+                                                .border_1()
+                                                .border_color(theme.accent_primary)
+                                        } else {
+                                            base.hover(|s| s.bg(theme.surface_elevated))
+                                        };
+
+                                        styled
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_row = Some(ix);
                                                 this.select_section(
                                                     NavSection::Playlist {
                                                         id: id.clone(),
@@ -1764,9 +1896,176 @@ impl SpotiflowApp {
                                     .collect()
                             }),
                         )
+                        .track_scroll(self.track_list_scroll.clone())
                         .h_full(),
                     ),
             )
+            // Visualizer Quality, Audio Sync & Window card
+            .child({
+                let is_extra = self.viz.quality == VizQuality::Extra;
+                let sync_ms = self.bridge.viz_tap().sync_delay_ms();
+                div()
+                    .p(px(18.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_radio)
+                                    .child("VISUALIZER QUALITY & AUDIO SYNC"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("settings-viz-normal")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if !is_extra {
+                                                theme.surface_selected
+                                            } else {
+                                                theme.surface_elevated
+                                            })
+                                            .border_1()
+                                            .border_color(if !is_extra {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.border_default
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(if !is_extra {
+                                                theme.text_bright
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_viz_quality(VizQuality::Normal, cx);
+                                            }))
+                                            .child("Normal"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-viz-extra")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_extra {
+                                                theme.surface_selected
+                                            } else {
+                                                theme.surface_elevated
+                                            })
+                                            .border_1()
+                                            .border_color(if is_extra {
+                                                theme.accent_radio
+                                            } else {
+                                                theme.border_default
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(if is_extra {
+                                                theme.text_bright
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_viz_quality(VizQuality::Extra, cx);
+                                            }))
+                                            .child("Extra (HD)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .ml(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-sync-dec")
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.surface_elevated)
+                                                    .border_1()
+                                                    .border_color(theme.border_default)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.accent_primary))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.adjust_viz_sync_ms(-20, cx);
+                                                    }))
+                                                    .child("-20ms"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_bright)
+                                                    .child(format!("Sync: {sync_ms} ms")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-sync-inc")
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.surface_elevated)
+                                                    .border_1()
+                                                    .border_color(theme.border_default)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.accent_primary))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.adjust_viz_sync_ms(20, cx);
+                                                    }))
+                                                    .child("+20ms"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-fullscreen-btn")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(theme.surface_elevated)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.accent_primary))
+                            .on_click(cx.listener(|_, _, window, _| {
+                                window.toggle_fullscreen();
+                            }))
+                            .child("⛶ Fullscreen (F11)"),
+                    )
+            })
     }
 
     fn render_settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1864,9 +2163,13 @@ impl SpotiflowApp {
         };
 
         div()
+            .id("settings-scroll")
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .pb(px(12.0))
             .gap(px(18.0))
             .w_full()
             .child(
@@ -2090,6 +2393,453 @@ impl SpotiflowApp {
                             ),
                     ),
             )
+            // Audio Output Device selector card (WASAPI)
+            .child({
+                let is_auto = self.selected_audio_output.is_none();
+                let default_device_name = self
+                    .audio_outputs
+                    .iter()
+                    .find(|d| d.is_default)
+                    .map(|d| d.name.clone());
+                let active_label = self
+                    .active_audio_output
+                    .clone()
+                    .or_else(|| default_device_name.clone())
+                    .unwrap_or_else(|| "No output device detected".to_string());
+
+                let auto_subtitle = match &default_device_name {
+                    Some(name) => format!("Follows Windows primary · {name}"),
+                    None => "Follows Windows primary output automatically".to_string(),
+                };
+
+                let device_rows = self.audio_outputs.iter().enumerate().map(|(idx, dev)| {
+                    let is_selected = self.selected_audio_output.as_deref() == Some(dev.name.as_str());
+                    let is_active_now = self.active_audio_output.as_deref() == Some(dev.name.as_str());
+                    let dev_name = dev.name.clone();
+                    let is_default = dev.is_default;
+
+                    div()
+                        .id(("settings-audio-dev", idx))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(if is_selected {
+                            theme.surface_selected
+                        } else {
+                            theme.surface_elevated
+                        })
+                        .border_1()
+                        .border_color(if is_selected {
+                            theme.accent_primary
+                        } else if is_active_now {
+                            theme.accent_connected
+                        } else {
+                            theme.border_default
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(theme.accent_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_audio_output(Some(dev_name.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(12.0))
+                                        .text_color(if is_selected || is_active_now {
+                                            theme.accent_connected
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(if is_selected { "●" } else { "○" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(if is_selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if is_selected {
+                                            theme.text_bright
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .truncate()
+                                        .child(SharedString::from(dev.name.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .when(is_default, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_panel)
+                                            .border_1()
+                                            .border_color(theme.border_default)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("WIN DEFAULT"),
+                                    )
+                                })
+                                .when(is_active_now, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_panel)
+                                            .border_1()
+                                            .border_color(theme.accent_connected)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.accent_connected)
+                                            .child("PLAYING"),
+                                    )
+                                }),
+                        )
+                });
+
+                div()
+                    .p(px(18.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent_info)
+                                            .child("AUDIO OUTPUT DEVICE · WASAPI"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("System Default automatically switches output when headphones disconnect or Windows changes primary audio."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.accent_connected)
+                                            .child(SharedString::from(format!("● {active_label}"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-audio-refresh")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_default)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme.accent_primary))
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.bridge.send(UiCommand::LoadAudioOutputs);
+                                            }))
+                                            .child("↻ Refresh"),
+                                    ),
+                            ),
+                    )
+                    // System Default (Auto-Follow) option
+                    .child(
+                        div()
+                            .id("settings-audio-default")
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(if is_auto {
+                                theme.surface_selected
+                            } else {
+                                theme.surface_elevated
+                            })
+                            .border_1()
+                            .border_color(if is_auto {
+                                theme.accent_primary
+                            } else {
+                                theme.border_default
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.accent_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_audio_output(None, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(if is_auto {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(if is_auto { "●" } else { "○" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text_bright)
+                                                    .child("System Default (Auto-Follow)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(auto_subtitle)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(11.0))
+                                    .text_color(if is_auto {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(if is_auto { "ACTIVE · AUTO" } else { "AUTO" }),
+                            ),
+                    )
+                    // Enumerated Windows output devices
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(device_rows),
+                    )
+            })
+            // Visualizer Quality, Audio Sync & Window card
+            .child({
+                let is_extra = self.viz.quality == VizQuality::Extra;
+                let sync_ms = self.bridge.viz_tap().sync_delay_ms();
+                div()
+                    .p(px(18.0))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_radio)
+                                    .child("VISUALIZER QUALITY & AUDIO SYNC"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("settings-viz-normal")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if !is_extra {
+                                                theme.surface_selected
+                                            } else {
+                                                theme.surface_elevated
+                                            })
+                                            .border_1()
+                                            .border_color(if !is_extra {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.border_default
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(if !is_extra {
+                                                theme.text_bright
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_viz_quality(VizQuality::Normal, cx);
+                                            }))
+                                            .child("Normal"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-viz-extra")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_extra {
+                                                theme.surface_selected
+                                            } else {
+                                                theme.surface_elevated
+                                            })
+                                            .border_1()
+                                            .border_color(if is_extra {
+                                                theme.accent_radio
+                                            } else {
+                                                theme.border_default
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(if is_extra {
+                                                theme.text_bright
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_viz_quality(VizQuality::Extra, cx);
+                                            }))
+                                            .child("Extra (HD)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .ml(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-sync-dec")
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.surface_elevated)
+                                                    .border_1()
+                                                    .border_color(theme.border_default)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.accent_primary))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.adjust_viz_sync_ms(-20, cx);
+                                                    }))
+                                                    .child("-20ms"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_bright)
+                                                    .child(format!("Sync: {sync_ms} ms")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-sync-inc")
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.surface_elevated)
+                                                    .border_1()
+                                                    .border_color(theme.border_default)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.accent_primary))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.adjust_viz_sync_ms(20, cx);
+                                                    }))
+                                                    .child("+20ms"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-fullscreen-btn")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(theme.surface_elevated)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.accent_primary))
+                            .on_click(cx.listener(|_, _, window, _| {
+                                window.toggle_fullscreen();
+                            }))
+                            .child("⛶ Fullscreen (F11)"),
+                    )
+            })
     }
 
     fn render_track_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2120,8 +2870,10 @@ impl SpotiflowApp {
                     .child(div().w(px(28.0)).child("#"))
                     .child(div().w(px(36.0)))
                     .child(div().flex_1().child("TITLE"))
-                    .child(div().w(px(210.0)).child("ALBUM"))
-                    .child(div().w(px(16.0)))
+                    .child(div().w(px(176.0)).child("ALBUM"))
+                    .child(div().w(px(124.0)).child("TAG · BPM"))
+                    .child(div().w(px(20.0)))
+                    .child(div().w(px(20.0)))
                     .child(div().w(px(48.0)).flex().justify_end().child("TIME")),
             )
             // TableDivider (`6:172`)
@@ -2172,21 +2924,21 @@ impl SpotiflowApp {
                                         .send(UiCommand::PrefetchCovers(newly_visible_urls));
                                 }
 
-                                let current_uri = this
-                                    .playback
-                                    .current_track
-                                    .as_ref()
-                                    .map(|t| t.uri.clone());
+                                let current_track = this.playback.current_track.clone();
                                 let tracks = this.visible_tracks();
 
                                 range
                                     .map(|ix| {
                                         let t = &tracks[ix];
-                                        let is_playing =
-                                            current_uri.as_deref() == Some(t.uri.as_str());
+                                        let is_playing = current_track
+                                            .as_ref()
+                                            .is_some_and(|ct| ct.matches_playback(t));
                                         let is_cursor = cursor_ix == Some(ix);
                                         let is_liked = this.liked_uris.contains(&t.uri);
+                                        let is_autoplay_row = this.active_section == NavSection::Queue
+                                            && this.autoplay_uris.contains(&t.uri);
                                         let uri_for_like = t.uri.clone();
+                                        let track_for_dislike = t.clone();
                                         let name = SharedString::from(t.name.clone());
                                         let artists = SharedString::from(t.artists.clone());
                                         let album = SharedString::from(t.album.clone());
@@ -2196,6 +2948,34 @@ impl SpotiflowApp {
                                             .as_deref()
                                             .and_then(|u| this.cover_paths.get(u).cloned());
                                         let swatch = theme.swatch_for_index(ix);
+                                        let artist_key = primary_artist_key(&t.artists);
+                                        let genre_cluster = this
+                                            .artist_genres
+                                            .get(&artist_key)
+                                            .copied()
+                                            .unwrap_or(GenreCluster::Unknown);
+                                        let genre_label = genre_cluster.label();
+                                        let genre_color = match genre_cluster {
+                                            GenreCluster::Heavy => theme.accent_liked,
+                                            GenreCluster::Chill => theme.accent_info,
+                                            GenreCluster::Electronic => theme.accent_radio,
+                                            GenreCluster::Indie => theme.accent_connected,
+                                            GenreCluster::HipHop => theme.accent_command,
+                                            GenreCluster::Rock => theme.accent_primary,
+                                            GenreCluster::Pop => theme.accent_secondary,
+                                            GenreCluster::Unknown => theme.text_muted,
+                                        };
+                                        let track_bpm = this.track_bpms.get(&t.uri).copied().or_else(
+                                            || {
+                                                if is_playing {
+                                                    this.live_audio_vibe
+                                                        .map(|(b, _)| b)
+                                                        .filter(|&b| b >= 50)
+                                                } else {
+                                                    None
+                                                }
+                                            },
+                                        );
 
                                         let base = div()
                                             .id(("track-row", ix))
@@ -2209,11 +2989,13 @@ impl SpotiflowApp {
                                             .cursor_pointer();
 
                                         let row = if is_playing {
+                                            base.bg(theme.surface_selected)
+                                                .border_1()
+                                                .border_color(theme.accent_primary)
+                                        } else if is_cursor {
                                             base.bg(theme.surface_elevated)
                                                 .border_1()
                                                 .border_color(theme.border_default)
-                                        } else if is_cursor {
-                                            base.bg(theme.surface_selected)
                                         } else {
                                             base.hover(|s| s.bg(theme.surface_elevated))
                                         };
@@ -2253,17 +3035,40 @@ impl SpotiflowApp {
                                                 .overflow_hidden()
                                                 .child(
                                                     div()
-                                                        .text_size(px(14.0))
-                                                        .line_height(px(20.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(if is_playing {
-                                                            theme.accent_primary
-                                                        } else {
-                                                            theme.text_bright
-                                                        })
-                                                        .whitespace_nowrap()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
                                                         .overflow_hidden()
-                                                        .child(name),
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.0))
+                                                                .line_height(px(20.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if is_playing {
+                                                                    theme.accent_primary
+                                                                } else {
+                                                                    theme.text_bright
+                                                                })
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .child(name),
+                                                        )
+                                                        .when(is_autoplay_row, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(3.0))
+                                                                    .bg(theme.surface_selected)
+                                                                    .border_1()
+                                                                    .border_color(theme.accent_connected)
+                                                                    .font_family(MONO_FONT)
+                                                                    .text_size(px(9.0))
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_color(theme.accent_connected)
+                                                                    .child("AUTO"),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
@@ -2275,10 +3080,10 @@ impl SpotiflowApp {
                                                         .child(artists),
                                                 ),
                                         )
-                                        // 4. Album (210px)
+                                        // 4. Album (176px)
                                         .child(
                                             div()
-                                                .w(px(210.0))
+                                                .w(px(176.0))
                                                 .text_size(px(12.0))
                                                 .line_height(px(16.0))
                                                 .text_color(theme.text_muted)
@@ -2286,7 +3091,49 @@ impl SpotiflowApp {
                                                 .overflow_hidden()
                                                 .child(album),
                                         )
-                                        // 5. Liked Heart (15×15)
+                                        // 4b. Genre Tag Pill + Measured PCM BPM (124px)
+                                        .child(
+                                            div()
+                                                .w(px(124.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .overflow_hidden()
+                                                .when(!genre_label.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(theme.surface_panel)
+                                                            .border_1()
+                                                            .border_color(genre_color)
+                                                            .font_family(MONO_FONT)
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_size(px(9.0))
+                                                            .line_height(px(12.0))
+                                                            .text_color(genre_color)
+                                                            .whitespace_nowrap()
+                                                            .child(genre_label),
+                                                    )
+                                                })
+                                                .when_some(track_bpm, |d, bpm| {
+                                                    d.child(
+                                                        div()
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(11.0))
+                                                            .line_height(px(14.0))
+                                                            .text_color(if is_playing {
+                                                                theme.accent_primary
+                                                            } else {
+                                                                theme.text_secondary
+                                                            })
+                                                            .whitespace_nowrap()
+                                                            .child(format!("{bpm} BPM")),
+                                                    )
+                                                }),
+                                        )
+                                        // 5. Liked Heart (15×15) + Dislike (✕)
                                         .child(
                                             div()
                                                 .id(("like-row", ix))
@@ -2312,6 +3159,29 @@ impl SpotiflowApp {
                                                             theme.text_muted
                                                         }),
                                                 ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("dislike-row", ix))
+                                                .size(px(20.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.0))
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .hover(|s| {
+                                                    s.text_color(theme.accent_liked)
+                                                        .bg(theme.surface_panel)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dislike_track(
+                                                        track_for_dislike.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("✕"),
                                         )
                                         // 6. Monospace Duration (48px)
                                         .child(

@@ -10,6 +10,8 @@ gpui = "0.2.2"
 
 # Native Spotify audio streaming & Spotify Connect (WASAPI via rodio + SChannel native-tls)
 librespot = "0.8.0"
+cpal = "0.16"
+rodio = { version = "0.21", default-features = false, features = ["playback"] }
 
 # Async runtime & Tokio <-> GPUI channels
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }

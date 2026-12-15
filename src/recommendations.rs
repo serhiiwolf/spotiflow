@@ -1,0 +1,1312 @@
+use crate::models::{
+    FeedbackEntry, FeedbackKind, GenreCluster, HomeMix, HomeMixSource, MoodPreset,
+    PlayHistoryEntry, TasteSummary, Track, TrackAudioProfile,
+};
+use std::collections::{HashMap, HashSet};
+
+const HALF_LIFE_SECS: f64 = 14.0 * 86_400.0;
+const RECENT_COOLDOWN_SECS: i64 = 4 * 3600;
+
+#[derive(Debug, Clone, Default)]
+pub struct RecEngineData {
+    pub history: Vec<PlayHistoryEntry>,
+    pub feedback: Vec<FeedbackEntry>,
+    pub audio_profiles: HashMap<String, TrackAudioProfile>,
+    pub artist_genres: HashMap<String, Vec<String>>,
+    pub liked_tracks: Vec<Track>,
+    pub top_tracks: Vec<Track>,
+    pub recent_tracks: Vec<Track>,
+    pub candidates: Vec<(Track, String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TasteProfile {
+    pub artist_affinity: HashMap<String, f32>,
+    pub artist_display_names: HashMap<String, String>,
+    pub artist_avg_audio: HashMap<String, (f32, f32, f32, f32, f32)>,
+    pub artist_clusters: HashMap<String, GenreCluster>,
+    pub top_clusters: Vec<GenreCluster>,
+    pub track_last_played: HashMap<String, i64>,
+    pub track_play_counts: HashMap<String, u32>,
+    pub track_skip_counts: HashMap<String, u32>,
+    pub liked_uris: HashSet<String>,
+    pub disliked_uris: HashSet<String>,
+    pub muted_artists: HashSet<String>,
+}
+
+pub fn primary_artist_key(artists: &str) -> String {
+    artists
+        .split(',')
+        .next()
+        .unwrap_or(artists)
+        .trim()
+        .to_lowercase()
+}
+
+pub fn primary_artist_display(artists: &str) -> String {
+    artists
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown")
+        .to_string()
+}
+
+pub fn classify_play(listened_ms: u32, duration_ms: u32, user_skipped: bool) -> (bool, bool) {
+    let completed = if duration_ms > 0 {
+        listened_ms as f32 >= duration_ms as f32 * 0.70 || listened_ms >= 90_000
+    } else {
+        listened_ms >= 60_000
+    };
+    let skipped_early = user_skipped
+        && listened_ms < 20_000
+        && (duration_ms == 0 || (listened_ms as f32) < (duration_ms as f32 * 0.30));
+    (completed, skipped_early)
+}
+
+impl RecEngineData {
+    pub fn build_taste_profile(&self, now_secs: i64) -> TasteProfile {
+        let mut profile = TasteProfile::default();
+
+        for fb in &self.feedback {
+            match fb.kind {
+                FeedbackKind::Dislike => {
+                    profile.disliked_uris.insert(fb.target_uri.clone());
+                }
+                FeedbackKind::MuteArtist => {
+                    profile.muted_artists.insert(fb.target_uri.to_lowercase());
+                    profile.muted_artists.insert(fb.label.trim().to_lowercase());
+                }
+            }
+        }
+
+        // Seed artist affinity from Liked, Top, and Recent tracks
+        for (idx, t) in self.top_tracks.iter().enumerate() {
+            let key = primary_artist_key(&t.artists);
+            if !key.is_empty() {
+                let rank_weight = 2.8 - (idx.min(40) as f32 * 0.04);
+                *profile.artist_affinity.entry(key.clone()).or_insert(0.0) += rank_weight;
+                profile
+                    .artist_display_names
+                    .entry(key)
+                    .or_insert_with(|| primary_artist_display(&t.artists));
+            }
+        }
+
+        for t in &self.liked_tracks {
+            profile.liked_uris.insert(t.uri.clone());
+            let key = primary_artist_key(&t.artists);
+            if !key.is_empty() {
+                *profile.artist_affinity.entry(key.clone()).or_insert(0.0) += 1.6;
+                profile
+                    .artist_display_names
+                    .entry(key)
+                    .or_insert_with(|| primary_artist_display(&t.artists));
+            }
+        }
+
+        for t in &self.recent_tracks {
+            let key = primary_artist_key(&t.artists);
+            if !key.is_empty() {
+                *profile.artist_affinity.entry(key.clone()).or_insert(0.0) += 0.8;
+                profile
+                    .artist_display_names
+                    .entry(key)
+                    .or_insert_with(|| primary_artist_display(&t.artists));
+            }
+        }
+
+        // Fold play_history with exponential time decay (half-life = 14 days)
+        for entry in &self.history {
+            let age = (now_secs - entry.started_at).max(0) as f64;
+            let decay = 0.5_f64.powf(age / HALF_LIFE_SECS) as f32;
+
+            profile
+                .track_last_played
+                .entry(entry.track.uri.clone())
+                .and_modify(|prev| {
+                    if entry.started_at > *prev {
+                        *prev = entry.started_at;
+                    }
+                })
+                .or_insert(entry.started_at);
+
+            *profile
+                .track_play_counts
+                .entry(entry.track.uri.clone())
+                .or_insert(0) += 1;
+            if entry.skipped_early {
+                *profile
+                    .track_skip_counts
+                    .entry(entry.track.uri.clone())
+                    .or_insert(0) += 1;
+            }
+
+            let key = primary_artist_key(&entry.track.artists);
+            if !key.is_empty() {
+                let delta = if entry.skipped_early {
+                    -1.45 * decay
+                } else if entry.completed {
+                    1.90 * decay
+                } else {
+                    0.55 * decay
+                };
+                *profile.artist_affinity.entry(key.clone()).or_insert(0.0) += delta;
+                profile
+                    .artist_display_names
+                    .entry(key)
+                    .or_insert_with(|| primary_artist_display(&entry.track.artists));
+            }
+        }
+
+        // Compute per-artist average audio profiles for cold-start tracks
+        let mut sums: HashMap<String, (f32, f32, f32, f32, f32, u32)> = HashMap::new();
+        for t in self
+            .liked_tracks
+            .iter()
+            .chain(self.top_tracks.iter())
+            .chain(self.recent_tracks.iter())
+            .chain(self.history.iter().map(|h| &h.track))
+        {
+            if let Some(ap) = self.audio_profiles.get(&t.uri) {
+                let key = primary_artist_key(&t.artists);
+                if !key.is_empty() {
+                    let e = sums.entry(key).or_insert((0.0, 0.0, 0.0, 0.0, 0.0, 0));
+                    e.0 += ap.bpm;
+                    e.1 += ap.energy;
+                    e.2 += ap.bass;
+                    e.3 += ap.mid;
+                    e.4 += ap.treble;
+                    e.5 += 1;
+                }
+            }
+        }
+        for (k, (b, e, ba, m, tr, n)) in sums {
+            if n > 0 {
+                let inv = 1.0 / n as f32;
+                profile
+                    .artist_avg_audio
+                    .insert(k, (b * inv, e * inv, ba * inv, m * inv, tr * inv));
+            }
+        }
+
+        // 1. Direct artist -> macro-genre classification from cached Spotify artist genres
+        for (artist_key, raw_genres) in &self.artist_genres {
+            let cluster = GenreCluster::classify(raw_genres);
+            if cluster != GenreCluster::Unknown {
+                profile
+                    .artist_clusters
+                    .insert(artist_key.trim().to_lowercase(), cluster);
+            }
+        }
+
+        // 2. Propagate genres across radio stations (`candidates` sharing the same `seed_uri`)
+        //    so underground / local artists without Spotify genre tags inherit their neighborhood's genre.
+        let mut uri_to_artist: HashMap<String, String> = HashMap::new();
+        for t in self
+            .top_tracks
+            .iter()
+            .chain(self.liked_tracks.iter())
+            .chain(self.recent_tracks.iter())
+            .chain(self.history.iter().map(|h| &h.track))
+        {
+            let key = primary_artist_key(&t.artists);
+            if !key.is_empty() {
+                uri_to_artist.entry(t.uri.clone()).or_insert(key);
+            }
+        }
+
+        let mut seed_votes: HashMap<String, HashMap<GenreCluster, u32>> = HashMap::new();
+        for (track, seed_uri, _) in &self.candidates {
+            if seed_uri.is_empty() {
+                continue;
+            }
+            if let Some(seed_artist) = uri_to_artist.get(seed_uri) {
+                if let Some(&c) = profile.artist_clusters.get(seed_artist) {
+                    if c != GenreCluster::Unknown {
+                        *seed_votes
+                            .entry(seed_uri.clone())
+                            .or_default()
+                            .entry(c)
+                            .or_insert(0) += 3;
+                    }
+                }
+            }
+            let cand_artist = primary_artist_key(&track.artists);
+            if let Some(&c) = profile.artist_clusters.get(&cand_artist) {
+                if c != GenreCluster::Unknown {
+                    *seed_votes
+                        .entry(seed_uri.clone())
+                        .or_default()
+                        .entry(c)
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+
+        let seed_dominant: HashMap<String, GenreCluster> = seed_votes
+            .into_iter()
+            .filter_map(|(seed, votes)| {
+                votes
+                    .into_iter()
+                    .max_by_key(|(_, cnt)| *cnt)
+                    .map(|(c, _)| (seed, c))
+            })
+            .collect();
+
+        for (track, seed_uri, _) in &self.candidates {
+            let cand_artist = primary_artist_key(&track.artists);
+            if !cand_artist.is_empty() && !profile.artist_clusters.contains_key(&cand_artist) {
+                if let Some(&c) = seed_dominant.get(seed_uri) {
+                    profile.artist_clusters.insert(cand_artist, c);
+                }
+            }
+        }
+
+        // 3. Rank user's dominant genre clusters by total positive artist affinity
+        let mut cluster_weights: HashMap<GenreCluster, f32> = HashMap::new();
+        for (artist_key, &aff) in &profile.artist_affinity {
+            if aff <= 0.0 || profile.muted_artists.contains(artist_key) {
+                continue;
+            }
+            if let Some(&c) = profile.artist_clusters.get(artist_key) {
+                if c != GenreCluster::Unknown {
+                    *cluster_weights.entry(c).or_insert(0.0) += aff;
+                }
+            }
+        }
+        let mut ranked_clusters: Vec<(GenreCluster, f32)> = cluster_weights.into_iter().collect();
+        ranked_clusters.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        profile.top_clusters = ranked_clusters.into_iter().map(|(c, _)| c).collect();
+
+        profile
+    }
+
+    pub fn resolved_artist_clusters(&self, now_secs: i64) -> Vec<(String, GenreCluster)> {
+        let profile = self.build_taste_profile(now_secs);
+        profile
+            .artist_clusters
+            .into_iter()
+            .filter(|(_, c)| *c != GenreCluster::Unknown)
+            .collect()
+    }
+
+    pub fn resolve_genre_cluster(&self, track: &Track, profile: &TasteProfile) -> GenreCluster {
+        let key = primary_artist_key(&track.artists);
+        if let Some(&c) = profile.artist_clusters.get(&key) {
+            if c != GenreCluster::Unknown {
+                return c;
+            }
+        }
+        for part in track.artists.split(',') {
+            let p = part.trim().to_lowercase();
+            if let Some(&c) = profile.artist_clusters.get(&p) {
+                if c != GenreCluster::Unknown {
+                    return c;
+                }
+            }
+        }
+        // Lightweight fallback from track/album keywords when artist has no tags yet
+        let text = format!("{} {}", track.name, track.album).to_lowercase();
+        if text.contains("metal")
+            || text.contains("hardcore")
+            || text.contains("punk")
+            || text.contains("grunge")
+        {
+            GenreCluster::Heavy
+        } else if text.contains("ambient")
+            || text.contains("lofi")
+            || text.contains("lo-fi")
+            || text.contains("chill")
+            || text.contains("acoustic")
+            || text.contains("piano")
+        {
+            GenreCluster::Chill
+        } else if text.contains("synth")
+            || text.contains("phonk")
+            || text.contains("techno")
+            || text.contains("cyberpunk")
+            || text.contains("remix")
+        {
+            GenreCluster::Electronic
+        } else {
+            GenreCluster::Unknown
+        }
+    }
+
+    pub fn is_blocked(&self, track: &Track, profile: &TasteProfile) -> bool {
+        if profile.disliked_uris.contains(&track.uri) {
+            return true;
+        }
+        let artist_key = primary_artist_key(&track.artists);
+        if !artist_key.is_empty() && profile.muted_artists.contains(&artist_key) {
+            return true;
+        }
+        for part in track.artists.split(',') {
+            let p = part.trim().to_lowercase();
+            if !p.is_empty() && profile.muted_artists.contains(&p) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn summarize(&self, now_secs: i64) -> TasteSummary {
+        let profile = self.build_taste_profile(now_secs);
+        let total_plays = self.history.len();
+        let completed_plays = self.history.iter().filter(|h| h.completed).count();
+        let early_skips = self.history.iter().filter(|h| h.skipped_early).count();
+        let skip_rate_pct = if total_plays > 0 {
+            ((early_skips as f32 / total_plays as f32) * 100.0).round() as u32
+        } else {
+            0
+        };
+
+        let mut bpm_sum = 0.0_f32;
+        let mut bpm_cnt = 0_u32;
+        for ap in self.audio_profiles.values() {
+            if ap.bpm >= 55.0 {
+                bpm_sum += ap.bpm;
+                bpm_cnt += 1;
+            }
+        }
+        let avg_bpm = if bpm_cnt > 0 {
+            (bpm_sum / bpm_cnt as f32).round() as u16
+        } else {
+            0
+        };
+
+        let mut artists: Vec<(String, f32)> = profile
+            .artist_affinity
+            .iter()
+            .filter(|(k, v)| **v > 0.0 && !profile.muted_artists.contains(*k))
+            .map(|(k, v)| {
+                let display = profile
+                    .artist_display_names
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| k.clone());
+                (display, *v)
+            })
+            .collect();
+        artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        artists.truncate(5);
+
+        TasteSummary {
+            total_plays,
+            completed_plays,
+            skip_rate_pct,
+            profiled_tracks: self.audio_profiles.len(),
+            avg_bpm,
+            disliked_count: profile.disliked_uris.len(),
+            muted_artists: profile.muted_artists.len(),
+            top_artists: artists,
+        }
+    }
+
+    /// Resolves `(bpm, energy, bass, mid, treble)` using measured PCM profile,
+    /// falling back to artist average or deterministic lightweight metadata heuristics.
+    pub fn resolve_audio_features(
+        &self,
+        track: &Track,
+        profile: &TasteProfile,
+    ) -> (f32, f32, f32, f32, f32) {
+        if let Some(ap) = self.audio_profiles.get(&track.uri) {
+            let bpm = if ap.bpm >= 55.0 { ap.bpm } else { 112.0 };
+            return (bpm, ap.energy, ap.bass, ap.mid, ap.treble);
+        }
+        let key = primary_artist_key(&track.artists);
+        if let Some(avg) = profile.artist_avg_audio.get(&key) {
+            let bpm = if avg.0 >= 55.0 { avg.0 } else { 112.0 };
+            return (bpm, avg.1, avg.2, avg.3, avg.4);
+        }
+        // Deterministic cold-start prior from genre cluster or title/album/duration hints
+        let cluster = self.resolve_genre_cluster(track, profile);
+        let (mut bpm, mut energy, mut bass, mut mid, mut treble) = match cluster {
+            GenreCluster::Heavy => (138.0, 0.86, 0.78, 0.68, 0.72),
+            GenreCluster::Chill => (82.0, 0.26, 0.32, 0.44, 0.28),
+            GenreCluster::Electronic => (124.0, 0.72, 0.76, 0.52, 0.62),
+            GenreCluster::Indie => (104.0, 0.46, 0.44, 0.52, 0.44),
+            GenreCluster::HipHop => (96.0, 0.62, 0.82, 0.50, 0.46),
+            GenreCluster::Rock => (120.0, 0.68, 0.60, 0.62, 0.58),
+            GenreCluster::Pop => (118.0, 0.64, 0.56, 0.56, 0.58),
+            GenreCluster::Unknown => (112.0, 0.52, 0.48, 0.50, 0.45),
+        };
+        let text = format!("{} {}", track.name, track.album).to_lowercase();
+        if text.contains("acoustic")
+            || text.contains("piano")
+            || text.contains("ambient")
+            || text.contains("lofi")
+            || text.contains("lo-fi")
+            || text.contains("chill")
+            || text.contains("sleep")
+            || text.contains("slowed")
+            || text.contains("reverb")
+        {
+            bpm = 84.0;
+            energy = 0.28;
+            bass = 0.30;
+            mid = 0.45;
+            treble = 0.32;
+        } else if text.contains("remix")
+            || text.contains("club")
+            || text.contains("phonk")
+            || text.contains("techno")
+            || text.contains("metal")
+            || text.contains("rage")
+            || text.contains("gym")
+            || text.contains("hard")
+        {
+            bpm = 138.0;
+            energy = 0.84;
+            bass = 0.82;
+            mid = 0.62;
+            treble = 0.68;
+        } else if text.contains("night")
+            || text.contains("midnight")
+            || text.contains("synth")
+            || text.contains("wave")
+            || text.contains("dark")
+            || text.contains("drive")
+        {
+            bpm = 104.0;
+            energy = 0.46;
+            bass = 0.58;
+            mid = 0.48;
+            treble = 0.34;
+        } else if cluster == GenreCluster::Unknown && track.duration_ms > 280_000 {
+            bpm = 96.0;
+            energy = 0.38;
+        }
+        (bpm, energy, bass, mid, treble)
+    }
+
+    pub fn mood_fit(
+        features: (f32, f32, f32, f32, f32),
+        mood: MoodPreset,
+        current_vibe: Option<(f32, f32, f32, f32, f32)>,
+    ) -> f32 {
+        let (bpm, energy, bass, _mid, treble) = features;
+        let (t_bpm, t_energy, t_bass, t_treble) = match mood {
+            MoodPreset::Focus => (92.0, 0.36, 0.36, 0.38),
+            MoodPreset::Energy => (136.0, 0.82, 0.78, 0.66),
+            MoodPreset::Chill => (82.0, 0.26, 0.34, 0.28),
+            MoodPreset::Night => (102.0, 0.44, 0.58, 0.32),
+            MoodPreset::MatchCurrent => {
+                if let Some((cb, ce, cba, _, ctr)) = current_vibe {
+                    (if cb >= 55.0 { cb } else { 112.0 }, ce, cba, ctr)
+                } else {
+                    (112.0, 0.52, 0.50, 0.45)
+                }
+            }
+        };
+
+        let d_bpm = ((bpm - t_bpm) / 42.0).powi(2);
+        let d_energy = ((energy - t_energy) / 0.34).powi(2);
+        let d_bass = ((bass - t_bass) / 0.40).powi(2);
+        let d_treble = ((treble - t_treble) / 0.42).powi(2);
+        let dist_sq = d_bpm * 0.35 + d_energy * 0.40 + d_bass * 0.15 + d_treble * 0.10;
+        (-dist_sq).exp().clamp(0.0, 1.0)
+    }
+
+    fn unified_pool(&self) -> Vec<Track> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for t in self
+            .candidates
+            .iter()
+            .map(|(t, _, _)| t)
+            .chain(self.top_tracks.iter())
+            .chain(self.liked_tracks.iter())
+            .chain(self.recent_tracks.iter())
+            .chain(self.history.iter().map(|h| &h.track))
+        {
+            if t.uri.starts_with("spotify:track:") && seen.insert(t.uri.clone()) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    /// Generates the virtual `For You` and `Mood` cards displayed on Home v2.
+    pub fn build_virtual_mixes(
+        &self,
+        now_secs: i64,
+        current_track: Option<&Track>,
+        current_vibe: Option<(u16, f32)>,
+    ) -> Vec<HomeMix> {
+        let profile = self.build_taste_profile(now_secs);
+        let mut top_artists: Vec<(String, f32)> = profile
+            .artist_affinity
+            .iter()
+            .filter(|(k, v)| **v > 0.0 && !profile.muted_artists.contains(*k))
+            .map(|(k, v)| {
+                (
+                    profile
+                        .artist_display_names
+                        .get(k)
+                        .cloned()
+                        .unwrap_or_else(|| k.clone()),
+                    *v,
+                )
+            })
+            .collect();
+        top_artists.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let c1 = profile.top_clusters.first().copied();
+        let c2 = profile.top_clusters.get(1).copied();
+
+        let artists_for_cluster = |target: Option<GenreCluster>, parity: usize| -> String {
+            if let Some(cluster) = target {
+                let list: Vec<&str> = top_artists
+                    .iter()
+                    .filter(|(name, _)| {
+                        profile.artist_clusters.get(&name.to_lowercase()).copied() == Some(cluster)
+                    })
+                    .take(3)
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                if !list.is_empty() {
+                    return list.join(", ");
+                }
+            }
+            top_artists
+                .iter()
+                .skip(parity)
+                .step_by(2)
+                .take(3)
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let daily1_artists = artists_for_cluster(c1, 0);
+        let daily2_artists = artists_for_cluster(c2, 1);
+        let daily1_badge = c1
+            .map(|c| format!("✦ {}", c.display_name()))
+            .unwrap_or_else(|| "✦ For You".to_string());
+        let daily2_badge = c2
+            .map(|c| format!("✦ {}", c.display_name()))
+            .unwrap_or_else(|| "✦ For You".to_string());
+
+        let cover_for = |idx: usize| -> Option<String> {
+            self.top_tracks
+                .get(idx)
+                .and_then(|t| t.cover_url.clone())
+                .or_else(|| self.liked_tracks.get(idx).and_then(|t| t.cover_url.clone()))
+                .or_else(|| {
+                    self.candidates
+                        .get(idx)
+                        .and_then(|(t, _, _)| t.cover_url.clone())
+                })
+        };
+
+        let mut mixes = vec![
+            HomeMix {
+                playlist_id: "rec:daily-1".to_string(),
+                playlist_uri: "rec:daily-1".to_string(),
+                title: "Daily Mix 01".to_string(),
+                subtitle: if daily1_artists.is_empty() {
+                    "Personalized blend from your taste graph & radio".to_string()
+                } else {
+                    format!("{daily1_artists} and similar vibes")
+                },
+                seed_badge: daily1_badge,
+                tag_label: "DAILY MIX · 01".to_string(),
+                monogram: "DM · 01".to_string(),
+                track_count: 25,
+                cover_url: cover_for(0),
+                source: HomeMixSource::ForYou,
+            },
+            HomeMix {
+                playlist_id: "rec:daily-2".to_string(),
+                playlist_uri: "rec:daily-2".to_string(),
+                title: "Daily Mix 02".to_string(),
+                subtitle: if daily2_artists.is_empty() {
+                    "Second personal cluster with fresh rotation".to_string()
+                } else {
+                    format!("{daily2_artists} and related radio")
+                },
+                seed_badge: daily2_badge,
+                tag_label: "DAILY MIX · 02".to_string(),
+                monogram: "DM · 02".to_string(),
+                track_count: 25,
+                cover_url: cover_for(1),
+                source: HomeMixSource::ForYou,
+            },
+            HomeMix {
+                playlist_id: "rec:discover".to_string(),
+                playlist_uri: "rec:discover".to_string(),
+                title: "Discover Weekly".to_string(),
+                subtitle: format!(
+                    "Unplayed picks from {} radio candidates · zero repeats",
+                    self.candidates.len()
+                ),
+                seed_badge: "◈ Local AI".to_string(),
+                tag_label: "DISCOVER · NEW".to_string(),
+                monogram: "DW · 26".to_string(),
+                track_count: 25,
+                cover_url: self
+                    .candidates
+                    .first()
+                    .and_then(|(t, _, _)| t.cover_url.clone())
+                    .or_else(|| cover_for(2)),
+                source: HomeMixSource::ForYou,
+            },
+            HomeMix {
+                playlist_id: "rec:fresh".to_string(),
+                playlist_uri: "rec:fresh".to_string(),
+                title: "Fresh Picks".to_string(),
+                subtitle: "Underplayed gems & radio discoveries from favorite artists".to_string(),
+                seed_badge: "⚡ Fresh".to_string(),
+                tag_label: "RELEASE · RADAR".to_string(),
+                monogram: "FR · 25".to_string(),
+                track_count: 25,
+                cover_url: cover_for(3),
+                source: HomeMixSource::ForYou,
+            },
+        ];
+
+        // Mood & Tempo shelf cards
+        for mood in MoodPreset::ALL {
+            let (subtitle, seed_badge, tag_label, monogram, cover) = match mood {
+                MoodPreset::Focus => (
+                    mood.subtitle().to_string(),
+                    "◐ 65–115 BPM".to_string(),
+                    "MOOD · FOCUS".to_string(),
+                    "FOC".to_string(),
+                    cover_for(4),
+                ),
+                MoodPreset::Energy => (
+                    mood.subtitle().to_string(),
+                    "⚡ 118–175 BPM".to_string(),
+                    "MOOD · ENERGY".to_string(),
+                    "NRG".to_string(),
+                    cover_for(5),
+                ),
+                MoodPreset::Chill => (
+                    mood.subtitle().to_string(),
+                    "☾ 60–105 BPM".to_string(),
+                    "MOOD · CHILL".to_string(),
+                    "CHL".to_string(),
+                    cover_for(6),
+                ),
+                MoodPreset::Night => (
+                    mood.subtitle().to_string(),
+                    "★ 75–125 BPM".to_string(),
+                    "MOOD · NIGHT".to_string(),
+                    "NGT".to_string(),
+                    cover_for(7),
+                ),
+                MoodPreset::MatchCurrent => {
+                    let badge = match current_vibe {
+                        Some((bpm, e)) if bpm > 0 => {
+                            let lvl = if e > 0.65 {
+                                "HIGH"
+                            } else if e < 0.35 {
+                                "LOW"
+                            } else {
+                                "MID"
+                            };
+                            format!("◉ {bpm} BPM · {lvl}")
+                        }
+                        _ => "◉ Live BPM".to_string(),
+                    };
+                    let sub = current_track
+                        .map(|t| format!("Matching vibe of {} — {}", t.name, t.artists))
+                        .unwrap_or_else(|| mood.subtitle().to_string());
+                    (
+                        sub,
+                        badge,
+                        "MOOD · MATCH".to_string(),
+                        "VIBE".to_string(),
+                        current_track
+                            .and_then(|t| t.cover_url.clone())
+                            .or_else(|| cover_for(0)),
+                    )
+                }
+            };
+
+            mixes.push(HomeMix {
+                playlist_id: mood.playlist_id(),
+                playlist_uri: mood.playlist_id(),
+                title: mood.label().to_string(),
+                subtitle,
+                seed_badge,
+                tag_label,
+                monogram,
+                track_count: 25,
+                cover_url: cover,
+                source: HomeMixSource::Mood,
+            });
+        }
+
+        mixes
+    }
+
+    /// Generates an ordered, diversity-guarded tracklist for any `rec:*` virtual playlist.
+    pub fn generate_virtual_playlist(
+        &self,
+        playlist_id: &str,
+        now_secs: i64,
+        current_track: Option<&Track>,
+        current_vibe: Option<(u16, f32)>,
+        count: usize,
+    ) -> Vec<Track> {
+        let profile = self.build_taste_profile(now_secs);
+        let pool = self.unified_pool();
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        let live_vibe_tuple = current_track.map(|t| {
+            let mut feat = self.resolve_audio_features(t, &profile);
+            if let Some((bpm, energy)) = current_vibe {
+                if bpm >= 55 {
+                    feat.0 = bpm as f32;
+                }
+                if energy > 0.01 {
+                    feat.1 = energy;
+                }
+            }
+            feat
+        });
+
+        let current_cluster = current_track.map(|t| self.resolve_genre_cluster(t, &profile));
+        let daily1_cluster = profile.top_clusters.first().copied();
+        let daily2_cluster = profile.top_clusters.get(1).copied();
+
+        // Deterministic daily seed so mixes feel fresh each day without jittering every click
+        let day_bucket = (now_secs / 86_400) as u64;
+
+        let mut scored: Vec<(Track, f32)> = Vec::with_capacity(pool.len());
+        for track in pool {
+            if self.is_blocked(&track, &profile) {
+                continue;
+            }
+            let artist_key = primary_artist_key(&track.artists);
+            let cluster = self.resolve_genre_cluster(&track, &profile);
+            let artist_aff = profile.artist_affinity.get(&artist_key).copied().unwrap_or(0.0);
+            let norm_aff = (artist_aff / 6.0).clamp(-1.0, 2.0);
+            let is_liked = profile.liked_uris.contains(&track.uri);
+            let play_count = profile.track_play_counts.get(&track.uri).copied().unwrap_or(0);
+            let skip_count = profile.track_skip_counts.get(&track.uri).copied().unwrap_or(0);
+            let last_played = profile.track_last_played.get(&track.uri).copied().unwrap_or(0);
+            let recently_played = last_played > 0 && (now_secs - last_played) < RECENT_COOLDOWN_SECS;
+
+            let freshness = if recently_played {
+                -1.35
+            } else if play_count == 0 {
+                0.55
+            } else {
+                0.20
+            };
+            let skip_penalty = (skip_count as f32) * 0.95;
+            let jitter = deterministic_jitter(&track.uri, day_bucket) * 0.28;
+
+            let score = if let Some(mood_slug) = playlist_id.strip_prefix("rec:mood:") {
+                let mood = MoodPreset::from_slug(mood_slug).unwrap_or(MoodPreset::Focus);
+                let feat = self.resolve_audio_features(&track, &profile);
+                // Hard genre gate: keep heavy metal / hardcore out of Chill & Focus mixes
+                if matches!(mood, MoodPreset::Chill | MoodPreset::Focus) && cluster.is_heavy() {
+                    continue;
+                }
+                // Hard BPM gate for profiled tracks so out-of-range songs (e.g. 170 BPM in Chill
+                // or 92 BPM Slowed in High Energy) never leak into a mood playlist.
+                let known_bpm = self
+                    .audio_profiles
+                    .get(&track.uri)
+                    .map(|p| p.bpm)
+                    .filter(|&b| b >= 45.0);
+                let mut verified_bpm_bonus = 0.0_f32;
+                if let Some(bpm) = known_bpm {
+                    if let Some((lo, hi)) = mood_bpm_range(mood) {
+                        if bpm < lo - 4.0 || bpm > hi + 4.0 {
+                            continue;
+                        }
+                        if (lo..=hi).contains(&bpm) {
+                            verified_bpm_bonus = 1.25;
+                        }
+                    } else if let Some((target_bpm, _, _, _, _)) = live_vibe_tuple {
+                        if target_bpm >= 55.0 && (bpm - target_bpm).abs() > 28.0 {
+                            continue;
+                        }
+                        if target_bpm >= 55.0 && (bpm - target_bpm).abs() <= 15.0 {
+                            verified_bpm_bonus = 1.1;
+                        }
+                    }
+                }
+                let fit = Self::mood_fit(feat, mood, live_vibe_tuple);
+                let genre_bonus = genre_mood_bonus(cluster, feat.1, mood, current_cluster);
+                // Emphasize mood & genre fit strongly so high artist affinity never leaks metal into Chill
+                fit * 3.6
+                    + genre_bonus
+                    + verified_bpm_bonus
+                    + norm_aff * 0.42
+                    + freshness * 0.55
+                    - skip_penalty
+                    + jitter
+            } else {
+                match playlist_id {
+                    "rec:discover" => {
+                        // Strongly prefer unplayed, non-liked radio candidates
+                        let novelty = if !is_liked && play_count == 0 {
+                            2.4
+                        } else if play_count == 0 {
+                            1.1
+                        } else {
+                            -1.2
+                        };
+                        novelty + norm_aff * 1.15 + freshness - skip_penalty + jitter
+                    }
+                    "rec:fresh" => {
+                        let low_plays = if play_count <= 1 { 1.5 } else { -0.5 };
+                        low_plays + norm_aff * 1.35 + freshness - skip_penalty + jitter
+                    }
+                    "rec:daily-2" => {
+                        // Prefer dominant genre cluster #2 when available, else fallback to odd artist hash
+                        let cluster_bonus = if let (Some(c1), Some(c2)) = (daily1_cluster, daily2_cluster) {
+                            if cluster == c2 {
+                                2.4
+                            } else if cluster == c1 {
+                                -2.2
+                            } else if cluster != GenreCluster::Unknown {
+                                -0.35
+                            } else if fnv1a_hash(&artist_key) % 2 == 1 {
+                                0.35
+                            } else {
+                                -0.35
+                            }
+                        } else if fnv1a_hash(&artist_key) % 2 == 1 {
+                            1.25
+                        } else {
+                            -0.45
+                        };
+                        cluster_bonus
+                            + norm_aff * 1.40
+                            + if is_liked { 0.45 } else { 0.15 }
+                            + freshness
+                            - skip_penalty
+                            + jitter
+                    }
+                    _ => {
+                        // rec:daily-1 default: dominant genre cluster #1 when available
+                        let cluster_bonus = if let (Some(c1), Some(c2)) = (daily1_cluster, daily2_cluster) {
+                            if cluster == c1 {
+                                2.4
+                            } else if cluster == c2 {
+                                -2.2
+                            } else if cluster != GenreCluster::Unknown {
+                                -0.35
+                            } else if fnv1a_hash(&artist_key) % 2 == 0 {
+                                0.35
+                            } else {
+                                -0.35
+                            }
+                        } else if fnv1a_hash(&artist_key) % 2 == 0 {
+                            1.25
+                        } else {
+                            -0.45
+                        };
+                        cluster_bonus
+                            + norm_aff * 1.45
+                            + if is_liked { 0.50 } else { 0.15 }
+                            + freshness
+                            - skip_penalty
+                            + jitter
+                    }
+                }
+            };
+
+            scored.push((track, score));
+        }
+
+        apply_diversity_ranking(scored, count, 2)
+    }
+
+    /// Ranks candidates for endless Smart Queue (Autoplay).
+    pub fn rank_autoplay_candidates(
+        &self,
+        raw_candidates: &[Track],
+        exclude_uris: &HashSet<String>,
+        now_secs: i64,
+        current_vibe: Option<(f32, f32, f32, f32, f32)>,
+        count: usize,
+    ) -> Vec<Track> {
+        let profile = self.build_taste_profile(now_secs);
+        let mut seen = HashSet::new();
+        let mut scored = Vec::new();
+
+        for track in raw_candidates
+            .iter()
+            .chain(self.candidates.iter().map(|(t, _, _)| t))
+        {
+            if !track.uri.starts_with("spotify:track:")
+                || exclude_uris.contains(&track.uri)
+                || !seen.insert(track.uri.clone())
+                || self.is_blocked(track, &profile)
+            {
+                continue;
+            }
+
+            let last_played = profile.track_last_played.get(&track.uri).copied().unwrap_or(0);
+            if last_played > 0 && (now_secs - last_played) < RECENT_COOLDOWN_SECS {
+                continue;
+            }
+
+            let artist_key = primary_artist_key(&track.artists);
+            let artist_aff = profile.artist_affinity.get(&artist_key).copied().unwrap_or(0.0);
+            let norm_aff = (artist_aff / 6.0).clamp(-1.0, 2.0);
+            let skip_count = profile.track_skip_counts.get(&track.uri).copied().unwrap_or(0);
+            let vibe_fit = if current_vibe.is_some() {
+                let feat = self.resolve_audio_features(track, &profile);
+                Self::mood_fit(feat, MoodPreset::MatchCurrent, current_vibe)
+            } else {
+                0.5
+            };
+            let novelty = if profile.track_play_counts.get(&track.uri).copied().unwrap_or(0) == 0 {
+                0.45
+            } else {
+                0.10
+            };
+            let jitter = deterministic_jitter(&track.uri, (now_secs / 600) as u64) * 0.25;
+
+            let score = norm_aff * 1.2 + vibe_fit * 1.6 + novelty - (skip_count as f32) * 1.1 + jitter;
+            scored.push((track.clone(), score));
+        }
+
+        apply_diversity_ranking(scored, count, 2)
+    }
+}
+
+/// Greedy MMR-lite diversity pass:
+/// - Never places two tracks by the same primary artist back-to-back (when alternatives exist).
+/// - Caps any single artist to `max_per_artist` tracks in the output list.
+fn apply_diversity_ranking(
+    mut scored: Vec<(Track, f32)>,
+    count: usize,
+    max_per_artist: usize,
+) -> Vec<Track> {
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out: Vec<Track> = Vec::with_capacity(count);
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut last_artist = String::new();
+    let mut deferred: Vec<Track> = Vec::new();
+
+    for (track, _) in scored {
+        if out.len() >= count {
+            break;
+        }
+        let artist = primary_artist_key(&track.artists);
+        let cur_count = artist_counts.get(&artist).copied().unwrap_or(0);
+        if cur_count >= max_per_artist {
+            continue;
+        }
+        if !last_artist.is_empty() && artist == last_artist {
+            deferred.push(track);
+            continue;
+        }
+        *artist_counts.entry(artist.clone()).or_insert(0) += 1;
+        last_artist = artist;
+        out.push(track);
+    }
+
+    // Fill remaining slots from deferred if pool was small
+    for track in deferred {
+        if out.len() >= count {
+            break;
+        }
+        let artist = primary_artist_key(&track.artists);
+        let cur_count = artist_counts.get(&artist).copied().unwrap_or(0);
+        if cur_count < max_per_artist {
+            *artist_counts.entry(artist).or_insert(0) += 1;
+            out.push(track);
+        }
+    }
+
+    out
+}
+
+fn mood_bpm_range(mood: MoodPreset) -> Option<(f32, f32)> {
+    match mood {
+        MoodPreset::Focus => Some((65.0, 115.0)),
+        MoodPreset::Energy => Some((118.0, 175.0)),
+        MoodPreset::Chill => Some((60.0, 105.0)),
+        MoodPreset::Night => Some((75.0, 125.0)),
+        MoodPreset::MatchCurrent => None,
+    }
+}
+
+fn genre_mood_bonus(
+    cluster: GenreCluster,
+    energy: f32,
+    mood: MoodPreset,
+    current_cluster: Option<GenreCluster>,
+) -> f32 {
+    match mood {
+        MoodPreset::Chill => match cluster {
+            GenreCluster::Chill => 1.8,
+            GenreCluster::Indie => 0.85,
+            GenreCluster::Electronic if energy > 0.68 => -2.4,
+            GenreCluster::Heavy => -8.0,
+            GenreCluster::Rock if energy > 0.65 => -1.5,
+            _ => 0.0,
+        },
+        MoodPreset::Focus => match cluster {
+            GenreCluster::Chill => 1.4,
+            GenreCluster::Electronic if energy <= 0.65 => 1.0,
+            GenreCluster::Indie => 0.65,
+            GenreCluster::Heavy => -6.0,
+            _ => 0.0,
+        },
+        MoodPreset::Energy => match cluster {
+            GenreCluster::Heavy => 1.6,
+            GenreCluster::Electronic => 1.1,
+            GenreCluster::HipHop => 0.6,
+            GenreCluster::Rock => 0.5,
+            GenreCluster::Chill => -3.5,
+            _ => 0.0,
+        },
+        MoodPreset::Night => match cluster {
+            GenreCluster::Electronic => 1.25,
+            GenreCluster::Indie => 0.95,
+            GenreCluster::Chill => 0.7,
+            GenreCluster::HipHop => 0.4,
+            GenreCluster::Heavy => -2.8,
+            _ => 0.0,
+        },
+        MoodPreset::MatchCurrent => match current_cluster {
+            Some(cur) if cur != GenreCluster::Unknown && cluster == cur => 1.8,
+            Some(GenreCluster::Chill) if cluster.is_heavy() => -3.2,
+            Some(GenreCluster::Heavy) if cluster == GenreCluster::Chill => -3.2,
+            _ => 0.0,
+        },
+    }
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn deterministic_jitter(uri: &str, salt: u64) -> f32 {
+    let h = fnv1a_hash(uri) ^ salt.wrapping_mul(0x9e3779b97f4a7c15);
+    ((h & 0xffff) as f32) / 65535.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(id: &str, name: &str, artist: &str) -> Track {
+        Track {
+            id: id.into(),
+            uri: format!("spotify:track:{id}"),
+            name: name.into(),
+            artists: artist.into(),
+            album: "Album".into(),
+            duration_ms: 210_000,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn blocks_disliked_tracks_and_muted_artists() {
+        let mut data = RecEngineData::default();
+        let t1 = mk_track("1", "Song A", "Artist One");
+        let t2 = mk_track("2", "Song B", "Muted Band");
+        let t3 = mk_track("3", "Song C", "Good Artist");
+        data.candidates = vec![
+            (t1.clone(), "seed".into(), "radio".into()),
+            (t2.clone(), "seed".into(), "radio".into()),
+            (t3.clone(), "seed".into(), "radio".into()),
+        ];
+        data.feedback = vec![
+            FeedbackEntry {
+                target_uri: t1.uri.clone(),
+                target_type: "track".into(),
+                kind: FeedbackKind::Dislike,
+                label: t1.name.clone(),
+                created_at: 100,
+            },
+            FeedbackEntry {
+                target_uri: "muted band".into(),
+                target_type: "artist".into(),
+                kind: FeedbackKind::MuteArtist,
+                label: "Muted Band".into(),
+                created_at: 101,
+            },
+        ];
+
+        let res = data.generate_virtual_playlist("rec:discover", 10_000, None, None, 10);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].uri, t3.uri);
+    }
+
+    #[test]
+    fn early_skips_penalize_and_completions_boost_artist_affinity() {
+        let mut data = RecEngineData::default();
+        let loved = mk_track("1", "Loved", "Alpha");
+        let skipped = mk_track("2", "Skipped", "Beta");
+        data.history = vec![
+            PlayHistoryEntry {
+                track: loved,
+                started_at: 1_000_000,
+                listened_ms: 190_000,
+                completed: true,
+                skipped_early: false,
+                source_context: "liked".into(),
+            },
+            PlayHistoryEntry {
+                track: skipped,
+                started_at: 1_000_050,
+                listened_ms: 5_000,
+                completed: false,
+                skipped_early: true,
+                source_context: "radio".into(),
+            },
+        ];
+
+        let profile = data.build_taste_profile(1_000_100);
+        assert!(profile.artist_affinity["alpha"] > 1.5);
+        assert!(profile.artist_affinity["beta"] < -1.0);
+    }
+
+    #[test]
+    fn mood_fit_prefers_matching_bpm_and_energy() {
+        let chill_feat = (82.0, 0.24, 0.30, 0.42, 0.25);
+        let energy_feat = (142.0, 0.88, 0.84, 0.65, 0.70);
+
+        let chill_on_chill = RecEngineData::mood_fit(chill_feat, MoodPreset::Chill, None);
+        let energy_on_chill = RecEngineData::mood_fit(energy_feat, MoodPreset::Chill, None);
+        assert!(chill_on_chill > energy_on_chill + 0.4);
+
+        let energy_on_energy = RecEngineData::mood_fit(energy_feat, MoodPreset::Energy, None);
+        let chill_on_energy = RecEngineData::mood_fit(chill_feat, MoodPreset::Energy, None);
+        assert!(energy_on_energy > chill_on_energy + 0.4);
+    }
+
+    #[test]
+    fn diversity_guard_prevents_back_to_back_same_artist() {
+        let scored = vec![
+            (mk_track("1", "A1", "SameArtist"), 10.0),
+            (mk_track("2", "A2", "SameArtist"), 9.5),
+            (mk_track("3", "A3", "SameArtist"), 9.0),
+            (mk_track("4", "B1", "OtherArtist"), 8.0),
+            (mk_track("5", "C1", "ThirdArtist"), 7.0),
+        ];
+        let ranked = apply_diversity_ranking(scored, 5, 2);
+        assert_eq!(ranked.len(), 4); // max 2 for SameArtist + B1 + C1
+        assert_ne!(
+            primary_artist_key(&ranked[0].artists),
+            primary_artist_key(&ranked[1].artists)
+        );
+    }
+
+    #[test]
+    fn discover_mix_prioritizes_unplayed_non_liked_candidates() {
+        let mut data = RecEngineData::default();
+        let liked = mk_track("1", "Old Favorite", "Artist A");
+        let fresh = mk_track("2", "Brand New", "Artist B");
+        data.liked_tracks = vec![liked.clone()];
+        data.candidates = vec![(fresh.clone(), "seed".into(), "radio".into())];
+        data.history = vec![PlayHistoryEntry {
+            track: liked.clone(),
+            started_at: 99_900,
+            listened_ms: 200_000,
+            completed: true,
+            skipped_early: false,
+            source_context: "liked".into(),
+        }];
+
+        let mix = data.generate_virtual_playlist("rec:discover", 100_000, None, None, 5);
+        assert_eq!(mix[0].uri, fresh.uri);
+    }
+
+    #[test]
+    fn chill_mood_excludes_heavy_metal_even_with_high_affinity() {
+        let mut data = RecEngineData::default();
+        let metal = mk_track("m1", "My Own Summer", "Deftones");
+        let indie = mk_track("i1", "Lovers Rock", "TV Girl");
+        data.top_tracks = vec![metal.clone(), indie.clone()];
+        data.artist_genres
+            .insert("deftones".into(), vec!["nu metal".into(), "alternative metal".into()]);
+        data.artist_genres
+            .insert("tv girl".into(), vec!["indie pop".into(), "bedroom pop".into()]);
+
+        let chill = data.generate_virtual_playlist("rec:mood:chill", 100_000, None, None, 10);
+        assert_eq!(chill.len(), 1);
+        assert_eq!(chill[0].uri, indie.uri);
+    }
+
+    #[test]
+    fn daily_mixes_segregate_by_genre_clusters() {
+        let mut data = RecEngineData::default();
+        let m1 = mk_track("m1", "Be Quiet", "Deftones");
+        let m2 = mk_track("m2", "Duality", "Slipknot");
+        let i1 = mk_track("i1", "Louise", "TV Girl");
+        let i2 = mk_track("i2", "Witches", "Alice Phoebe Lou");
+        data.top_tracks = vec![m1.clone(), m2.clone(), i1.clone(), i2.clone()];
+        data.artist_genres
+            .insert("deftones".into(), vec!["nu metal".into()]);
+        data.artist_genres
+            .insert("slipknot".into(), vec!["nu metal".into()]);
+        data.artist_genres
+            .insert("tv girl".into(), vec!["indie pop".into()]);
+        data.artist_genres
+            .insert("alice phoebe lou".into(), vec!["indie".into()]);
+
+        let dm1 = data.generate_virtual_playlist("rec:daily-1", 100_000, None, None, 2);
+        let dm2 = data.generate_virtual_playlist("rec:daily-2", 100_000, None, None, 2);
+        let dm1_artists: HashSet<String> = dm1.iter().map(|t| primary_artist_key(&t.artists)).collect();
+        let dm2_artists: HashSet<String> = dm2.iter().map(|t| primary_artist_key(&t.artists)).collect();
+        assert!(dm1_artists.is_disjoint(&dm2_artists));
+    }
+
+    #[test]
+    fn mood_mixes_enforce_bpm_range_for_profiled_tracks() {
+        let mut data = RecEngineData::default();
+        let slow = mk_track("s1", "La Vie En Rose", "Artist Slow");
+        let fast = mk_track("f1", "Blyskit", "Artist Fast");
+        let mid_slow = mk_track("m1", "starly - Slowed", "Artist Mid");
+        let energy = mk_track("e1", "Driving Beat", "Artist Energy");
+        data.liked_tracks = vec![slow.clone(), fast.clone(), mid_slow.clone(), energy.clone()];
+
+        let mk_prof = |uri: &str, bpm: f32, energy: f32| TrackAudioProfile {
+            track_uri: uri.to_string(),
+            bpm,
+            energy,
+            bass: 0.5,
+            mid: 0.5,
+            treble: 0.5,
+            sample_count: 10_000,
+            updated_at: 100_000,
+        };
+        data.audio_profiles
+            .insert(slow.uri.clone(), mk_prof(&slow.uri, 76.0, 0.25));
+        data.audio_profiles
+            .insert(fast.uri.clone(), mk_prof(&fast.uri, 170.0, 0.72));
+        data.audio_profiles
+            .insert(mid_slow.uri.clone(), mk_prof(&mid_slow.uri, 92.0, 0.45));
+        data.audio_profiles
+            .insert(energy.uri.clone(), mk_prof(&energy.uri, 136.0, 0.85));
+
+        let chill = data.generate_virtual_playlist("rec:mood:chill", 100_000, None, None, 10);
+        let chill_uris: HashSet<&str> = chill.iter().map(|t| t.uri.as_str()).collect();
+        assert!(chill_uris.contains(slow.uri.as_str()));
+        assert!(!chill_uris.contains(fast.uri.as_str()));
+        assert!(!chill_uris.contains(energy.uri.as_str()));
+
+        let hi = data.generate_virtual_playlist("rec:mood:energy", 100_000, None, None, 10);
+        let hi_uris: HashSet<&str> = hi.iter().map(|t| t.uri.as_str()).collect();
+        assert!(hi_uris.contains(energy.uri.as_str()));
+        assert!(!hi_uris.contains(mid_slow.uri.as_str()));
+        assert!(!hi_uris.contains(slow.uri.as_str()));
+    }
+}

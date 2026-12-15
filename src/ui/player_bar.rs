@@ -346,6 +346,44 @@ impl SpotiflowApp {
                                                         },
                                                     ),
                                             ),
+                                    )
+                                    // Smart Queue Autoplay toggle (a)
+                                    .child(
+                                        div()
+                                            .id("bar-autoplay")
+                                            .occlude()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if self.autoplay_enabled {
+                                                theme.accent_connected
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .bg(if self.autoplay_enabled {
+                                                theme.surface_selected
+                                            } else {
+                                                theme.surface_panel
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if self.autoplay_enabled {
+                                                theme.accent_connected
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme.accent_connected))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window);
+                                                let next = !this.autoplay_enabled;
+                                                this.autoplay_enabled = next;
+                                                this.bridge.send(UiCommand::SetAutoplay(next));
+                                                cx.notify();
+                                            }))
+                                            .child("∞ AUTO"),
                                     ),
                             )
                             // ScrubberRow
@@ -467,10 +505,27 @@ impl SpotiflowApp {
                                     ),
                             )
                             .child(
-                                svg()
-                                    .path("icons/volume.svg")
-                                    .size(px(16.0))
-                                    .text_color(theme.text_secondary),
+                                div()
+                                    .id("bar-mute-btn")
+                                    .occlude()
+                                    .p(px(4.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.surface_elevated))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_mute(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/volume.svg")
+                                            .size(px(16.0))
+                                            .text_color(if vol_clamped <= 0.005 {
+                                                theme.accent_liked
+                                            } else {
+                                                theme.text_secondary
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
@@ -578,16 +633,48 @@ impl SpotiflowApp {
                     .child(div().flex_1().min_w(px(8.0)))
                     .child(
                         div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(12.0))
-                            .text_color(theme.chrome_subtle)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(if self.active_section == NavSection::Home {
-                                "Space Play/Pause · h/j/k/l Mixes · / Search · v Viz · d Devices · ? Help"
-                            } else {
-                                "Space Play/Pause · j/k Move · / Search · v Viz · d Devices · R Similar · ? Help"
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.chrome_subtle)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(if self.active_section == NavSection::Home {
+                                        "Space Play · h/j/k/l Mixes · Tab Filter · F Flow · / Search · v Viz · d Devices"
+                                    } else {
+                                        "Space Play · j/k Move · h/l Seek · f Like · v Viz · d Devices · R Similar"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("statusbar-manual-btn")
+                                    .occlude()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.chrome_surface)
+                                    .border_1()
+                                    .border_color(if self.overlay == OverlayKind::Manual {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.chrome_border
+                                    })
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.chrome_text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_manual(cx);
+                                    }))
+                                    .child("? Help"),
+                            ),
                     ),
             )
     }

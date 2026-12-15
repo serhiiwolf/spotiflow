@@ -1,3 +1,4 @@
+use crate::audio_output::{AudioOutputControl, DynamicRodioSink};
 use crate::audio_viz::AudioVizTap;
 use crate::config::AppConfig;
 use crate::models::{
@@ -23,10 +24,7 @@ use librespot::{
     },
     oauth::OAuthClientBuilder,
     playback::{
-        audio_backend::{self, Sink, SinkResult},
         config::{AudioFormat, Bitrate, PlayerConfig},
-        convert::Converter,
-        decoder::AudioPacket,
         mixer::{self, MixerConfig},
         player::{Player, PlayerEvent},
     },
@@ -41,30 +39,6 @@ const AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024; // 256 MB bounded disk c
 const LIBRESPOT_REDIRECT_URI: &str = "http://127.0.0.1:8898/login";
 const MAX_TRACK_WINDOW: usize = 250;
 
-struct TapSink {
-    inner: Box<dyn Sink>,
-    tap: Arc<AudioVizTap>,
-}
-
-impl Sink for TapSink {
-    fn start(&mut self) -> SinkResult<()> {
-        self.tap.reset();
-        self.inner.start()
-    }
-
-    fn stop(&mut self) -> SinkResult<()> {
-        self.tap.reset();
-        self.inner.stop()
-    }
-
-    fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
-        if let AudioPacket::Samples(ref samples) = packet {
-            self.tap.push_stereo_f64(samples);
-        }
-        self.inner.write(packet, converter)
-    }
-}
-
 /// Returns true when a `librespot` / `Spirc` error indicates a dead command channel or
 /// invalidated session (e.g. after a long pause, idle disconnect, or sleep/wake), so the
 /// core loop can transparently reconnect and retry the command.
@@ -76,6 +50,12 @@ pub fn is_recoverable_player_error(err: &anyhow::Error) -> bool {
         || msg.contains("shutdown")
         || msg.contains("broken pipe")
         || msg.contains("not connected")
+}
+
+pub enum PlayerInternalEvent {
+    Disconnected(u64),
+    TrackChanged(Track),
+    EndOfTrack,
 }
 
 pub struct NativePlayer {
@@ -93,10 +73,11 @@ impl NativePlayer {
         config: &AppConfig,
         event_tx: Sender<CoreEvent>,
         viz_tap: Arc<AudioVizTap>,
+        audio_output: Arc<AudioOutputControl>,
         initial_volume: f32,
         initial_snapshot: Option<PlaybackSnapshot>,
         conn_id: u64,
-        disconnected_tx: UnboundedSender<u64>,
+        internal_tx: UnboundedSender<PlayerInternalEvent>,
     ) -> Result<Self> {
         let _ = event_tx
             .send(CoreEvent::PlayerConnectionChanged(ConnectionState::Connecting))
@@ -154,8 +135,6 @@ impl NativePlayer {
             }
         };
 
-        let sink_builder = audio_backend::find(None)
-            .ok_or_else(|| anyhow!("No compatible audio output backend found"))?;
         let mixer_builder =
             mixer::find(None).ok_or_else(|| anyhow!("No software mixer available"))?;
         let mixer = mixer_builder(MixerConfig::default())
@@ -163,15 +142,17 @@ impl NativePlayer {
 
         let session = Session::new(session_config, Some(cache));
         let tap_for_sink = viz_tap.clone();
+        let output_for_sink = audio_output.clone();
         let player = Player::new(
             player_config,
             session.clone(),
             mixer.get_soft_volume(),
             move || {
-                Box::new(TapSink {
-                    inner: sink_builder(None, audio_format),
-                    tap: tap_for_sink.clone(),
-                })
+                Box::new(DynamicRodioSink::new(
+                    output_for_sink.clone(),
+                    tap_for_sink.clone(),
+                    audio_format,
+                ))
             },
         );
 
@@ -192,10 +173,11 @@ impl NativePlayer {
         // Spawn Spotify Connect event loop and watch for unexpected termination (e.g. idle pause disconnect)
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_task = alive.clone();
+        let disc_tx = internal_tx.clone();
         tokio::spawn(async move {
             spirc_task.await;
             alive_for_task.store(false, Ordering::SeqCst);
-            let _ = disconnected_tx.send(conn_id);
+            let _ = disc_tx.send(PlayerInternalEvent::Disconnected(conn_id));
         });
 
         let mut seed_snap = initial_snapshot.unwrap_or_default();
@@ -214,9 +196,19 @@ impl NativePlayer {
                         let track = track_from_audio_item(&audio_item);
                         let mut snap = state_clone.lock().await;
                         snap.duration_ms = track.duration_ms;
-                        snap.current_track = Some(track);
+                        if let Some(pos) = find_queue_index(&snap.queue, snap.queue_index, &track) {
+                            snap.queue_index = Some(pos);
+                        } else {
+                            snap.queue = vec![track.clone()];
+                            snap.queue_index = Some(0);
+                        }
+                        snap.current_track = Some(track.clone());
                         snap.is_loading = false;
+                        let _ = internal_tx.send(PlayerInternalEvent::TrackChanged(track));
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
+                    }
+                    PlayerEvent::EndOfTrack { .. } => {
+                        let _ = internal_tx.send(PlayerInternalEvent::EndOfTrack);
                     }
                     PlayerEvent::Loading { position_ms, .. } => {
                         let mut snap = state_clone.lock().await;
@@ -530,6 +522,29 @@ impl NativePlayer {
             .map_err(|e| anyhow!("set_volume failed: {e}"))
     }
 
+    pub async fn append_to_queue_state(&self, extra: Vec<Track>) -> PlaybackSnapshot {
+        let mut snap = self.state.lock().await;
+        for t in extra {
+            if !snap.queue.iter().any(|existing| existing.uri == t.uri) {
+                snap.queue.push(t);
+            }
+        }
+        snap.clone()
+    }
+
+    pub async fn replace_queue_state(&self, tracks: Vec<Track>) -> PlaybackSnapshot {
+        let mut snap = self.state.lock().await;
+        if !tracks.is_empty() {
+            let pos = snap
+                .current_track
+                .as_ref()
+                .and_then(|cur| find_queue_index(&tracks, None, cur));
+            snap.queue = tracks;
+            snap.queue_index = pos.or(Some(0));
+        }
+        snap.clone()
+    }
+
     pub fn shutdown(&self) {
         self.alive.store(false, Ordering::SeqCst);
         self.player_events_handle.abort();
@@ -774,6 +789,65 @@ fn strip_html_entities(input: &str) -> String {
         .to_string()
 }
 
+/// Resolves up to `max_tracks` tracks from Spotify's personalized `spclient` radio
+/// (`/inspiredby-mix/v2/seed_to_playlist/...`) for a given seed track.
+pub async fn fetch_radio_tracks_via_librespot(
+    session: &Session,
+    seed: &Track,
+    max_tracks: usize,
+) -> Vec<Track> {
+    let Ok(sp_id) = SpotifyId::from_base62(&seed.id) else {
+        return Vec::new();
+    };
+    let sp_uri = if seed.uri.starts_with("spotify:episode:") {
+        SpotifyUri::Episode { id: sp_id }
+    } else {
+        SpotifyUri::Track { id: sp_id }
+    };
+    let Ok(raw_bytes) = session.spclient().get_radio_for_track(&sp_uri).await else {
+        return Vec::new();
+    };
+    let Ok(raw_json) = std::str::from_utf8(&raw_bytes) else {
+        return Vec::new();
+    };
+    let Some(playlist_id) = extract_first_playlist_id(raw_json) else {
+        return Vec::new();
+    };
+    let Ok(pl_sp_id) = SpotifyId::from_base62(&playlist_id) else {
+        return Vec::new();
+    };
+    let pl_uri = SpotifyUri::Playlist {
+        user: None,
+        id: pl_sp_id,
+    };
+    let Ok(pl) = LibrespotPlaylist::get(session, &pl_uri).await else {
+        return Vec::new();
+    };
+
+    let uris: Vec<SpotifyUri> = pl
+        .contents
+        .items
+        .iter()
+        .map(|it| it.id.clone())
+        .filter(|u| matches!(u, SpotifyUri::Track { .. }))
+        .take(max_tracks)
+        .collect();
+
+    let mut set = JoinSet::new();
+    for (idx, uri) in uris.into_iter().enumerate() {
+        let sess = session.clone();
+        set.spawn(async move { (idx, resolve_single_uri(&sess, &uri).await) });
+    }
+    let mut ordered = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(pair) = joined {
+            ordered.push(pair);
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered.into_iter().filter_map(|(_, t)| t).collect()
+}
+
 /// Fetches ALL tracks of ANY playlist (including Spotify editorial / third-party 403 playlists)
 /// directly via librespot's authenticated `spclient` protocol, streaming chunks progressively.
 pub async fn fetch_playlist_via_librespot(
@@ -910,6 +984,39 @@ async fn resolve_single_uri(session: &Session, uri: &SpotifyUri) -> Option<Track
     }
 }
 
+/// Finds the best matching index for `track` inside `queue`, preferring the immediate
+/// next/current/previous slots relative to `current_index` (handling duplicate tracks in a
+/// playlist cleanly) and falling back to exact URI then relink-safe metadata matching.
+pub(crate) fn find_queue_index(
+    queue: &[Track],
+    current_index: Option<usize>,
+    track: &Track,
+) -> Option<usize> {
+    if let Some(cur) = current_index {
+        if let Some(next_t) = queue.get(cur + 1) {
+            if next_t.matches_playback(track) {
+                return Some(cur + 1);
+            }
+        }
+        if let Some(cur_t) = queue.get(cur) {
+            if cur_t.matches_playback(track) {
+                return Some(cur);
+            }
+        }
+        if cur > 0 {
+            if let Some(prev_t) = queue.get(cur - 1) {
+                if prev_t.matches_playback(track) {
+                    return Some(cur - 1);
+                }
+            }
+        }
+    }
+    queue
+        .iter()
+        .position(|t| t.uri == track.uri)
+        .or_else(|| queue.iter().position(|t| t.matches_playback(track)))
+}
+
 fn track_from_audio_item(item: &AudioItem) -> Track {
     let (artists, album) = match &item.unique_fields {
         UniqueFields::Track { artists, album, .. } => {
@@ -982,10 +1089,39 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_first_playlist_id, is_recoverable_player_error, normalize_spotify_uri,
-        strip_html_entities,
+        extract_first_playlist_id, find_queue_index, is_recoverable_player_error,
+        normalize_spotify_uri, strip_html_entities,
     };
+    use crate::models::Track;
     use anyhow::anyhow;
+
+    fn sample_track(id: &str, name: &str, artists: &str, duration_ms: u32) -> Track {
+        Track {
+            id: id.to_string(),
+            uri: format!("spotify:track:{id}"),
+            name: name.to_string(),
+            artists: artists.to_string(),
+            album: "Test Album".to_string(),
+            duration_ms,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn queue_index_advances_and_handles_relinked_tracks() {
+        let t1 = sample_track("aaa", "Nightcall", "Kavinsky", 258_000);
+        let t2 = sample_track("bbb", "Resonance", "HOME", 212_000);
+        let t3 = sample_track("aaa", "Nightcall", "Kavinsky", 258_000); // duplicate in playlist
+        let queue = vec![t1.clone(), t2.clone(), t3.clone()];
+
+        // Normal advance 0 -> 1
+        assert_eq!(find_queue_index(&queue, Some(0), &t2), Some(1));
+        // Duplicate at index 2 is chosen when advancing from index 1
+        assert_eq!(find_queue_index(&queue, Some(1), &t3), Some(2));
+        // Relinked URI (different Spotify ID, same song/artist/duration) matches index 1
+        let t2_relinked = sample_track("zzz_relinked", "Resonance", "HOME, Extra", 212_500);
+        assert_eq!(find_queue_index(&queue, Some(0), &t2_relinked), Some(1));
+    }
 
     #[test]
     fn detects_recoverable_channel_closed_errors() {

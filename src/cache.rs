@@ -1,4 +1,7 @@
-use crate::models::{HomeMix, HomeMixSource, Playlist, Track};
+use crate::models::{
+    FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, PlayHistoryEntry, Playlist, Track,
+    TrackAudioProfile,
+};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
@@ -52,6 +55,71 @@ impl MetadataCache {
                 track_count INTEGER NOT NULL,
                 cover_url TEXT,
                 source TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id TEXT NOT NULL,
+                track_uri TEXT NOT NULL,
+                name TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                cover_url TEXT,
+                started_at INTEGER NOT NULL,
+                listened_ms INTEGER NOT NULL,
+                completed INTEGER NOT NULL,
+                skipped_early INTEGER NOT NULL,
+                source_context TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_play_history_started
+                ON play_history (started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS track_feedback (
+                target_uri TEXT PRIMARY KEY,
+                target_type TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS track_audio_profile (
+                track_uri TEXT PRIMARY KEY,
+                bpm REAL NOT NULL,
+                energy REAL NOT NULL,
+                bass REAL NOT NULL,
+                mid REAL NOT NULL,
+                treble REAL NOT NULL,
+                sample_count INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rec_candidates (
+                track_uri TEXT PRIMARY KEY,
+                track_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                artists TEXT NOT NULL,
+                album TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                cover_url TEXT,
+                seed_uri TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rec_candidates_fetched
+                ON rec_candidates (fetched_at DESC);
+
+            CREATE TABLE IF NOT EXISTS artist_genres (
+                artist_key TEXT PRIMARY KEY,
+                genres_csv TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rec_playlist_meta (
+                playlist_id TEXT PRIMARY KEY,
+                day_bucket INTEGER NOT NULL,
+                seed_uri TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
             ",
@@ -224,6 +292,447 @@ impl MetadataCache {
         }
         Ok((out, latest_ts))
     }
+
+    pub fn record_play(&mut self, entry: &PlayHistoryEntry) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO play_history
+             (track_id, track_uri, name, artists, album, duration_ms, cover_url, started_at, listened_ms, completed, skipped_early, source_context)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                entry.track.id,
+                entry.track.uri,
+                entry.track.name,
+                entry.track.artists,
+                entry.track.album,
+                entry.track.duration_ms,
+                entry.track.cover_url,
+                entry.started_at,
+                entry.listened_ms,
+                if entry.completed { 1i64 } else { 0i64 },
+                if entry.skipped_early { 1i64 } else { 0i64 },
+                entry.source_context,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_play_history(&self, limit: usize) -> Result<Vec<PlayHistoryEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_id, track_uri, name, artists, album, duration_ms, cover_url,
+                    started_at, listened_ms, completed, skipped_early, source_context
+             FROM play_history
+             ORDER BY started_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(PlayHistoryEntry {
+                track: Track {
+                    id: row.get(0)?,
+                    uri: row.get(1)?,
+                    name: row.get(2)?,
+                    artists: row.get(3)?,
+                    album: row.get(4)?,
+                    duration_ms: row.get(5)?,
+                    cover_url: row.get(6)?,
+                },
+                started_at: row.get(7)?,
+                listened_ms: row.get(8)?,
+                completed: row.get::<_, i64>(9)? != 0,
+                skipped_early: row.get::<_, i64>(10)? != 0,
+                source_context: row.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_feedback(&mut self, entry: &FeedbackEntry) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO track_feedback (target_uri, target_type, kind, label, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entry.target_uri,
+                entry.target_type,
+                entry.kind.as_str(),
+                entry.label,
+                entry.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn pop_latest_feedback(&mut self) -> Result<Option<FeedbackEntry>> {
+        let latest: Option<FeedbackEntry> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT target_uri, target_type, kind, label, created_at
+                 FROM track_feedback
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([], |row| {
+                let kind_raw: String = row.get(2)?;
+                Ok(FeedbackEntry {
+                    target_uri: row.get(0)?,
+                    target_type: row.get(1)?,
+                    kind: FeedbackKind::from_str(&kind_raw),
+                    label: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?;
+            match rows.next() {
+                Some(r) => Some(r?),
+                None => None,
+            }
+        };
+        if let Some(ref entry) = latest {
+            self.conn.execute(
+                "DELETE FROM track_feedback WHERE target_uri = ?1",
+                params![entry.target_uri],
+            )?;
+        }
+        Ok(latest)
+    }
+
+    pub fn load_feedback(&self) -> Result<Vec<FeedbackEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_uri, target_type, kind, label, created_at
+             FROM track_feedback
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let kind_raw: String = row.get(2)?;
+            Ok(FeedbackEntry {
+                target_uri: row.get(0)?,
+                target_type: row.get(1)?,
+                kind: FeedbackKind::from_str(&kind_raw),
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Marker `sample_count` threshold indicating an authoritative API-sourced BPM
+    /// (ReccoBeats / Deezer) that passive PCM estimation must never overwrite.
+    pub const API_PROFILE_SAMPLE_COUNT: u32 = 10_000;
+
+    pub fn upsert_audio_profile(&mut self, profile: &TrackAudioProfile) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO track_audio_profile (track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                bpm = CASE
+                    WHEN track_audio_profile.sample_count >= 10000 AND track_audio_profile.bpm >= 50.0
+                        THEN track_audio_profile.bpm
+                    WHEN excluded.bpm > 0.0 AND track_audio_profile.bpm > 0.0
+                        THEN (track_audio_profile.bpm * 0.65 + excluded.bpm * 0.35)
+                    WHEN excluded.bpm > 0.0 THEN excluded.bpm
+                    ELSE track_audio_profile.bpm
+                END,
+                energy = CASE
+                    WHEN track_audio_profile.sample_count >= 10000
+                        THEN track_audio_profile.energy
+                    ELSE track_audio_profile.energy * 0.65 + excluded.energy * 0.35
+                END,
+                bass = track_audio_profile.bass * 0.65 + excluded.bass * 0.35,
+                mid = track_audio_profile.mid * 0.65 + excluded.mid * 0.35,
+                treble = track_audio_profile.treble * 0.65 + excluded.treble * 0.35,
+                sample_count = CASE
+                    WHEN track_audio_profile.sample_count >= 10000
+                        THEN track_audio_profile.sample_count
+                    ELSE track_audio_profile.sample_count + excluded.sample_count
+                END,
+                updated_at = excluded.updated_at",
+            params![
+                profile.track_uri,
+                profile.bpm,
+                profile.energy,
+                profile.bass,
+                profile.mid,
+                profile.treble,
+                profile.sample_count,
+                profile.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Saves an authoritative external API BPM/energy profile (ReccoBeats / Deezer).
+    /// Overwrites any prior passive PCM estimate and marks `sample_count >= 10_000`.
+    pub fn upsert_api_audio_profile(
+        &mut self,
+        track_uri: &str,
+        bpm: f32,
+        energy: Option<f32>,
+        updated_at: i64,
+    ) -> Result<()> {
+        let energy_val = energy.unwrap_or(0.55).clamp(0.05, 1.0);
+        let has_energy = if energy.is_some() { 1 } else { 0 };
+        self.conn.execute(
+            "INSERT INTO track_audio_profile (track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at)
+             VALUES (?1, ?2, ?3, 0.5, 0.5, 0.5, ?4, ?5)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                bpm = CASE
+                    WHEN excluded.bpm >= 40.0 THEN excluded.bpm
+                    ELSE track_audio_profile.bpm
+                END,
+                energy = CASE
+                    WHEN ?6 = 1 THEN excluded.energy
+                    ELSE track_audio_profile.energy
+                END,
+                sample_count = MAX(track_audio_profile.sample_count, ?4),
+                updated_at = excluded.updated_at",
+            params![
+                track_uri,
+                bpm,
+                energy_val,
+                Self::API_PROFILE_SAMPLE_COUNT,
+                updated_at,
+                has_energy,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_rec_playlist_snapshot(
+        &mut self,
+        playlist_id: &str,
+        day_bucket: i64,
+        seed_uri: &str,
+        tracks: &[Track],
+        updated_at: i64,
+    ) -> Result<()> {
+        let key = format!("rec_snap:{playlist_id}");
+        self.save_tracks(&key, tracks)?;
+        self.conn.execute(
+            "INSERT INTO rec_playlist_meta (playlist_id, day_bucket, seed_uri, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(playlist_id) DO UPDATE SET
+                day_bucket = excluded.day_bucket,
+                seed_uri = excluded.seed_uri,
+                updated_at = excluded.updated_at",
+            params![playlist_id, day_bucket, seed_uri, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_rec_playlist_snapshot(
+        &self,
+        playlist_id: &str,
+        expected_day_bucket: i64,
+    ) -> Result<Option<(Vec<Track>, String)>> {
+        let meta: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT day_bucket, seed_uri FROM rec_playlist_meta WHERE playlist_id = ?1",
+                params![playlist_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        let Some((day_bucket, seed_uri)) = meta else {
+            return Ok(None);
+        };
+        if day_bucket != expected_day_bucket {
+            return Ok(None);
+        }
+        let key = format!("rec_snap:{playlist_id}");
+        let tracks = self.load_tracks(&key)?;
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((tracks, seed_uri)))
+    }
+
+    pub fn clear_rec_playlist_snapshots(&mut self, playlist_id: Option<&str>) -> Result<()> {
+        match playlist_id {
+            Some(id) => {
+                let key = format!("rec_snap:{id}");
+                self.conn.execute(
+                    "DELETE FROM collection_tracks WHERE collection_key = ?1",
+                    params![key],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM rec_playlist_meta WHERE playlist_id = ?1",
+                    params![id],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM collection_tracks WHERE collection_key LIKE 'rec_snap:%'",
+                    [],
+                )?;
+                self.conn.execute("DELETE FROM rec_playlist_meta", [])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_audio_profiles(&self) -> Result<Vec<TrackAudioProfile>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at
+             FROM track_audio_profile",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TrackAudioProfile {
+                track_uri: row.get(0)?,
+                bpm: row.get(1)?,
+                energy: row.get(2)?,
+                bass: row.get(3)?,
+                mid: row.get(4)?,
+                treble: row.get(5)?,
+                sample_count: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_rec_candidates(
+        &mut self,
+        seed_uri: &str,
+        source_kind: &str,
+        tracks: &[Track],
+        fetched_at: i64,
+    ) -> Result<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO rec_candidates
+                 (track_uri, track_id, name, artists, album, duration_ms, cover_url, seed_uri, source_kind, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for t in tracks {
+                if !t.uri.starts_with("spotify:track:") {
+                    continue;
+                }
+                stmt.execute(params![
+                    t.uri,
+                    t.id,
+                    t.name,
+                    t.artists,
+                    t.album,
+                    t.duration_ms,
+                    t.cover_url,
+                    seed_uri,
+                    source_kind,
+                    fetched_at,
+                ])?;
+            }
+        }
+        // Keep candidate pool bounded to the 1,200 freshest tracks
+        tx.execute(
+            "DELETE FROM rec_candidates WHERE track_uri NOT IN (
+                SELECT track_uri FROM rec_candidates ORDER BY fetched_at DESC LIMIT 1200
+            )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_rec_candidates(&self, limit: usize) -> Result<Vec<(Track, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_id, track_uri, name, artists, album, duration_ms, cover_url, seed_uri, source_kind
+             FROM rec_candidates
+             ORDER BY fetched_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok((
+                Track {
+                    id: row.get(0)?,
+                    uri: row.get(1)?,
+                    name: row.get(2)?,
+                    artists: row.get(3)?,
+                    album: row.get(4)?,
+                    duration_ms: row.get(5)?,
+                    cover_url: row.get(6)?,
+                },
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+    pub fn upsert_artist_genres(
+        &mut self,
+        items: &[(String, Vec<String>)],
+        updated_at: i64,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO artist_genres (artist_key, genres_csv, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(artist_key) DO UPDATE SET
+                    genres_csv = excluded.genres_csv,
+                    updated_at = excluded.updated_at",
+            )?;
+            for (artist_key, genres) in items {
+                let key = artist_key.trim().to_lowercase();
+                if key.is_empty() || genres.is_empty() {
+                    continue;
+                }
+                let csv = genres
+                    .iter()
+                    .map(|g| g.trim().to_lowercase())
+                    .filter(|g| !g.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if !csv.is_empty() {
+                    stmt.execute(params![key, csv, updated_at])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_artist_genres(&self) -> Result<std::collections::HashMap<String, Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT artist_key, genres_csv FROM artist_genres")?;
+        let rows = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let csv: String = row.get(1)?;
+            Ok((key, csv))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for r in rows {
+            let (key, csv) = r?;
+            let list: Vec<String> = csv
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !list.is_empty() {
+                out.insert(key, list);
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +785,95 @@ mod tests {
         let (loaded_mixes, ts) = cache.load_home_mixes().unwrap();
         assert_eq!(loaded_mixes, mixes);
         assert_eq!(ts, Some(1_700_000_000));
+
+        // Recommendation tables round-trip
+        let hist = crate::models::PlayHistoryEntry {
+            track: tracks[0].clone(),
+            started_at: 1_700_000_100,
+            listened_ms: 160_000,
+            completed: true,
+            skipped_early: false,
+            source_context: "liked".into(),
+        };
+        cache.record_play(&hist).unwrap();
+        let loaded_hist = cache.load_play_history(10).unwrap();
+        assert_eq!(loaded_hist.len(), 1);
+        assert!(loaded_hist[0].completed);
+
+        let fb = crate::models::FeedbackEntry {
+            target_uri: "spotify:track:t1".into(),
+            target_type: "track".into(),
+            kind: crate::models::FeedbackKind::Dislike,
+            label: "Track 1".into(),
+            created_at: 1_700_000_200,
+        };
+        cache.save_feedback(&fb).unwrap();
+        assert_eq!(cache.load_feedback().unwrap().len(), 1);
+        assert_eq!(cache.pop_latest_feedback().unwrap(), Some(fb));
+        assert!(cache.load_feedback().unwrap().is_empty());
+
+        let prof = crate::models::TrackAudioProfile {
+            track_uri: "spotify:track:t1".into(),
+            bpm: 124.0,
+            energy: 0.72,
+            bass: 0.65,
+            mid: 0.50,
+            treble: 0.42,
+            sample_count: 20,
+            updated_at: 1_700_000_300,
+        };
+        cache.upsert_audio_profile(&prof).unwrap();
+        let loaded_profs = cache.load_audio_profiles().unwrap();
+        assert_eq!(loaded_profs.len(), 1);
+        assert!((loaded_profs[0].bpm - 124.0).abs() < 0.01);
+
+        cache
+            .save_rec_candidates("spotify:track:seed", "radio", &tracks, 1_700_000_400)
+            .unwrap();
+        assert_eq!(cache.load_rec_candidates(10).unwrap().len(), 1);
+
+        // API BPM profile must upgrade passive PCM BPM and resist subsequent passive overwrites
+        cache
+            .upsert_api_audio_profile("spotify:track:t1", 128.5, Some(0.81), 1_700_000_500)
+            .unwrap();
+        let after_api = cache.load_audio_profiles().unwrap();
+        assert!((after_api[0].bpm - 128.5).abs() < 0.01);
+        assert!(after_api[0].sample_count >= MetadataCache::API_PROFILE_SAMPLE_COUNT);
+
+        cache
+            .upsert_audio_profile(&crate::models::TrackAudioProfile {
+                track_uri: "spotify:track:t1".into(),
+                bpm: 91.0,
+                energy: 0.30,
+                bass: 0.40,
+                mid: 0.40,
+                treble: 0.40,
+                sample_count: 15,
+                updated_at: 1_700_000_600,
+            })
+            .unwrap();
+        let after_passive = cache.load_audio_profiles().unwrap();
+        assert!((after_passive[0].bpm - 128.5).abs() < 0.01);
+
+        // Virtual playlist snapshot persists for the same day_bucket and invalidates on day change / clear
+        cache
+            .save_rec_playlist_snapshot("rec:daily-1", 20_000, "seed1", &tracks, 1_700_000_700)
+            .unwrap();
+        let snap = cache
+            .load_rec_playlist_snapshot("rec:daily-1", 20_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.0, tracks);
+        assert_eq!(snap.1, "seed1");
+        assert!(cache
+            .load_rec_playlist_snapshot("rec:daily-1", 20_001)
+            .unwrap()
+            .is_none());
+        cache.clear_rec_playlist_snapshots(None).unwrap();
+        assert!(cache
+            .load_rec_playlist_snapshot("rec:daily-1", 20_000)
+            .unwrap()
+            .is_none());
 
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);

@@ -19,6 +19,36 @@ impl Track {
         }
         format_ms(self.duration_ms)
     }
+
+    /// Returns `true` if `self` and `other` represent the same track, accounting for
+    /// Spotify track relinking where `librespot` may play an equivalent URI with the
+    /// same title, primary artist, and duration.
+    pub fn matches_playback(&self, other: &Track) -> bool {
+        if self.uri == other.uri {
+            return true;
+        }
+        if self.name.is_empty() || !self.name.eq_ignore_ascii_case(&other.name) {
+            return false;
+        }
+        let a1 = self
+            .artists
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        let a2 = other
+            .artists
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        if a1.is_empty() || !a1.eq_ignore_ascii_case(a2) {
+            return false;
+        }
+        self.duration_ms == 0
+            || other.duration_ms == 0
+            || self.duration_ms.abs_diff(other.duration_ms) <= 3_000
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +66,187 @@ pub struct TopArtist {
     pub name: String,
     pub uri: String,
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+/// Coarse macro-genre bucket used for mood segregation, Daily Mix clustering,
+/// and compact UI genre badges in track tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GenreCluster {
+    Heavy,
+    Electronic,
+    Chill,
+    Indie,
+    HipHop,
+    Rock,
+    Pop,
+    Unknown,
+}
+
+impl GenreCluster {
+    pub fn label(self) -> &'static str {
+        match self {
+            GenreCluster::Heavy => "METAL",
+            GenreCluster::Electronic => "SYNTH",
+            GenreCluster::Chill => "CHILL",
+            GenreCluster::Indie => "INDIE",
+            GenreCluster::HipHop => "HIP-HOP",
+            GenreCluster::Rock => "ROCK",
+            GenreCluster::Pop => "POP",
+            GenreCluster::Unknown => "",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            GenreCluster::Heavy => "Metal & Heavy",
+            GenreCluster::Electronic => "Electronic & Synth",
+            GenreCluster::Chill => "Chill & Ambient",
+            GenreCluster::Indie => "Indie & Alt",
+            GenreCluster::HipHop => "Hip-Hop & R&B",
+            GenreCluster::Rock => "Rock",
+            GenreCluster::Pop => "Pop",
+            GenreCluster::Unknown => "Mixed",
+        }
+    }
+
+    pub fn is_heavy(self) -> bool {
+        matches!(self, GenreCluster::Heavy)
+    }
+
+    /// Maps a list of raw Spotify genre tags (e.g. `["nu metal", "alternative metal"]`)
+    /// into a single macro-genre bucket.
+    pub fn classify(genres: &[String]) -> Self {
+        if genres.is_empty() {
+            return GenreCluster::Unknown;
+        }
+        let mut heavy = 0i32;
+        let mut electronic = 0i32;
+        let mut chill = 0i32;
+        let mut indie = 0i32;
+        let mut hiphop = 0i32;
+        let mut rock = 0i32;
+        let mut pop = 0i32;
+
+        for raw in genres {
+            let g = raw.to_lowercase();
+            // Heavy / Metal / Punk / Hardcore (checked first so "nu metal" / "post-hardcore" win over generic "rock")
+            if g.contains("metal")
+                || g.contains("hardcore")
+                || g.contains("punk")
+                || g.contains("grunge")
+                || g.contains("screamo")
+                || g.contains("thrash")
+                || g.contains("djent")
+                || g.contains("deathcore")
+                || g.contains("metalcore")
+                || g.contains("sludge")
+                || g.contains("doom")
+                || g.contains("grind")
+                || g.contains("emo")
+                || g.contains("hard rock")
+            {
+                // post-punk leans indie/darkwave rather than pure metal
+                if g.contains("post-punk") || g.contains("coldwave") || g.contains("darkwave") {
+                    indie += 2;
+                    electronic += 1;
+                } else {
+                    heavy += 3;
+                }
+            }
+            if g.contains("chill")
+                || g.contains("ambient")
+                || g.contains("lofi")
+                || g.contains("lo-fi")
+                || g.contains("acoustic")
+                || g.contains("piano")
+                || g.contains("jazz")
+                || g.contains("downtempo")
+                || g.contains("trip hop")
+                || g.contains("trip-hop")
+                || g.contains("classical")
+                || g.contains("folk")
+                || g.contains("bossa")
+                || g.contains("sleep")
+                || g.contains("instrumental")
+                || g.contains("singer-songwriter")
+                || g.contains("singer/songwriter")
+                || g.contains("new age")
+            {
+                chill += 3;
+            }
+            if g.contains("synth")
+                || g.contains("wave")
+                || g.contains("electronic")
+                || g.contains("techno")
+                || g.contains("house")
+                || g.contains("phonk")
+                || g.contains("dnb")
+                || g.contains("drum and bass")
+                || g.contains("idm")
+                || g.contains("breakcore")
+                || g.contains("jungle")
+                || g.contains("edm")
+                || g.contains("trance")
+                || g.contains("electro")
+                || g.contains("cyber")
+                || g.contains("hyperpop")
+                || g.contains("industrial")
+                || g.contains("dubstep")
+                || g.contains("rave")
+            {
+                electronic += 2;
+            }
+            if g.contains("indie")
+                || g.contains("shoegaze")
+                || g.contains("dream pop")
+                || g.contains("bedroom")
+                || g.contains("psychedelic")
+                || g.contains("garage")
+                || g.contains("art pop")
+                || g.contains("chamber pop")
+                || g.contains("alternative")
+                || g.contains("surf")
+            {
+                indie += 2;
+            }
+            if g.contains("hip hop")
+                || g.contains("hip-hop")
+                || g.contains("rap")
+                || g.contains("trap")
+                || g.contains("r&b")
+                || g.contains("rnb")
+                || g.contains("soul")
+                || g.contains("funk")
+                || g.contains("drill")
+                || g.contains("grime")
+            {
+                hiphop += 2;
+            }
+            if g.contains("rock") || g.contains("britpop") || g.contains("blues") {
+                rock += 1;
+            }
+            if g.contains("pop") || g.contains("disco") || g.contains("dance") {
+                pop += 1;
+            }
+        }
+
+        let candidates = [
+            (GenreCluster::Heavy, heavy),
+            (GenreCluster::Chill, chill),
+            (GenreCluster::Electronic, electronic),
+            (GenreCluster::Indie, indie),
+            (GenreCluster::HipHop, hiphop),
+            (GenreCluster::Rock, rock),
+            (GenreCluster::Pop, pop),
+        ];
+        candidates
+            .into_iter()
+            .max_by_key(|(_, score)| *score)
+            .and_then(|(c, s)| if s > 0 { Some(c) } else { None })
+            .unwrap_or(GenreCluster::Unknown)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,8 +258,16 @@ pub struct SpotifyDevice {
     pub volume_percent: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioOutputDevice {
+    pub name: String,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeMixSource {
+    ForYou,
+    Mood,
     TopTrack,
     TopArtist,
     RecentTrack,
@@ -58,6 +277,8 @@ pub enum HomeMixSource {
 impl HomeMixSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            HomeMixSource::ForYou => "for_you",
+            HomeMixSource::Mood => "mood",
             HomeMixSource::TopTrack => "top",
             HomeMixSource::TopArtist => "artist",
             HomeMixSource::RecentTrack => "recent",
@@ -67,6 +288,8 @@ impl HomeMixSource {
 
     pub fn from_str(raw: &str) -> Self {
         match raw {
+            "for_you" => HomeMixSource::ForYou,
+            "mood" => HomeMixSource::Mood,
             "artist" => HomeMixSource::TopArtist,
             "recent" => HomeMixSource::RecentTrack,
             "liked" => HomeMixSource::LikedSeed,
@@ -78,10 +301,141 @@ impl HomeMixSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeMixFilter {
     All,
+    ForYou,
+    Moods,
     TopSeeds,
     ArtistSeeds,
     RecentSeeds,
     LikedSeeds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoodPreset {
+    Focus,
+    Energy,
+    Chill,
+    Night,
+    MatchCurrent,
+}
+
+impl MoodPreset {
+    pub const ALL: [MoodPreset; 5] = [
+        MoodPreset::Focus,
+        MoodPreset::Energy,
+        MoodPreset::Chill,
+        MoodPreset::Night,
+        MoodPreset::MatchCurrent,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            MoodPreset::Focus => "focus",
+            MoodPreset::Energy => "energy",
+            MoodPreset::Chill => "chill",
+            MoodPreset::Night => "night",
+            MoodPreset::MatchCurrent => "match",
+        }
+    }
+
+    pub fn playlist_id(self) -> String {
+        format!("rec:mood:{}", self.slug())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MoodPreset::Focus => "Focus Flow",
+            MoodPreset::Energy => "High Energy",
+            MoodPreset::Chill => "Chill Drift",
+            MoodPreset::Night => "Night Drive",
+            MoodPreset::MatchCurrent => "Match Current Vibe",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            MoodPreset::Focus => "65–115 BPM · steady energy for deep work",
+            MoodPreset::Energy => "118–175 BPM · punchy bass & driving tempo",
+            MoodPreset::Chill => "60–105 BPM · laid-back warmth & soft highs",
+            MoodPreset::Night => "75–125 BPM · nocturnal groove & low glare",
+            MoodPreset::MatchCurrent => "Dynamic BPM & energy match from playing track",
+        }
+    }
+
+    pub fn from_slug(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "focus" | "work" | "study" => Some(MoodPreset::Focus),
+            "energy" | "hype" | "workout" | "gym" => Some(MoodPreset::Energy),
+            "chill" | "relax" | "calm" => Some(MoodPreset::Chill),
+            "night" | "late" | "drive" => Some(MoodPreset::Night),
+            "match" | "current" | "vibe" | "same" => Some(MoodPreset::MatchCurrent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackAudioProfile {
+    pub track_uri: String,
+    pub bpm: f32,
+    pub energy: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    pub sample_count: u32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayHistoryEntry {
+    pub track: Track,
+    pub started_at: i64,
+    pub listened_ms: u32,
+    pub completed: bool,
+    pub skipped_early: bool,
+    pub source_context: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedbackKind {
+    Dislike,
+    MuteArtist,
+}
+
+impl FeedbackKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FeedbackKind::Dislike => "dislike",
+            FeedbackKind::MuteArtist => "mute",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Self {
+        match raw {
+            "mute" => FeedbackKind::MuteArtist,
+            _ => FeedbackKind::Dislike,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackEntry {
+    pub target_uri: String,
+    pub target_type: String,
+    pub kind: FeedbackKind,
+    pub label: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TasteSummary {
+    pub total_plays: usize,
+    pub completed_plays: usize,
+    pub skip_rate_pct: u32,
+    pub profiled_tracks: usize,
+    pub avg_bpm: u16,
+    pub disliked_count: usize,
+    pub muted_artists: usize,
+    pub top_artists: Vec<(String, f32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +542,15 @@ pub enum UiCommand {
     SetVolume(f32),
     SetShuffle(bool),
     SetRepeat(RepeatMode),
+    SetAutoplay(bool),
+    TriggerAutoplay,
+    DislikeTrack(Track),
+    MuteArtist {
+        artist_name: String,
+    },
+    UndoLastFeedback,
+    PlayMoodMix(MoodPreset),
+    LoadTasteSummary,
     QueueSimilar {
         seed: Track,
         count: usize,
@@ -210,6 +573,8 @@ pub enum UiCommand {
         device_id: String,
         device_name: String,
     },
+    LoadAudioOutputs,
+    SetAudioOutput(Option<String>),
     Search(String),
     PrefetchCovers(Vec<String>),
     Shutdown,
@@ -236,6 +601,11 @@ pub enum CoreEvent {
     },
     SeedRadioReady(HomeMix),
     DevicesLoaded(Vec<SpotifyDevice>),
+    AudioOutputsLoaded {
+        devices: Vec<AudioOutputDevice>,
+        selected: Option<String>,
+        active: Option<String>,
+    },
     PlaylistTracksLoaded {
         playlist_id: String,
         tracks: Vec<Track>,
@@ -248,6 +618,19 @@ pub enum CoreEvent {
     },
     SearchResultsLoaded { query: String, tracks: Vec<Track> },
     SimilarTracksReady { seed_name: String, tracks: Vec<Track> },
+    AutoplayChanged(bool),
+    AutoplayQueued { seed_name: String, tracks: Vec<Track> },
+    FeedbackUpdated {
+        disliked_uris: Vec<String>,
+        muted_artists: Vec<String>,
+        can_undo: bool,
+    },
+    TasteSummaryLoaded(TasteSummary),
+    CurrentAudioProfileUpdated { bpm: u16, energy: f32 },
+    TrackMetadataSynced {
+        track_bpms: Vec<(String, u16)>,
+        artist_genres: Vec<(String, GenreCluster)>,
+    },
     TrackLikeUpdated { uri: String, liked: bool },
     CoversCached(Vec<(String, PathBuf)>),
 }

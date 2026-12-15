@@ -148,12 +148,7 @@ impl SpotiflowApp {
                                     .hover(|s| s.border_color(theme.accent_primary))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.focus_handle.focus(window);
-                                        this.overlay = if this.overlay == OverlayKind::BrandMenu {
-                                            OverlayKind::None
-                                        } else {
-                                            OverlayKind::BrandMenu
-                                        };
-                                        cx.notify();
+                                        this.toggle_brand_menu(cx);
                                     }))
                                     .child(
                                         div()
@@ -248,9 +243,7 @@ impl SpotiflowApp {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
                                             this.focus_handle.focus(window);
-                                            this.search_query.clear();
-                                            this.search_results.clear();
-                                            cx.notify();
+                                            this.clear_search(cx);
                                         }))
                                         .child("×"),
                                 )
@@ -335,12 +328,7 @@ impl SpotiflowApp {
                                     .hover(|s| s.border_color(theme.accent_primary))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.focus_handle.focus(window);
-                                        this.overlay = if this.overlay == OverlayKind::ThemeMenu {
-                                            OverlayKind::None
-                                        } else {
-                                            OverlayKind::ThemeMenu
-                                        };
-                                        cx.notify();
+                                        this.toggle_theme_menu(cx);
                                     }))
                                     .child(
                                         svg()

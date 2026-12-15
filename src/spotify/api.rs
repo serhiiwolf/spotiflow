@@ -379,11 +379,19 @@ impl SpotifyWebApi {
 
     /// Fetches the user's Top Artists for generating personalized Artist Radio stations on Home v2.
     pub async fn top_artists(&self, limit: usize) -> Result<Vec<TopArtist>> {
+        self.top_artists_with_range(limit, "short_term").await
+    }
+
+    pub async fn top_artists_with_range(
+        &self,
+        limit: usize,
+        time_range: &str,
+    ) -> Result<Vec<TopArtist>> {
         let clamped = limit.clamp(1, 50);
         let resp = self
             .http
             .get(format!(
-                "{API_BASE}/me/top/artists?limit={clamped}&time_range=short_term"
+                "{API_BASE}/me/top/artists?limit={clamped}&time_range={time_range}"
             ))
             .bearer_auth(&self.access_token)
             .send()
@@ -418,11 +426,22 @@ impl SpotifyWebApi {
                     .and_then(|img| img.get("url"))
                     .and_then(|v| v.as_str())
                     .map(String::from);
+                let genres = item
+                    .get("genres")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|g| g.as_str().map(|s| s.trim().to_lowercase()))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 out.push(TopArtist {
                     id: id.to_string(),
                     name,
                     uri,
                     image_url,
+                    genres,
                 });
             }
         }

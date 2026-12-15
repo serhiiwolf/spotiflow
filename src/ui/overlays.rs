@@ -4,17 +4,28 @@ use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
 use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
-const COMMAND_HINTS: [(&str, &str, &str); 10] = [
+const COMMAND_HINTS: [(&str, &str, &str); 21] = [
     (":man", "Open full Keybindings & Command Manual (?)", "man"),
-    (":devices", "Open Spotify Connect device switcher (d)", "devices"),
-    (":viz [1-9]", "Open fullscreen real-time audio visualizer overlay", "viz"),
-    (":theme <scheme>", "Switch color scheme (gruvbox-dark | gruvbox-light | redbull-suzuka)", "theme "),
-    (":pl <query>", "Jump to playlist by name or open Playlists", "pl "),
-    (":recently", "Open Recently Played tracks history", "recently"),
-    (":top", "Open your Top Tracks ranking", "top"),
-    (":similar <count>", "Queue radio tracks matching current song", "similar 5"),
-    (":v <0-100 | +10>", "Set or adjust playback volume", "v "),
-    (":player start|stop", "Connect or stop built-in librespot audio engine", "player start"),
+    (":discover", "Open Local Discover Weekly mix", "discover"),
+    (":mood <focus|energy|chill|night|match>", "Play BPM & energy matched Mood mix", "mood "),
+    (":autoplay [on|off|now]", "Toggle endless Smart Queue (a) or fill now", "autoplay "),
+    (":dislike | :mute-artist", "Hide track (x) or artist from recommendations", "dislike"),
+    (":taste", "Show local SQLite Taste Profile & avg BPM", "taste"),
+    (":devices [name]", "Open Connect picker (d) or transfer to device", "devices"),
+    (":viz [1-9|extra|normal]", "Open visualizer, switch mode, or set quality", "viz"),
+    (":viz sync <ms|+20>", "Adjust speaker-sync delay (default 480 ms)", "viz sync "),
+    (":theme <scheme|next>", "Switch color scheme or cycle (t / T)", "theme "),
+    (":pl <query|refresh>", "Jump to playlist, open Playlists, or refresh", "pl "),
+    (":home [all|top|artists|refresh]", "Jump to Home, filter mixes, or refresh seeds", "home "),
+    (":seek <+10|-10|1:30>", "Seek playback relative or to timestamp", "seek "),
+    (":v <0-100|+10|-10>", "Set or adjust playback volume", "v "),
+    (":mute | :unmute", "Mute or unmute audio playback (m)", "mute"),
+    (":like | :unlike", "Like or unlike active track (f)", "like"),
+    (":flow | :seed", "Play Instant Flow (F) or Seed Radio (g)", "flow"),
+    (":similar <count>", "Queue radio tracks matching current song (R)", "similar 5"),
+    (":s <query|clear>", "Search Spotify or clear query (/ / Ctrl+L)", "s "),
+    (":player start|stop|toggle", "Control built-in librespot engine (Ctrl+P)", "player "),
+    (":auth | :sync | :fs", "Re-auth Spotify, sync playlists, fullscreen", "auth"),
 ];
 
 impl SpotiflowApp {
@@ -42,8 +53,8 @@ impl SpotiflowApp {
     /// Figma `Overlay — Spotiflow Title Menu` (`43:1147`, 256px width anchored top-left under `♬ spotiflow ▾`)
     fn render_brand_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let recent_active = self.active_section == NavSection::Recent;
-        let top_active = self.active_section == NavSection::TopTracks;
+        let recent_active = self.active_section == NavSection::Recent || self.overlay_cursor == 0;
+        let top_active = self.active_section == NavSection::TopTracks || self.overlay_cursor == 1;
 
         let menu_row = |id: &'static str,
                         icon_path: &'static str,
@@ -218,6 +229,7 @@ impl SpotiflowApp {
 
         let options = ThemeKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
             let active = self.theme_kind == kind;
+            let cursor = self.overlay_cursor == ix;
             let dots = kind.preview_dots();
 
             let row = div()
@@ -231,10 +243,14 @@ impl SpotiflowApp {
                 .gap(px(10.0))
                 .cursor_pointer();
 
-            let styled = if active {
+            let styled = if cursor || active {
                 row.bg(theme.surface_selected)
                     .border_1()
-                    .border_color(theme.accent_primary)
+                    .border_color(if cursor {
+                        theme.accent_primary
+                    } else {
+                        theme.border_strong
+                    })
             } else {
                 row.hover(|s| s.bg(theme.surface_elevated))
             };
@@ -374,7 +390,18 @@ impl SpotiflowApp {
         let theme = self.theme();
         let display_cmd = format!("{}|", self.command_input);
 
-        let hint_rows = COMMAND_HINTS.iter().enumerate().map(|(ix, (syntax, desc, fill))| {
+        let query = self.command_input.trim().to_lowercase();
+        let filtered_hints: Vec<_> = COMMAND_HINTS
+            .iter()
+            .filter(|(syntax, desc, _)| {
+                query.is_empty()
+                    || syntax.to_lowercase().contains(&query)
+                    || desc.to_lowercase().contains(&query)
+            })
+            .take(12)
+            .collect();
+
+        let hint_rows = filtered_hints.into_iter().enumerate().map(|(ix, (syntax, desc, fill))| {
             let is_first = ix == 0;
             let fill_str = (*fill).to_string();
             div()
@@ -558,6 +585,7 @@ impl SpotiflowApp {
                         .map(|v| format!("{v}%"))
                         .unwrap_or_default();
                     let active = dev.is_active;
+                    let cursor = self.overlay_cursor == ix + 1;
 
                     let base = div()
                         .id(("connect-device-row", ix))
@@ -570,7 +598,11 @@ impl SpotiflowApp {
                         .gap(px(9.0))
                         .cursor_pointer();
 
-                    let styled = if active {
+                    let styled = if cursor {
+                        base.bg(theme.surface_selected)
+                            .border_1()
+                            .border_color(theme.accent_primary)
+                    } else if active {
                         base.bg(theme.surface_selected)
                             .border_1()
                             .border_color(theme.accent_connected)
@@ -756,9 +788,15 @@ impl SpotiflowApp {
                             .px(px(10.0))
                             .py(px(9.0))
                             .rounded(px(6.0))
-                            .bg(theme.surface_elevated)
+                            .bg(if self.overlay_cursor == 0 {
+                                theme.surface_selected
+                            } else {
+                                theme.surface_elevated
+                            })
                             .border_1()
-                            .border_color(if local_connected {
+                            .border_color(if self.overlay_cursor == 0 {
+                                theme.accent_primary
+                            } else if local_connected {
                                 theme.accent_connected
                             } else {
                                 theme.border_default
@@ -910,46 +948,56 @@ impl SpotiflowApp {
                 .children(items)
         };
 
-        const PLAYBACK_KEYS: [(&str, &str); 8] = [
-            ("Space", "Play / Pause current track"),
-            ("n  /  >", "Next track in queue"),
-            ("p  /  <", "Previous track"),
-            ("+  /  -", "Adjust volume ±5%"),
-            ("m", "Mute / Unmute audio"),
-            ("s", "Toggle Shuffle mode"),
-            ("r", "Cycle Repeat (Off / Context / Track)"),
-            ("d", "Open Spotify Connect Devices picker"),
+        const PLAYBACK_KEYS: [(&str, &str); 11] = [
+            ("Space", "Play / Pause current track (:play)"),
+            ("n/> · p/<", "Next / Previous track (:next / :prev)"),
+            ("h/l · ←/→", "Seek ±10s (Shift+←/→ in Viz, :seek)"),
+            ("+ / -", "Adjust volume ±5% (:v <0-100|+10>)"),
+            ("m", "Mute / Unmute audio (:mute / :unmute)"),
+            ("f · x", "Like (:like) / Dislike track (:dislike)"),
+            ("a", "Toggle endless Smart Queue (:autoplay)"),
+            ("s · r", "Toggle Shuffle / Cycle Repeat (incl. Viz)"),
+            ("d", "Spotify Connect Devices (j/k+Enter, :devices)"),
+            ("F · g", "Instant Flow (:flow) / Seed Radio (:seed)"),
+            ("Ctrl+P", "Start / Stop built-in player (:player)"),
         ];
 
-        const NAV_KEYS: [(&str, &str); 7] = [
-            ("1  2  3", "Jump to Home / Liked Songs / Playlists"),
-            ("j / k  ↑↓", "Move selection down / up"),
-            ("h / l  ←→", "Move Home radio grid left / right"),
-            ("Enter", "Open mix / Play selected track"),
+        const NAV_KEYS: [(&str, &str); 9] = [
+            ("1 2 3 4 5", "Home · Liked · Playlists · Queue · Recent"),
+            (",  (б)", "Open Settings (:settings)"),
+            ("j / k  ↑↓", "Move cursor (Tracks, Playlists, Menus)"),
+            ("h/l · Tab", "Home grid move / Cycle Home filters"),
+            ("Enter", "Open mix/playlist / Play selected track"),
             ("Shift+Enter", "Play selected Home mix immediately"),
-            ("/  Ctrl+K", "Focus unified TopBar search"),
-            ("R", "Shuffle Home seeds / Queue 5 similar"),
+            ("/  Ctrl+K", "Focus TopBar search (Ctrl+L clear)"),
+            ("R · Ctrl+R", "Shuffle/Similar (:similar) / Sync (:sync)"),
+            ("t / T · b", "Theme menu / Cycle theme / Brand menu"),
         ];
 
-        const VIZ_KEYS: [(&str, &str); 7] = [
-            ("v", "Toggle fullscreen Audio Visualizer"),
+        const VIZ_KEYS: [(&str, &str); 8] = [
+            ("v", "Toggle fullscreen Audio Visualizer (:viz)"),
             ("1 – 9", "Switch visualizer mode (in Viz)"),
             ("[ / ]  ←→", "Previous / Next visualizer mode"),
-            ("F11", "Toggle native fullscreen window"),
+            ("q · { / }", "Toggle Normal/Extra · Sync delay ±20ms"),
+            ("F11", "Toggle native fullscreen (:fs)"),
             (":", "Open Vim-style Command Palette"),
-            ("?", "Toggle this Keybindings & Manual"),
-            ("Esc", "Close overlay / Exit search / Fullscreen"),
+            ("? · Esc", "Toggle Manual (:man) / Close overlay"),
+            ("Ctrl+Q", "Quit Spotiflow (:quit) · Ctrl+Shift+A Auth"),
         ];
 
-        const CMD_KEYS: [(&str, &str); 8] = [
-            (":man", "Open Keybindings & Command Manual"),
-            (":devices", "Switch Spotify Connect playback device"),
-            (":viz [1-9]", "Launch visualizer in specific mode"),
+        const CMD_KEYS: [(&str, &str); 12] = [
+            (":man", "Open Keybindings & Command Manual (?)"),
+            (":discover · :daily", "Open Local Discover Weekly / Daily Mix 01"),
+            (":mood <preset>", "focus | energy | chill | night | match"),
+            (":autoplay [on|off]", "Toggle Smart Queue (:autoplay now to fill)"),
+            (":dislike · :taste", "Hide track (:mute-artist, :undo) / Taste stats"),
+            (":devices [name]", "Open Connect picker or transfer directly"),
+            (":viz [1-9|extra]", "Launch visualizer, mode, or quality"),
             (":viz sync <ms>", "Adjust speaker-sync delay (default 480)"),
-            (":theme <name>", "gruvbox-dark | gruvbox-light | redbull-suzuka"),
-            (":pl <name>", "Jump directly to a playlist"),
-            (":similar <n>", "Start radio with N similar tracks"),
-            (":v <0-100|+10>", "Set exact or relative volume"),
+            (":theme <name|next>", "gruvbox-dark | gruvbox-light | redbull-suzuka"),
+            (":pl <name|refresh>", "Jump to playlist or refresh list (:sync)"),
+            (":home <filter>", "all | foryou | moods | top | artists | refresh"),
+            (":flow · :seed", "Instant Flow / Seed Radio / :auth / :similar"),
         ];
 
         div()

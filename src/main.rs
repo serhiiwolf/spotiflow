@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_output;
 mod audio_viz;
 mod bridge;
 mod cache;
 mod config;
 mod models;
+mod recommendations;
 mod spotify;
 mod ui;
 mod viz_sims;

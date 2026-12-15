@@ -1,15 +1,19 @@
+use crate::audio_output::{list_output_devices, AudioOutputControl};
 use crate::audio_viz::AudioVizTap;
+use crate::ui::theme::{load_saved_audio_output, save_audio_output_pref};
 use crate::cache::MetadataCache;
 use crate::config::AppConfig;
 use crate::models::{
-    ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, Track,
-    UiCommand,
+    ConnectionState, CoreEvent, FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, MoodPreset,
+    PlayHistoryEntry, PlaybackSnapshot, RepeatMode, Track, TrackAudioProfile, UiCommand,
 };
+use crate::recommendations::{classify_play, primary_artist_key as rec_artist_key, RecEngineData};
 use crate::spotify::api::{PlaylistPageOutcome, SpotifyWebApi};
 use crate::spotify::auth;
 use crate::spotify::player::{
-    fetch_playlist_via_librespot, is_recoverable_player_error, resolve_artist_radio_via_librespot,
-    resolve_radio_mix_via_librespot, NativePlayer,
+    fetch_playlist_via_librespot, fetch_radio_tracks_via_librespot, is_recoverable_player_error,
+    resolve_artist_radio_via_librespot, resolve_radio_mix_via_librespot, NativePlayer,
+    PlayerInternalEvent,
 };
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
 use librespot::core::session::Session;
@@ -109,9 +113,16 @@ async fn run_core_loop(
 
     if let Ok(guard) = cache.lock() {
         if let Some(ref c) = *guard {
-            if let Ok((mixes, Some(updated_at))) = c.load_home_mixes() {
-                if !mixes.is_empty() {
+            let rec_data = load_rec_data_from_cache(c);
+            let feedback_evt = feedback_event_from_entries(&rec_data.feedback);
+            let _ = event_tx.send(feedback_evt).await;
+
+            let virtual_mixes = rec_data.build_virtual_mixes(now_unix, None, None);
+            if let Ok((cached_mixes, Some(updated_at))) = c.load_home_mixes() {
+                if !cached_mixes.is_empty() {
                     home_cache_fresh = (now_unix - updated_at) < 14_400; // 4h TTL
+                    let mut mixes = virtual_mixes;
+                    mixes.extend(cached_mixes);
                     let urls: Vec<String> =
                         mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
                     spawn_cover_prefetch(
@@ -126,6 +137,13 @@ async fn run_core_loop(
                         .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
                         .await;
                 }
+            } else if !virtual_mixes.is_empty() {
+                let _ = event_tx
+                    .send(CoreEvent::HomeMixesLoaded {
+                        mixes: virtual_mixes,
+                        updated_at: now_unix,
+                    })
+                    .await;
             }
             if let Ok(playlists) = c.load_playlists() {
                 if !playlists.is_empty() {
@@ -155,6 +173,73 @@ async fn run_core_loop(
                         .await;
                 }
             }
+            let startup_recent = build_merged_recent_from_cache(c, None, 50);
+            if !startup_recent.is_empty() {
+                let _ = event_tx
+                    .send(CoreEvent::RecentTracksLoaded(startup_recent))
+                    .await;
+            }
+            // Push cached BPM profiles and resolved artist genre clusters to UI immediately
+            let rec_data = load_rec_data_from_cache(c);
+            let track_bpms: Vec<(String, u16)> = rec_data
+                .audio_profiles
+                .iter()
+                .filter(|(_, p)| p.bpm >= 50.0)
+                .map(|(uri, p)| (uri.clone(), p.bpm.round() as u16))
+                .collect();
+            let artist_genres = rec_data.resolved_artist_clusters(unix_now());
+            if !track_bpms.is_empty() || !artist_genres.is_empty() {
+                let _ = event_tx
+                    .send(CoreEvent::TrackMetadataSynced {
+                        track_bpms,
+                        artist_genres,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    let in_flight_bpm: Arc<StdMutex<HashSet<String>>> = Arc::new(StdMutex::new(HashSet::new()));
+
+    // Background genre enrichment for artists missing from SQLite cache
+    // (Spotify 2026 Dev Mode strips `genres` on Artist objects, so we enrich via iTunes Search API + cache permanently).
+    spawn_artist_genre_enrichment(
+        cache.clone(),
+        cover_http.clone(),
+        event_tx.clone(),
+        45,
+    );
+
+    // Background BPM/energy enrichment via ReccoBeats API (batch Spotify IDs) -> Deezer API fallback
+    {
+        let startup_tracks: Vec<Track> = if let Ok(guard) = cache.lock() {
+            guard
+                .as_ref()
+                .map(|c| {
+                    let rec = load_rec_data_from_cache(c);
+                    let mut seen = HashSet::new();
+                    rec.top_tracks
+                        .into_iter()
+                        .chain(rec.recent_tracks)
+                        .chain(rec.liked_tracks)
+                        .chain(rec.candidates.into_iter().map(|(t, _, _)| t))
+                        .filter(|t| seen.insert(t.uri.clone()))
+                        .take(240)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !startup_tracks.is_empty() {
+            spawn_bpm_enrichment(
+                startup_tracks,
+                cache.clone(),
+                cover_http.clone(),
+                in_flight_bpm.clone(),
+                event_tx.clone(),
+                true,
+            );
         }
     }
 
@@ -163,9 +248,41 @@ async fn run_core_loop(
     let mut resume = PlaybackResumeState::default();
     let mut conn_seq: u64 = 0;
     let mut user_stopped = false;
-    let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel::<u64>();
+    let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel::<PlayerInternalEvent>();
     let mut pending_reconnect_at: Option<tokio::time::Instant> = None;
     let mut reconnect_attempts: u32 = 0;
+
+    // Recommendation & Autoplay runtime state
+    let mut autoplay_enabled = true;
+    let mut autoplay_in_flight = false;
+    let (autoplay_tx, mut autoplay_rx) = mpsc::unbounded_channel::<(String, Vec<Track>)>();
+    let mut staged_autoplay: Vec<Track> = Vec::new();
+    let mut active_track_started: Option<(Track, i64, std::time::Instant)> = None;
+    let mut pending_user_skip = false;
+    let mut last_completed_seeds: Vec<Track> = Vec::new();
+    let mut vibe_tick = tokio::time::interval(Duration::from_secs(6));
+    vibe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let saved_audio_output = load_saved_audio_output(&config.ui_prefs_path());
+    let audio_output = Arc::new(AudioOutputControl::new(saved_audio_output));
+    let mut last_reported_active_audio: Option<String> = None;
+
+    {
+        let tx = event_tx.clone();
+        let ctrl = audio_output.clone();
+        tokio::spawn(async move {
+            let devices = tokio::task::spawn_blocking(list_output_devices)
+                .await
+                .unwrap_or_default();
+            let _ = tx
+                .send(CoreEvent::AudioOutputsLoaded {
+                    devices,
+                    selected: ctrl.desired_device(),
+                    active: ctrl.active_device(),
+                })
+                .await;
+        });
+    }
 
     let liked_gen = Arc::new(AtomicU64::new(0));
     let playlist_gen = Arc::new(AtomicU64::new(0));
@@ -179,6 +296,7 @@ async fn run_core_loop(
             &config,
             event_tx.clone(),
             viz_tap.clone(),
+            audio_output.clone(),
             resume.volume,
             None,
             conn_seq,
@@ -262,19 +380,208 @@ async fn run_core_loop(
 
     loop {
         let cmd = tokio::select! {
-            maybe_dead_id = disconnected_rx.recv() => {
-                if let Some(dead_id) = maybe_dead_id {
-                    if !user_stopped && player.as_ref().map(|p| p.conn_id()) == Some(dead_id) {
-                        if let Some(old) = player.take() {
-                            resume.sync_from_player(&old).await;
-                            old.shutdown();
+            _ = vibe_tick.tick() => {
+                if let Some((bpm, energy)) = viz_tap.current_passive_snapshot() {
+                    if bpm > 0 {
+                        // Persist passive PCM BPM mid-song once >= 10s have elapsed
+                        // (upsert_audio_profile never overwrites an authoritative API BPM).
+                        if let Some((ref cur_track, _, started_inst)) = active_track_started {
+                            if bpm >= 50 && started_inst.elapsed() >= Duration::from_secs(10) {
+                                if let Some((pbpm, pe, pb, pm, pt, pcnt)) = viz_tap.peek_passive_profile() {
+                                    if pbpm >= 50.0 {
+                                        if let Ok(mut guard) = cache.lock() {
+                                            if let Some(ref mut c) = *guard {
+                                                let _ = c.upsert_audio_profile(&TrackAudioProfile {
+                                                    track_uri: cur_track.uri.clone(),
+                                                    bpm: pbpm,
+                                                    energy: pe,
+                                                    bass: pb,
+                                                    mid: pm,
+                                                    treble: pt,
+                                                    sample_count: pcnt,
+                                                    updated_at: unix_now(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if resume.has_playable_state() {
-                            resume.needs_reload_on_play = true;
+                        let _ = event_tx
+                            .send(CoreEvent::CurrentAudioProfileUpdated { bpm, energy })
+                            .await;
+                    }
+                }
+                let cur_active = audio_output.active_device();
+                if cur_active != last_reported_active_audio {
+                    last_reported_active_audio = cur_active.clone();
+                    let tx = event_tx.clone();
+                    let ctrl = audio_output.clone();
+                    tokio::spawn(async move {
+                        let devices = tokio::task::spawn_blocking(list_output_devices)
+                            .await
+                            .unwrap_or_default();
+                        let _ = tx
+                            .send(CoreEvent::AudioOutputsLoaded {
+                                devices,
+                                selected: ctrl.desired_device(),
+                                active: ctrl.active_device(),
+                            })
+                            .await;
+                    });
+                }
+                continue;
+            }
+            maybe_auto = autoplay_rx.recv() => {
+                autoplay_in_flight = false;
+                if let Some((seed_name, tracks)) = maybe_auto {
+                    if !tracks.is_empty() && autoplay_enabled {
+                        staged_autoplay.extend(tracks.clone());
+                        if let Some(ref p) = player {
+                            let snap = p.append_to_queue_state(tracks.clone()).await;
+                            let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
                         }
-                        warn!("librespot Spirc session #{dead_id} disconnected (idle/network); scheduling auto-reconnect");
-                        reconnect_attempts = 0;
-                        pending_reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                        let _ = event_tx
+                            .send(CoreEvent::AutoplayQueued { seed_name, tracks })
+                            .await;
+                    }
+                }
+                continue;
+            }
+            maybe_internal = disconnected_rx.recv() => {
+                if let Some(ev) = maybe_internal {
+                    match ev {
+                        PlayerInternalEvent::Disconnected(dead_id) => {
+                            if !user_stopped && player.as_ref().map(|p| p.conn_id()) == Some(dead_id) {
+                                if let Some(old) = player.take() {
+                                    resume.sync_from_player(&old).await;
+                                    old.shutdown();
+                                }
+                                if resume.has_playable_state() {
+                                    resume.needs_reload_on_play = true;
+                                }
+                                warn!("librespot Spirc session #{dead_id} disconnected (idle/network); scheduling auto-reconnect");
+                                reconnect_attempts = 0;
+                                pending_reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                            }
+                        }
+                        PlayerInternalEvent::TrackChanged(new_track) => {
+                            let now_s = unix_now();
+                            // 1. Finalize previous track history + passive audio profile + live Recent sync
+                            if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
+                                if prev_track.uri != new_track.uri {
+                                    finalize_played_track(
+                                        prev_track,
+                                        started_at,
+                                        started_inst,
+                                        pending_user_skip,
+                                        false,
+                                        &resume.context_uri,
+                                        &mut last_completed_seeds,
+                                        &viz_tap,
+                                        &cache,
+                                        &event_tx,
+                                        now_s,
+                                    )
+                                    .await;
+                                } else {
+                                    // Same track re-emitted (e.g. metadata refresh): keep original start timer
+                                    active_track_started = Some((prev_track, started_at, started_inst));
+                                }
+                            } else {
+                                viz_tap.reset_passive_profile();
+                            }
+                            pending_user_skip = false;
+                            // Remove played track from staged_autoplay if it came from there
+                            staged_autoplay.retain(|t| t.uri != new_track.uri);
+                            if active_track_started.is_none() {
+                                active_track_started = Some((new_track.clone(), now_s, std::time::Instant::now()));
+                            }
+                            // Immediately enrich BPM for the newly playing track if not yet API-verified
+                            spawn_bpm_enrichment(
+                                vec![new_track.clone()],
+                                cache.clone(),
+                                cover_http.clone(),
+                                in_flight_bpm.clone(),
+                                event_tx.clone(),
+                                false,
+                            );
+
+                            // 2. Check Autoplay low-watermark (remaining <= 2 tracks in queue)
+                            if autoplay_enabled && !autoplay_in_flight && resume.repeat_mode == RepeatMode::Off {
+                                if let Some(ref p) = player {
+                                    let snap = p.snapshot().await;
+                                    let remaining = snap
+                                        .queue_index
+                                        .map(|ix| snap.queue.len().saturating_sub(ix + 1))
+                                        .unwrap_or(0);
+                                    if remaining <= 2 && staged_autoplay.len() < 4 {
+                                        autoplay_in_flight = true;
+                                        let seed = last_completed_seeds
+                                            .last()
+                                            .cloned()
+                                            .unwrap_or_else(|| new_track.clone());
+                                        let exclude: HashSet<String> = snap
+                                            .queue
+                                            .iter()
+                                            .map(|t| t.uri.clone())
+                                            .chain(std::iter::once(new_track.uri.clone()))
+                                            .collect();
+                                        spawn_autoplay_fetch(
+                                            seed,
+                                            exclude,
+                                            Some(p.session()),
+                                            web_api.clone(),
+                                            cache.clone(),
+                                            viz_tap.current_passive_snapshot(),
+                                            autoplay_tx.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        PlayerInternalEvent::EndOfTrack => {
+                            // Record the completed track immediately into play_history & Recently Played
+                            if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
+                                finalize_played_track(
+                                    prev_track,
+                                    started_at,
+                                    started_inst,
+                                    false,
+                                    true,
+                                    &resume.context_uri,
+                                    &mut last_completed_seeds,
+                                    &viz_tap,
+                                    &cache,
+                                    &event_tx,
+                                    unix_now(),
+                                )
+                                .await;
+                            }
+                            // If at the end of the Spirc queue and Autoplay has staged tracks, transition seamlessly!
+                            if autoplay_enabled && resume.repeat_mode == RepeatMode::Off && !staged_autoplay.is_empty() {
+                                if let Some(ref p) = player {
+                                    let snap = p.snapshot().await;
+                                    let at_end = match snap.queue_index {
+                                        Some(ix) => {
+                                            // Check if next track in queue is one of our staged autoplay tracks
+                                            snap.queue
+                                                .get(ix + 1)
+                                                .map(|next_t| staged_autoplay.iter().any(|s| s.uri == next_t.uri))
+                                                .unwrap_or(true)
+                                        }
+                                        None => true,
+                                    };
+                                    if at_end {
+                                        let batch = std::mem::take(&mut staged_autoplay);
+                                        resume.record_play_tracks(&batch, 0, None, false);
+                                        if let Err(e) = p.play_tracks(batch, 0, None, false).await {
+                                            warn!("Autoplay seamless transition failed: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
@@ -295,6 +602,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     conn_seq,
@@ -347,6 +655,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     conn_seq,
@@ -498,6 +807,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -518,6 +828,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -558,11 +869,75 @@ async fn run_core_loop(
             }
 
             UiCommand::PlayUri(uri) => {
+                if uri.starts_with("rec:") {
+                    let now_s = unix_now();
+                    let cur_track = if let Some(ref p) = player {
+                        p.snapshot().await.current_track
+                    } else {
+                        None
+                    };
+                    let cur_vibe = viz_tap.current_passive_snapshot();
+                    let tracks = get_or_generate_virtual_playlist(
+                        &cache,
+                        &uri,
+                        now_s,
+                        cur_track.as_ref(),
+                        cur_vibe,
+                        25,
+                        false,
+                    );
+                    if tracks.is_empty() {
+                        let _ = event_tx
+                            .send(CoreEvent::ErrorMessage(
+                                "Not enough cached tracks yet — play or refresh Home first."
+                                    .to_string(),
+                            ))
+                            .await;
+                    } else {
+                        let total = tracks.len();
+                        let _ = event_tx
+                            .send(CoreEvent::PlaylistTracksLoaded {
+                                playlist_id: uri.clone(),
+                                tracks: tracks.clone(),
+                                total,
+                            })
+                            .await;
+                        spawn_bpm_enrichment(
+                            tracks.clone(),
+                            cache.clone(),
+                            cover_http.clone(),
+                            in_flight_bpm.clone(),
+                            event_tx.clone(),
+                            false,
+                        );
+                        ensure_player_ready(
+                            &config,
+                            &event_tx,
+                            &viz_tap,
+                    &audio_output,
+                            &mut player,
+                            &mut resume,
+                            &mut conn_seq,
+                            &disconnected_tx,
+                            &mut pending_reconnect_at,
+                            user_stopped,
+                        )
+                        .await;
+                        if let Some(ref p) = player {
+                            resume.record_play_tracks(&tracks, 0, None, false);
+                            if let Err(e) = p.play_tracks(tracks, 0, None, false).await {
+                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 resume.record_play_uri(&uri);
                 ensure_player_ready(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -580,6 +955,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -605,6 +981,18 @@ async fn run_core_loop(
                         }
                     } else {
                         resume.needs_reload_on_play = false;
+                        // If playing a cached playlist URI (e.g. Home Radio Mix), hydrate Queue immediately
+                        if let Some(pl_id) = uri.strip_prefix("spotify:playlist:") {
+                            let cached_pl_tracks = cache
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().and_then(|c| c.load_tracks(&format!("playlist:{pl_id}")).ok()))
+                                .unwrap_or_default();
+                            if !cached_pl_tracks.is_empty() {
+                                let snap = p.replace_queue_state(cached_pl_tracks).await;
+                                let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
+                            }
+                        }
                     }
                 } else {
                     let _ = event_tx
@@ -620,6 +1008,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -641,6 +1030,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -672,10 +1062,12 @@ async fn run_core_loop(
             }
 
             UiCommand::NextTrack => {
+                pending_user_skip = true;
                 ensure_player_ready(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -685,6 +1077,25 @@ async fn run_core_loop(
                 )
                 .await;
                 if let Some(ref p) = player {
+                    // If user skips on the last Spirc track and Autoplay has staged tracks, jump straight into them
+                    if autoplay_enabled && !staged_autoplay.is_empty() {
+                        let snap = p.snapshot().await;
+                        let next_is_staged = snap
+                            .queue_index
+                            .and_then(|ix| snap.queue.get(ix + 1))
+                            .map(|next_t| staged_autoplay.iter().any(|s| s.uri == next_t.uri))
+                            .unwrap_or(false);
+                        let at_end = snap
+                            .queue_index
+                            .map(|ix| ix + 1 >= snap.queue.len())
+                            .unwrap_or(false);
+                        if next_is_staged || at_end {
+                            let batch = std::mem::take(&mut staged_autoplay);
+                            resume.record_play_tracks(&batch, 0, None, false);
+                            let _ = p.play_tracks(batch, 0, None, false).await;
+                            continue;
+                        }
+                    }
                     if resume.needs_reload_on_play && !resume.tracks.is_empty() {
                         resume.start_index = (resume.start_index + 1) % resume.tracks.len();
                         resume.position_ms = 0;
@@ -699,6 +1110,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -732,6 +1144,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -755,6 +1168,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -788,6 +1202,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -809,6 +1224,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -838,6 +1254,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -854,6 +1271,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -879,6 +1297,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -895,6 +1314,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -914,6 +1334,7 @@ async fn run_core_loop(
                     &config,
                     &event_tx,
                     &viz_tap,
+                    &audio_output,
                     &mut player,
                     &mut resume,
                     &mut conn_seq,
@@ -930,6 +1351,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
+                    &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -939,6 +1361,233 @@ async fn run_core_loop(
                         } else {
                             let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
                         }
+                    }
+                }
+            }
+
+            UiCommand::SetAutoplay(enabled) => {
+                autoplay_enabled = enabled;
+                if !enabled {
+                    staged_autoplay.clear();
+                }
+                let _ = event_tx.send(CoreEvent::AutoplayChanged(enabled)).await;
+                let _ = event_tx
+                    .send(CoreEvent::StatusMessage(if enabled {
+                        "Smart Queue Autoplay: ON".to_string()
+                    } else {
+                        "Smart Queue Autoplay: OFF".to_string()
+                    }))
+                    .await;
+            }
+
+            UiCommand::TriggerAutoplay => {
+                if !autoplay_in_flight {
+                    let seed_opt = if let Some(ref p) = player {
+                        p.snapshot().await.current_track
+                    } else {
+                        None
+                    }
+                    .or_else(|| last_completed_seeds.last().cloned());
+
+                    if let Some(seed) = seed_opt {
+                        autoplay_in_flight = true;
+                        let exclude: HashSet<String> = if let Some(ref p) = player {
+                            p.snapshot().await.queue.into_iter().map(|t| t.uri).collect()
+                        } else {
+                            HashSet::new()
+                        };
+                        spawn_autoplay_fetch(
+                            seed,
+                            exclude,
+                            player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
+                            web_api.clone(),
+                            cache.clone(),
+                            viz_tap.current_passive_snapshot(),
+                            autoplay_tx.clone(),
+                        );
+                    }
+                }
+            }
+
+            UiCommand::DislikeTrack(track) => {
+                let now_s = unix_now();
+                let entry = FeedbackEntry {
+                    target_uri: track.uri.clone(),
+                    target_type: "track".to_string(),
+                    kind: FeedbackKind::Dislike,
+                    label: format!("{} — {}", track.name, track.artists),
+                    created_at: now_s,
+                };
+                staged_autoplay.retain(|t| t.uri != track.uri);
+                let feedback_evt = if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let _ = c.save_feedback(&entry);
+                        c.load_feedback()
+                            .ok()
+                            .map(|f| feedback_event_from_entries(&f))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(evt) = feedback_evt {
+                    let _ = event_tx.send(evt).await;
+                }
+                let _ = event_tx
+                    .send(CoreEvent::StatusMessage(format!(
+                        "✕ Disliked «{}» — hidden from recommendations (:undo-dislike to revert)",
+                        track.name
+                    )))
+                    .await;
+                // Auto-skip if this track is currently playing
+                if let Some(ref p) = player {
+                    let cur_uri = p.snapshot().await.current_track.map(|t| t.uri);
+                    if cur_uri.as_deref() == Some(track.uri.as_str()) {
+                        pending_user_skip = true;
+                        let _ = p.next();
+                    }
+                }
+            }
+
+            UiCommand::MuteArtist { artist_name } => {
+                let key = rec_artist_key(&artist_name);
+                if !key.is_empty() {
+                    let now_s = unix_now();
+                    let entry = FeedbackEntry {
+                        target_uri: key.clone(),
+                        target_type: "artist".to_string(),
+                        kind: FeedbackKind::MuteArtist,
+                        label: artist_name.clone(),
+                        created_at: now_s,
+                    };
+                    staged_autoplay.retain(|t| rec_artist_key(&t.artists) != key);
+                    let feedback_evt = if let Ok(mut guard) = cache.lock() {
+                        if let Some(ref mut c) = *guard {
+                            let _ = c.save_feedback(&entry);
+                            c.load_feedback()
+                                .ok()
+                                .map(|f| feedback_event_from_entries(&f))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(evt) = feedback_evt {
+                        let _ = event_tx.send(evt).await;
+                    }
+                    let _ = event_tx
+                        .send(CoreEvent::StatusMessage(format!(
+                            "✕ Muted artist «{artist_name}» — excluded from recommendations (:undo-dislike to revert)"
+                        )))
+                        .await;
+                }
+            }
+
+            UiCommand::UndoLastFeedback => {
+                let undone = if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let popped = c.pop_latest_feedback().ok().flatten();
+                        let evt = c
+                            .load_feedback()
+                            .ok()
+                            .map(|f| feedback_event_from_entries(&f));
+                        (popped, evt)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                if let Some(evt) = undone.1 {
+                    let _ = event_tx.send(evt).await;
+                }
+                if let Some(entry) = undone.0 {
+                    let _ = event_tx
+                        .send(CoreEvent::StatusMessage(format!(
+                            "↩ Restored «{}» to recommendations",
+                            entry.label
+                        )))
+                        .await;
+                } else {
+                    let _ = event_tx
+                        .send(CoreEvent::StatusMessage(
+                            "No feedback entries to undo.".to_string(),
+                        ))
+                        .await;
+                }
+            }
+
+            UiCommand::PlayMoodMix(mood) => {
+                let now_s = unix_now();
+                let cur_track = if let Some(ref p) = player {
+                    p.snapshot().await.current_track
+                } else {
+                    None
+                };
+                let cur_vibe = viz_tap.current_passive_snapshot();
+                let force_regen = mood == MoodPreset::MatchCurrent;
+                let tracks = get_or_generate_virtual_playlist(
+                    &cache,
+                    &mood.playlist_id(),
+                    now_s,
+                    cur_track.as_ref(),
+                    cur_vibe,
+                    25,
+                    force_regen,
+                );
+
+                if tracks.is_empty() {
+                    let _ = event_tx
+                        .send(CoreEvent::ErrorMessage(
+                            "Not enough cached tracks yet — play or refresh Home first.".to_string(),
+                        ))
+                        .await;
+                } else {
+                    let total = tracks.len();
+                    let _ = event_tx
+                        .send(CoreEvent::PlaylistTracksLoaded {
+                            playlist_id: mood.playlist_id(),
+                            tracks: tracks.clone(),
+                            total,
+                        })
+                        .await;
+                    ensure_player_ready(
+                        &config,
+                        &event_tx,
+                        &viz_tap,
+                    &audio_output,
+                        &mut player,
+                        &mut resume,
+                        &mut conn_seq,
+                        &disconnected_tx,
+                        &mut pending_reconnect_at,
+                        user_stopped,
+                    )
+                    .await;
+                    if let Some(ref p) = player {
+                        resume.record_play_tracks(&tracks, 0, None, false);
+                        if let Err(e) = p.play_tracks(tracks, 0, None, false).await {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        } else {
+                            let _ = event_tx
+                                .send(CoreEvent::StatusMessage(format!(
+                                    "▶ Playing {} ({total} tracks)",
+                                    mood.label()
+                                )))
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            UiCommand::LoadTasteSummary => {
+                let now_s = unix_now();
+                if let Ok(guard) = cache.lock() {
+                    if let Some(ref c) = *guard {
+                        let summary = load_rec_data_from_cache(c).summarize(now_s);
+                        let _ = event_tx.send(CoreEvent::TasteSummaryLoaded(summary)).await;
                     }
                 }
             }
@@ -1007,14 +1656,37 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadRecentTracks => {
+                // Immediately emit locally merged recent tracks (local play_history + SQLite cache)
+                let local_recent = cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| build_merged_recent_from_cache(c, None, 50)))
+                    .unwrap_or_default();
+                if !local_recent.is_empty() {
+                    let _ = event_tx
+                        .send(CoreEvent::RecentTracksLoaded(local_recent))
+                        .await;
+                }
                 if let Some(ref mut api) = web_api {
                     ensure_fresh_token(&config, api).await;
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
+                    let cache_c = cache.clone();
                     tokio::spawn(async move {
                         match api_clone.recently_played(50).await {
-                            Ok(tracks) => {
-                                let _ = tx.send(CoreEvent::RecentTracksLoaded(tracks)).await;
+                            Ok(api_tracks) => {
+                                let merged = if let Ok(mut guard) = cache_c.lock() {
+                                    if let Some(ref mut c) = *guard {
+                                        let m = build_merged_recent_from_cache(c, Some(&api_tracks), 50);
+                                        let _ = c.save_tracks("recent", &m);
+                                        m
+                                    } else {
+                                        api_tracks
+                                    }
+                                } else {
+                                    api_tracks
+                                };
+                                let _ = tx.send(CoreEvent::RecentTracksLoaded(merged)).await;
                             }
                             Err(e) => {
                                 let _ = tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
@@ -1029,9 +1701,15 @@ async fn run_core_loop(
                     ensure_fresh_token(&config, api).await;
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
+                    let cache_c = cache.clone();
                     tokio::spawn(async move {
                         match api_clone.top_tracks(50).await {
                             Ok(tracks) => {
+                                if let Ok(mut guard) = cache_c.lock() {
+                                    if let Some(ref mut c) = *guard {
+                                        let _ = c.save_tracks("top", &tracks);
+                                    }
+                                }
                                 let _ = tx.send(CoreEvent::TopTracksLoaded(tracks)).await;
                             }
                             Err(e) => {
@@ -1058,11 +1736,56 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadPlaylistTracks(playlist_id) => {
+                // Virtual local recommendation playlists (`rec:daily-1`, `rec:discover`, `rec:mood:*`, etc.)
+                if playlist_id.starts_with("rec:") {
+                    let now_s = unix_now();
+                    let cur_track = if let Some(ref p) = player {
+                        p.snapshot().await.current_track
+                    } else {
+                        None
+                    };
+                    let cur_vibe = viz_tap.current_passive_snapshot();
+                    let tracks = get_or_generate_virtual_playlist(
+                        &cache,
+                        &playlist_id,
+                        now_s,
+                        cur_track.as_ref(),
+                        cur_vibe,
+                        25,
+                        false,
+                    );
+                    spawn_bpm_enrichment(
+                        tracks.clone(),
+                        cache.clone(),
+                        cover_http.clone(),
+                        in_flight_bpm.clone(),
+                        event_tx.clone(),
+                        false,
+                    );
+                    let total = tracks.len();
+                    let _ = event_tx
+                        .send(CoreEvent::PlaylistTracksLoaded {
+                            playlist_id,
+                            tracks,
+                            total,
+                        })
+                        .await;
+                    continue;
+                }
+
                 let cache_key = format!("playlist:{playlist_id}");
                 if let Ok(guard) = cache.lock() {
                     if let Some(ref c) = *guard {
                         if let Ok(cached_tracks) = c.load_tracks(&cache_key) {
                             if !cached_tracks.is_empty() {
+                                spawn_bpm_enrichment(
+                                    cached_tracks.iter().take(40).cloned().collect(),
+                                    cache.clone(),
+                                    cover_http.clone(),
+                                    in_flight_bpm.clone(),
+                                    event_tx.clone(),
+                                    false,
+                                );
                                 let total = cached_tracks.len();
                                 let _ = event_tx
                                     .send(CoreEvent::PlaylistTracksLoaded {
@@ -1100,11 +1823,21 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadHomeMixes { force_refresh } => {
-                if !force_refresh {
+                if force_refresh {
+                    if let Ok(mut guard) = cache.lock() {
+                        if let Some(ref mut c) = *guard {
+                            let _ = c.clear_rec_playlist_snapshots(None);
+                        }
+                    }
+                } else {
                     if let Ok(guard) = cache.lock() {
                         if let Some(ref c) = *guard {
-                            if let Ok((mixes, Some(updated_at))) = c.load_home_mixes() {
-                                if !mixes.is_empty() {
+                            if let Ok((cached_mixes, Some(updated_at))) = c.load_home_mixes() {
+                                if !cached_mixes.is_empty() {
+                                    let rec_data = load_rec_data_from_cache(c);
+                                    let mut mixes =
+                                        rec_data.build_virtual_mixes(unix_now(), None, viz_tap.current_passive_snapshot());
+                                    mixes.extend(cached_mixes);
                                     let _ = event_tx
                                         .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
                                         .await;
@@ -1225,6 +1958,53 @@ async fn run_core_loop(
                         }
                     });
                 }
+            }
+
+            UiCommand::LoadAudioOutputs => {
+                let tx = event_tx.clone();
+                let ctrl = audio_output.clone();
+                tokio::spawn(async move {
+                    let devices = tokio::task::spawn_blocking(list_output_devices)
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx
+                        .send(CoreEvent::AudioOutputsLoaded {
+                            devices,
+                            selected: ctrl.desired_device(),
+                            active: ctrl.active_device(),
+                        })
+                        .await;
+                });
+            }
+
+            UiCommand::SetAudioOutput(device) => {
+                let normalized = device
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                save_audio_output_pref(&config.ui_prefs_path(), normalized.clone());
+                audio_output.set_desired_device(normalized.clone());
+                let label = normalized
+                    .clone()
+                    .unwrap_or_else(|| "System Default (Auto-Follow)".to_string());
+                let _ = event_tx
+                    .send(CoreEvent::StatusMessage(format!(
+                        "Audio output -> {label}"
+                    )))
+                    .await;
+                let tx = event_tx.clone();
+                let ctrl = audio_output.clone();
+                tokio::spawn(async move {
+                    let devices = tokio::task::spawn_blocking(list_output_devices)
+                        .await
+                        .unwrap_or_default();
+                    let _ = tx
+                        .send(CoreEvent::AudioOutputsLoaded {
+                            devices,
+                            selected: ctrl.desired_device(),
+                            active: ctrl.active_device(),
+                        })
+                        .await;
+                });
             }
 
             UiCommand::Search(query) => {
@@ -1405,14 +2185,16 @@ impl PlaybackResumeState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconnect_player(
     config: &AppConfig,
     event_tx: &EventSender<CoreEvent>,
     viz_tap: &Arc<AudioVizTap>,
+    audio_output: &Arc<AudioOutputControl>,
     player: &mut Option<NativePlayer>,
     resume: &mut PlaybackResumeState,
     conn_id: u64,
-    disconnected_tx: &UnboundedSender<u64>,
+    disconnected_tx: &UnboundedSender<PlayerInternalEvent>,
 ) -> anyhow::Result<()> {
     if let Some(old) = player.take() {
         resume.sync_from_player(&old).await;
@@ -1422,6 +2204,7 @@ async fn reconnect_player(
         config,
         event_tx.clone(),
         viz_tap.clone(),
+        audio_output.clone(),
         resume.volume,
         resume.last_snapshot.clone(),
         conn_id,
@@ -1446,10 +2229,11 @@ async fn ensure_player_ready(
     config: &AppConfig,
     event_tx: &EventSender<CoreEvent>,
     viz_tap: &Arc<AudioVizTap>,
+    audio_output: &Arc<AudioOutputControl>,
     player: &mut Option<NativePlayer>,
     resume: &mut PlaybackResumeState,
     conn_seq: &mut u64,
-    disconnected_tx: &UnboundedSender<u64>,
+    disconnected_tx: &UnboundedSender<PlayerInternalEvent>,
     pending_reconnect_at: &mut Option<tokio::time::Instant>,
     user_stopped: bool,
 ) {
@@ -1469,6 +2253,7 @@ async fn ensure_player_ready(
         config,
         event_tx,
         viz_tap,
+        audio_output,
         player,
         resume,
         *conn_seq,
@@ -1506,7 +2291,14 @@ fn spawn_playlists_refresh(
                     .iter()
                     .filter_map(|p| p.cover_url.clone())
                     .collect();
-                spawn_cover_prefetch(urls, covers_dir, http, sem, in_flight, event_tx.clone());
+                spawn_cover_prefetch(
+            urls,
+            covers_dir,
+            http.clone(),
+            sem,
+            in_flight,
+            event_tx.clone(),
+        );
                 let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
             }
             Err(e) => {
@@ -1947,7 +2739,40 @@ fn spawn_home_mixes_refresh(
         }
 
         // 2. Gather up to 4 Top Artist Radio seeds (distinct from already-picked track artists)
-        let mut artist_candidates = api.top_artists(20).await.unwrap_or_default();
+        //    Also harvest artist genres from short_term + medium_term top artists for local genre segregation.
+        let mut artist_candidates = api.top_artists(50).await.unwrap_or_default();
+        let medium_artists = api
+            .top_artists_with_range(50, "medium_term")
+            .await
+            .unwrap_or_default();
+        let mut genre_pairs: Vec<(String, Vec<String>)> = Vec::new();
+        for a in artist_candidates.iter().chain(medium_artists.iter()) {
+            if !a.genres.is_empty() {
+                genre_pairs.push((a.name.trim().to_lowercase(), a.genres.clone()));
+            }
+        }
+        if !genre_pairs.is_empty() {
+            let synced_clusters = if let Ok(mut guard) = cache.lock() {
+                if let Some(ref mut c) = *guard {
+                    let _ = c.upsert_artist_genres(&genre_pairs, unix_now());
+                    Some(load_rec_data_from_cache(c).resolved_artist_clusters(unix_now()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(artist_genres) = synced_clusters {
+                if !artist_genres.is_empty() {
+                    let _ = event_tx
+                        .send(CoreEvent::TrackMetadataSynced {
+                            track_bpms: Vec::new(),
+                            artist_genres,
+                        })
+                        .await;
+                }
+            }
+        }
         if randomize_seeds {
             let mut rng = rand::thread_rng();
             artist_candidates.shuffle(&mut rng);
@@ -2120,14 +2945,801 @@ fn spawn_home_mixes_refresh(
         if let Ok(mut guard) = cache.lock() {
             if let Some(ref mut c) = *guard {
                 let _ = c.save_home_mixes(&mixes, updated_at);
+                if !top_candidates.is_empty() {
+                    let _ = c.save_tracks("top", &top_candidates);
+                }
             }
         }
 
-        let urls: Vec<String> = mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
-        spawn_cover_prefetch(urls, covers_dir, http, sem, in_flight, event_tx.clone());
+        // Hydrate local `rec_candidates` pool in background from up to 3 top radio seeds
+        if let Some(ref sess) = session_opt {
+            let radio_seeds: Vec<Track> = top_candidates.iter().take(3).cloned().collect();
+            let sess_clone = sess.clone();
+            let cache_clone = cache.clone();
+            tokio::spawn(async move {
+                for seed in radio_seeds {
+                    let tracks = fetch_radio_tracks_via_librespot(&sess_clone, &seed, 18).await;
+                    if !tracks.is_empty() {
+                        if let Ok(mut guard) = cache_clone.lock() {
+                            if let Some(ref mut c) = *guard {
+                                let _ = c.save_rec_candidates(
+                                    &seed.uri,
+                                    "spclient_radio",
+                                    &tracks,
+                                    unix_now(),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut all_mixes = if let Ok(guard) = cache.lock() {
+            guard
+                .as_ref()
+                .map(|c| load_rec_data_from_cache(c).build_virtual_mixes(updated_at, None, None))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        all_mixes.extend(mixes);
+
+        let urls: Vec<String> = all_mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
+        spawn_cover_prefetch(
+            urls,
+            covers_dir,
+            http.clone(),
+            sem,
+            in_flight,
+            event_tx.clone(),
+        );
 
         let _ = event_tx
-            .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
+            .send(CoreEvent::HomeMixesLoaded {
+                mixes: all_mixes,
+                updated_at,
+            })
             .await;
+
+        // Enrich any newly discovered artists from refreshed Home mixes
+        spawn_artist_genre_enrichment(cache.clone(), http.clone(), event_tx.clone(), 30);
     });
+}
+
+/// Fetches primary genre tags for uncached artists via public iTunes Search API (no API key needed),
+/// persists them permanently into SQLite `artist_genres`, and streams `TrackMetadataSynced` to UI.
+fn spawn_artist_genre_enrichment(
+    cache: SharedCache,
+    http: Client,
+    event_tx: EventSender<CoreEvent>,
+    max_artists: usize,
+) {
+    tokio::spawn(async move {
+        let missing: Vec<(String, String)> = {
+            let Ok(guard) = cache.lock() else {
+                return;
+            };
+            let Some(ref c) = *guard else {
+                return;
+            };
+            let rec = load_rec_data_from_cache(c);
+            let mut seen: HashSet<String> = rec.artist_genres.keys().cloned().collect();
+            let mut queue: Vec<(String, String)> = Vec::new();
+
+            for t in rec
+                .top_tracks
+                .iter()
+                .chain(rec.liked_tracks.iter())
+                .chain(rec.recent_tracks.iter())
+                .chain(rec.candidates.iter().map(|(t, _, _)| t))
+            {
+                let display = t
+                    .artists
+                    .split(',')
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let key = display.to_lowercase();
+                if key.len() >= 2 && seen.insert(key.clone()) {
+                    queue.push((key, display));
+                    if queue.len() >= max_artists {
+                        break;
+                    }
+                }
+            }
+            queue
+        };
+
+        if missing.is_empty() {
+            return;
+        }
+
+        let mut pending_batch: Vec<(String, Vec<String>)> = Vec::new();
+        for (idx, (artist_key, display_name)) in missing.into_iter().enumerate() {
+            let encoded =
+                url::form_urlencoded::byte_serialize(display_name.as_bytes()).collect::<String>();
+            let url = format!(
+                "https://itunes.apple.com/search?term={encoded}&entity=musicArtist&limit=3"
+            );
+            if let Ok(resp) = http
+                .get(&url)
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
+                            let best = results
+                                .iter()
+                                .find(|r| {
+                                    r.get("artistName")
+                                        .and_then(|v| v.as_str())
+                                        .map(|n| n.trim().to_lowercase() == artist_key)
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| results.first());
+
+                            if let Some(genre) = best
+                                .and_then(|r| r.get("primaryGenreName"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_lowercase())
+                                .filter(|s| !s.is_empty())
+                            {
+                                pending_batch.push((artist_key, vec![genre]));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Flush every 4 discovered artists so tags appear live in UI within seconds
+            if pending_batch.len() >= 4 || (idx > 0 && idx % 10 == 0 && !pending_batch.is_empty()) {
+                let batch = std::mem::take(&mut pending_batch);
+                let synced = if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let _ = c.upsert_artist_genres(&batch, unix_now());
+                        Some(load_rec_data_from_cache(c).resolved_artist_clusters(unix_now()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(artist_genres) = synced {
+                    let _ = event_tx
+                        .send(CoreEvent::TrackMetadataSynced {
+                            track_bpms: Vec::new(),
+                            artist_genres,
+                        })
+                        .await;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+
+        if !pending_batch.is_empty() {
+            let synced = if let Ok(mut guard) = cache.lock() {
+                if let Some(ref mut c) = *guard {
+                    let _ = c.upsert_artist_genres(&pending_batch, unix_now());
+                    Some(load_rec_data_from_cache(c).resolved_artist_clusters(unix_now()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(artist_genres) = synced {
+                let _ = event_tx
+                    .send(CoreEvent::TrackMetadataSynced {
+                        track_bpms: Vec::new(),
+                        artist_genres,
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Returns a stable daily snapshot for any `rec:*` virtual playlist so its tracklist does not
+/// drift after every played song. Regenerates when `force_regenerate` is true, when the day
+/// bucket rolls over, or when no snapshot exists yet. Newly disliked tracks and muted artists
+/// are filtered out cleanly without scrambling the rest of the list.
+fn get_or_generate_virtual_playlist(
+    cache: &SharedCache,
+    playlist_id: &str,
+    now_s: i64,
+    current_track: Option<&Track>,
+    current_vibe: Option<(u16, f32)>,
+    count: usize,
+    force_regenerate: bool,
+) -> Vec<Track> {
+    let day_bucket = now_s / 86_400;
+    let Ok(mut guard) = cache.lock() else {
+        return Vec::new();
+    };
+    let Some(ref mut c) = *guard else {
+        return Vec::new();
+    };
+
+    if !force_regenerate {
+        if let Ok(Some((cached_tracks, _seed_uri))) =
+            c.load_rec_playlist_snapshot(playlist_id, day_bucket)
+        {
+            let feedback = c.load_feedback().unwrap_or_default();
+            let mut disliked: HashSet<String> = HashSet::new();
+            let mut muted: HashSet<String> = HashSet::new();
+            for fb in feedback {
+                match fb.kind {
+                    FeedbackKind::Dislike => {
+                        disliked.insert(fb.target_uri);
+                    }
+                    FeedbackKind::MuteArtist => {
+                        muted.insert(fb.target_uri.to_lowercase());
+                        muted.insert(fb.label.trim().to_lowercase());
+                    }
+                }
+            }
+            let filtered: Vec<Track> = cached_tracks
+                .into_iter()
+                .filter(|t| {
+                    !disliked.contains(&t.uri) && !muted.contains(&rec_artist_key(&t.artists))
+                })
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+        }
+    }
+
+    let generated = load_rec_data_from_cache(c).generate_virtual_playlist(
+        playlist_id,
+        now_s,
+        current_track,
+        current_vibe,
+        count,
+    );
+    if !generated.is_empty() {
+        let seed_uri = current_track.map(|t| t.uri.as_str()).unwrap_or("");
+        let _ = c.save_rec_playlist_snapshot(playlist_id, day_bucket, seed_uri, &generated, now_s);
+    }
+    generated
+}
+
+fn spotify_track_id_from_uri(uri: &str) -> Option<&str> {
+    let id = uri.strip_prefix("spotify:track:")?;
+    if id.len() >= 10 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Background BPM & energy enricher:
+/// 1. ReccoBeats Public API (`GET /v1/audio-features?ids=...`) — batch lookup by Spotify Track ID.
+/// 2. Deezer Public API (`GET /search` -> `GET /track/{id}`) — fallback for tracks missing in ReccoBeats.
+/// Results are stored permanently in SQLite `track_audio_profile` with `sample_count = 10_000`
+/// so noisy passive PCM estimation never overwrites verified BPM values.
+fn spawn_bpm_enrichment(
+    tracks: Vec<Track>,
+    cache: SharedCache,
+    http: Client,
+    in_flight: Arc<StdMutex<HashSet<String>>>,
+    event_tx: EventSender<CoreEvent>,
+    invalidate_mood_snapshots: bool,
+) {
+    tokio::spawn(async move {
+        let pending: Vec<(Track, String)> = {
+            let existing_api_uris: HashSet<String> = if let Ok(guard) = cache.lock() {
+                guard
+                    .as_ref()
+                    .and_then(|c| c.load_audio_profiles().ok())
+                    .map(|profs| {
+                        profs
+                            .into_iter()
+                            .filter(|p| {
+                                p.sample_count >= MetadataCache::API_PROFILE_SAMPLE_COUNT
+                                    && p.bpm >= 40.0
+                            })
+                            .map(|p| p.track_uri)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+
+            let Ok(mut inflight_guard) = in_flight.lock() else {
+                return;
+            };
+            let mut out = Vec::new();
+            for t in tracks {
+                let Some(sp_id) = spotify_track_id_from_uri(&t.uri).map(str::to_string) else {
+                    continue;
+                };
+                if existing_api_uris.contains(&t.uri) {
+                    continue;
+                }
+                if inflight_guard.insert(t.uri.clone()) {
+                    out.push((t, sp_id));
+                }
+            }
+            out
+        };
+
+        if pending.is_empty() {
+            return;
+        }
+
+        let mut resolved_uris: HashSet<String> = HashSet::new();
+
+        // 1. Batch lookup via ReccoBeats API (up to 40 Spotify track IDs per call)
+        for chunk in pending.chunks(40) {
+            let ids_param: String = chunk
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let url = format!("https://api.reccobeats.com/v1/audio-features?ids={ids_param}");
+            let mut batch_bpms: Vec<(String, u16)> = Vec::new();
+            let mut batch_profiles: Vec<(String, f32, Option<f32>)> = Vec::new();
+
+            if let Ok(resp) = http
+                .get(&url)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if let Some(items) = val.get("content").and_then(|v| v.as_array()) {
+                            for item in items {
+                                let Some(href) = item.get("href").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let sp_id = href
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or("")
+                                    .split('?')
+                                    .next()
+                                    .unwrap_or("");
+                                if sp_id.is_empty() {
+                                    continue;
+                                }
+                                let tempo = item
+                                    .get("tempo")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0) as f32;
+                                if !(40.0..=240.0).contains(&tempo) {
+                                    continue;
+                                }
+                                let energy = item
+                                    .get("energy")
+                                    .and_then(|v| v.as_f64())
+                                    .map(|e| (e as f32).clamp(0.05, 1.0));
+                                let uri = format!("spotify:track:{sp_id}");
+                                resolved_uris.insert(uri.clone());
+                                batch_bpms.push((uri.clone(), tempo.round() as u16));
+                                batch_profiles.push((uri, tempo, energy));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !batch_profiles.is_empty() {
+                let now_s = unix_now();
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        for (uri, tempo, energy) in &batch_profiles {
+                            let _ = c.upsert_api_audio_profile(uri, *tempo, *energy, now_s);
+                        }
+                    }
+                }
+                let _ = event_tx
+                    .send(CoreEvent::TrackMetadataSynced {
+                        track_bpms: batch_bpms,
+                        artist_genres: Vec::new(),
+                    })
+                    .await;
+            }
+        }
+
+        // 2. Fallback via Deezer Public API for tracks not present in ReccoBeats (capped at 12 per call)
+        let missing_for_deezer: Vec<&Track> = pending
+            .iter()
+            .filter(|(t, _)| !resolved_uris.contains(&t.uri))
+            .map(|(t, _)| t)
+            .take(12)
+            .collect();
+
+        let mut dz_bpms: Vec<(String, u16)> = Vec::new();
+        for track in missing_for_deezer {
+            let artist = track
+                .artists
+                .split(',')
+                .next()
+                .map(str::trim)
+                .unwrap_or("");
+            if artist.is_empty() || track.name.trim().is_empty() {
+                continue;
+            }
+            let query = format!("{artist} {}", track.name.trim());
+            let encoded =
+                url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+            let search_url = format!("https://api.deezer.com/search?q={encoded}&limit=3");
+
+            let dz_id: Option<u64> = if let Ok(resp) = http
+                .get(&search_url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    resp.json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.get("data")
+                                .and_then(|d| d.as_array())
+                                .and_then(|arr| arr.first())
+                                .and_then(|first| first.get("id"))
+                                .and_then(|id| id.as_u64())
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(id) = dz_id {
+                let track_url = format!("https://api.deezer.com/track/{id}");
+                if let Ok(resp) = http
+                    .get(&track_url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            let bpm = val
+                                .get("bpm")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0) as f32;
+                            if (40.0..=240.0).contains(&bpm) {
+                                let now_s = unix_now();
+                                if let Ok(mut guard) = cache.lock() {
+                                    if let Some(ref mut c) = *guard {
+                                        let _ =
+                                            c.upsert_api_audio_profile(&track.uri, bpm, None, now_s);
+                                    }
+                                }
+                                dz_bpms.push((track.uri.clone(), bpm.round() as u16));
+                                if dz_bpms.len() >= 4 {
+                                    let flush = std::mem::take(&mut dz_bpms);
+                                    let _ = event_tx
+                                        .send(CoreEvent::TrackMetadataSynced {
+                                            track_bpms: flush,
+                                            artist_genres: Vec::new(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+
+        if !dz_bpms.is_empty() {
+            let _ = event_tx
+                .send(CoreEvent::TrackMetadataSynced {
+                    track_bpms: dz_bpms,
+                    artist_genres: Vec::new(),
+                })
+                .await;
+        }
+
+        // If startup enrichment populated fresh API BPMs, clear stale mood snapshots so
+        // Chill / Energy / Focus / Night pick tracks strictly within their true BPM ranges.
+        if invalidate_mood_snapshots && !resolved_uris.is_empty() {
+            if let Ok(mut guard) = cache.lock() {
+                if let Some(ref mut c) = *guard {
+                    for mood in MoodPreset::ALL {
+                        let _ = c.clear_rec_playlist_snapshots(Some(&mood.playlist_id()));
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Merges local SQLite `play_history` (most recent first) on top of Spotify Web API / cached
+/// `recent` tracks, deduplicating by URI and relink-safe track identity.
+pub(crate) fn merge_recent_tracks(
+    history: &[PlayHistoryEntry],
+    fallback_recent: &[Track],
+    limit: usize,
+) -> Vec<Track> {
+    let mut out: Vec<Track> = Vec::with_capacity(limit);
+    for entry in history {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|existing| existing.matches_playback(&entry.track)) {
+            out.push(entry.track.clone());
+        }
+    }
+    for track in fallback_recent {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|existing| existing.matches_playback(track)) {
+            out.push(track.clone());
+        }
+    }
+    out
+}
+
+fn build_merged_recent_from_cache(
+    cache: &MetadataCache,
+    api_recent: Option<&[Track]>,
+    limit: usize,
+) -> Vec<Track> {
+    let history = cache.load_play_history(limit * 2).unwrap_or_default();
+    let fallback: Vec<Track> = match api_recent {
+        Some(slice) => slice.to_vec(),
+        None => cache.load_tracks("recent").unwrap_or_default(),
+    };
+    merge_recent_tracks(&history, &fallback, limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_played_track(
+    prev_track: Track,
+    started_at: i64,
+    started_inst: std::time::Instant,
+    pending_user_skip: bool,
+    reached_end_of_track: bool,
+    context_uri: &Option<String>,
+    last_completed_seeds: &mut Vec<Track>,
+    viz_tap: &Arc<AudioVizTap>,
+    cache: &SharedCache,
+    event_tx: &EventSender<CoreEvent>,
+    now_s: i64,
+) {
+    let listened_ms = started_inst
+        .elapsed()
+        .as_millis()
+        .min(u32::MAX as u128) as u32;
+    if listened_ms < 2_500 && !reached_end_of_track {
+        viz_tap.reset_passive_profile();
+        return;
+    }
+
+    let (mut completed, mut skipped_early) =
+        classify_play(listened_ms, prev_track.duration_ms, pending_user_skip);
+    if reached_end_of_track {
+        completed = true;
+        skipped_early = false;
+    }
+
+    let entry = PlayHistoryEntry {
+        track: prev_track.clone(),
+        started_at,
+        listened_ms: listened_ms.max(if reached_end_of_track {
+            prev_track.duration_ms
+        } else {
+            0
+        }),
+        completed,
+        skipped_early,
+        source_context: context_uri
+            .clone()
+            .unwrap_or_else(|| "queue".to_string()),
+    };
+
+    if completed && !skipped_early {
+        last_completed_seeds.push(prev_track.clone());
+        if last_completed_seeds.len() > 5 {
+            last_completed_seeds.remove(0);
+        }
+    }
+
+    let passive_prof = viz_tap.take_passive_profile();
+    let mut saved_bpm: Option<(String, u16)> = None;
+    let mut updated_recent: Option<Vec<Track>> = None;
+
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(ref mut c) = *guard {
+            let _ = c.record_play(&entry);
+            let merged = build_merged_recent_from_cache(c, None, 50);
+            let _ = c.save_tracks("recent", &merged);
+            updated_recent = Some(merged);
+
+            if let Some((bpm, energy, bass, mid, treble, sample_count)) = passive_prof {
+                if listened_ms >= 15_000 {
+                    let _ = c.upsert_audio_profile(&TrackAudioProfile {
+                        track_uri: prev_track.uri.clone(),
+                        bpm,
+                        energy,
+                        bass,
+                        mid,
+                        treble,
+                        sample_count,
+                        updated_at: now_s,
+                    });
+                    if bpm >= 50.0 {
+                        saved_bpm = Some((prev_track.uri.clone(), bpm.round() as u16));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(recent) = updated_recent {
+        let _ = event_tx.send(CoreEvent::RecentTracksLoaded(recent)).await;
+    }
+    if let Some((uri, bpm_u16)) = saved_bpm {
+        let _ = event_tx
+            .send(CoreEvent::TrackMetadataSynced {
+                track_bpms: vec![(uri, bpm_u16)],
+                artist_genres: Vec::new(),
+            })
+            .await;
+    }
+}
+
+fn load_rec_data_from_cache(c: &MetadataCache) -> RecEngineData {
+    let audio_profiles = c
+        .load_audio_profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.track_uri.clone(), p))
+        .collect();
+    RecEngineData {
+        history: c.load_play_history(800).unwrap_or_default(),
+        feedback: c.load_feedback().unwrap_or_default(),
+        audio_profiles,
+        artist_genres: c.load_artist_genres().unwrap_or_default(),
+        liked_tracks: c.load_tracks("liked").unwrap_or_default(),
+        top_tracks: c.load_tracks("top").unwrap_or_default(),
+        recent_tracks: c.load_tracks("recent").unwrap_or_default(),
+        candidates: c.load_rec_candidates(800).unwrap_or_default(),
+    }
+}
+
+fn feedback_event_from_entries(entries: &[FeedbackEntry]) -> CoreEvent {
+    let mut disliked_uris = Vec::new();
+    let mut muted_artists = Vec::new();
+    for e in entries {
+        match e.kind {
+            FeedbackKind::Dislike => disliked_uris.push(e.target_uri.clone()),
+            FeedbackKind::MuteArtist => muted_artists.push(e.label.clone()),
+        }
+    }
+    CoreEvent::FeedbackUpdated {
+        disliked_uris,
+        muted_artists,
+        can_undo: !entries.is_empty(),
+    }
+}
+
+fn spawn_autoplay_fetch(
+    seed: Track,
+    exclude_uris: HashSet<String>,
+    session_opt: Option<Session>,
+    web_api_opt: Option<SpotifyWebApi>,
+    cache: SharedCache,
+    live_vibe: Option<(u16, f32)>,
+    autoplay_tx: UnboundedSender<(String, Vec<Track>)>,
+) {
+    tokio::spawn(async move {
+        let mut raw_candidates = Vec::new();
+        if let Some(ref sess) = session_opt {
+            raw_candidates = fetch_radio_tracks_via_librespot(sess, &seed, 20).await;
+            if !raw_candidates.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let _ = c.save_rec_candidates(
+                            &seed.uri,
+                            "autoplay_radio",
+                            &raw_candidates,
+                            unix_now(),
+                        );
+                    }
+                }
+            }
+        }
+        if raw_candidates.is_empty() {
+            if let Some(ref api) = web_api_opt {
+                if let Ok(sim) = api.similar_tracks(&seed, 16).await {
+                    raw_candidates = sim;
+                }
+            }
+        }
+
+        let ranked = if let Ok(guard) = cache.lock() {
+            if let Some(ref c) = *guard {
+                let data = load_rec_data_from_cache(c);
+                let vibe_tuple = live_vibe.and_then(|(bpm, energy)| {
+                    (bpm > 0 || energy > 0.01)
+                        .then_some((bpm as f32, energy, energy * 0.9, energy * 0.8, energy * 0.6))
+                });
+                data.rank_autoplay_candidates(&raw_candidates, &exclude_uris, unix_now(), vibe_tuple, 8)
+            } else {
+                raw_candidates.into_iter().take(8).collect()
+            }
+        } else {
+            raw_candidates.into_iter().take(8).collect()
+        };
+
+        let _ = autoplay_tx.send((seed.name, ranked));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_recent_tracks;
+    use crate::models::{PlayHistoryEntry, Track};
+
+    fn mk_track(id: &str, name: &str, artists: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            uri: format!("spotify:track:{id}"),
+            name: name.to_string(),
+            artists: artists.to_string(),
+            album: "Album".to_string(),
+            duration_ms: 200_000,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn merge_recent_tracks_puts_local_history_first_and_deduplicates() {
+        let local_newest = mk_track("t3", "New Song", "Artist C");
+        let local_prev = mk_track("t1", "Old Song", "Artist A");
+        let api_relinked = mk_track("t1_relink", "Old Song", "Artist A");
+        let api_other = mk_track("t2", "API Song", "Artist B");
+
+        let history = vec![
+            PlayHistoryEntry {
+                track: local_newest.clone(),
+                started_at: 200,
+                listened_ms: 195_000,
+                completed: true,
+                skipped_early: false,
+                source_context: "playlist".to_string(),
+            },
+            PlayHistoryEntry {
+                track: local_prev.clone(),
+                started_at: 100,
+                listened_ms: 180_000,
+                completed: true,
+                skipped_early: false,
+                source_context: "playlist".to_string(),
+            },
+        ];
+
+        let merged = merge_recent_tracks(&history, &[api_relinked, api_other.clone()], 10);
+        let uris: Vec<&str> = merged.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            vec!["spotify:track:t3", "spotify:track:t1", "spotify:track:t2"]
+        );
+    }
 }

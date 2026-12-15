@@ -234,21 +234,55 @@ impl ThemePalette {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedUiPrefs {
-    theme: ThemeKind,
+fn default_theme_kind() -> ThemeKind {
+    ThemeKind::GruvboxMaterialDark
 }
 
-pub fn load_saved_theme(path: &Path) -> ThemeKind {
+#[derive(Serialize, Deserialize)]
+struct SavedUiPrefs {
+    #[serde(default = "default_theme_kind")]
+    theme: ThemeKind,
+    #[serde(default)]
+    audio_output_device: Option<String>,
+}
+
+fn load_ui_prefs(path: &Path) -> SavedUiPrefs {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<SavedUiPrefs>(&s).ok())
-        .map(|p| p.theme)
-        .unwrap_or(ThemeKind::GruvboxMaterialDark)
+        .unwrap_or(SavedUiPrefs {
+            theme: ThemeKind::GruvboxMaterialDark,
+            audio_output_device: None,
+        })
+}
+
+fn save_ui_prefs(path: &Path, prefs: &SavedUiPrefs) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn load_saved_theme(path: &Path) -> ThemeKind {
+    load_ui_prefs(path).theme
 }
 
 pub fn save_theme_pref(path: &Path, theme: ThemeKind) {
-    if let Ok(json) = serde_json::to_string_pretty(&SavedUiPrefs { theme }) {
-        let _ = std::fs::write(path, json);
-    }
+    let mut prefs = load_ui_prefs(path);
+    prefs.theme = theme;
+    save_ui_prefs(path, &prefs);
+}
+
+pub fn load_saved_audio_output(path: &Path) -> Option<String> {
+    load_ui_prefs(path)
+        .audio_output_device
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_audio_output_pref(path: &Path, device: Option<String>) {
+    let mut prefs = load_ui_prefs(path);
+    prefs.audio_output_device = device
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    save_ui_prefs(path, &prefs);
 }
