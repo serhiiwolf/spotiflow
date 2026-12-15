@@ -2,8 +2,8 @@ use crate::audio_output::{AudioOutputControl, DynamicRodioSink};
 use crate::audio_viz::AudioVizTap;
 use crate::config::AppConfig;
 use crate::models::{
-    ConnectionState, CoreEvent, HomeMix, HomeMixSource, PlaybackSnapshot, RepeatMode, TopArtist,
-    Track,
+    ArtistAlbum, ArtistProfile, ArtistSummary, ConnectionState, CoreEvent, HomeMix, HomeMixSource,
+    PlaybackSnapshot, RepeatMode, TopArtist, Track,
 };
 use anyhow::{anyhow, Result};
 use async_channel::Sender;
@@ -18,9 +18,10 @@ use librespot::{
         SpotifyUri,
     },
     metadata::{
+        album::AlbumType,
         audio::{AudioItem, UniqueFields},
-        Episode as LibrespotEpisode, Metadata, Playlist as LibrespotPlaylist,
-        Track as LibrespotTrack,
+        Album as LibrespotAlbum, Artist as LibrespotArtist, Episode as LibrespotEpisode, Metadata,
+        Playlist as LibrespotPlaylist, Track as LibrespotTrack,
     },
     oauth::OAuthClientBuilder,
     playback::{
@@ -719,6 +720,211 @@ pub async fn resolve_artist_radio_via_librespot(
     })
 }
 
+/// Picks the best non-empty country top-tracks bucket (preferring `"US"` if present and non-empty,
+/// otherwise the largest non-empty bucket).
+pub(crate) fn select_country_top_tracks<T: Clone>(buckets: &[(String, Vec<T>)]) -> Vec<T> {
+    if let Some((_, list)) = buckets
+        .iter()
+        .find(|(c, list)| c.eq_ignore_ascii_case("US") && !list.is_empty())
+    {
+        return list.clone();
+    }
+    buckets
+        .iter()
+        .filter(|(_, list)| !list.is_empty())
+        .max_by_key(|(_, list)| list.len())
+        .map(|(_, list)| list.clone())
+        .unwrap_or_default()
+}
+
+/// Deduplicates artist albums by case-insensitive title and orders newest release year first.
+pub(crate) fn dedup_and_sort_artist_albums(albums: Vec<ArtistAlbum>) -> Vec<ArtistAlbum> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for al in albums {
+        let key = format!(
+            "{}::{}",
+            al.name.trim().to_lowercase(),
+            al.album_type.trim().to_uppercase()
+        );
+        if !al.name.trim().is_empty() && seen.insert(key) {
+            out.push(al);
+        }
+    }
+    out.sort_by(|a, b| b.release_year.cmp(&a.release_year));
+    out
+}
+
+fn image_url_from_librespot(images: &librespot::metadata::image::Images) -> Option<String> {
+    images
+        .0
+        .iter()
+        .rev()
+        .find_map(|img| {
+            let hex = img.id.to_string();
+            (!hex.is_empty()).then(|| format!("https://i.scdn.co/image/{hex}"))
+        })
+}
+
+/// Resolves a full `ArtistProfile` (portrait, top tracks, discography, related artists)
+/// directly via `librespot::metadata::Artist::get`, bypassing Spotify 2026 Dev Mode Web API limits.
+pub async fn fetch_artist_profile_via_librespot(
+    session: &Session,
+    seed: &ArtistSummary,
+) -> Option<ArtistProfile> {
+    let sp_id = SpotifyId::from_base62(&seed.id).ok()?;
+    let sp_uri = SpotifyUri::Artist { id: sp_id };
+    let meta = LibrespotArtist::get(session, &sp_uri).await.ok()?;
+
+    let portrait_url = image_url_from_librespot(&meta.portrait_group)
+        .or_else(|| image_url_from_librespot(&meta.portraits))
+        .or_else(|| seed.image_url.clone());
+
+    let artist = ArtistSummary {
+        id: seed.id.clone(),
+        uri: seed.uri.clone(),
+        name: if meta.name.trim().is_empty() {
+            seed.name.clone()
+        } else {
+            meta.name.clone()
+        },
+        image_url: portrait_url,
+        genres: seed.genres.clone(),
+        followers: seed.followers,
+    };
+
+    // 1. Top tracks (resolve up to 10 in parallel, preserving rank order)
+    let buckets: Vec<(String, Vec<SpotifyUri>)> = meta
+        .top_tracks
+        .0
+        .iter()
+        .map(|b| (b.country.clone(), b.tracks.0.clone()))
+        .collect();
+    let top_uris: Vec<SpotifyUri> = select_country_top_tracks(&buckets)
+        .into_iter()
+        .take(10)
+        .collect();
+
+    let mut track_set = JoinSet::new();
+    for (idx, uri) in top_uris.into_iter().enumerate() {
+        let s = session.clone();
+        track_set.spawn(async move { (idx, resolve_single_uri(&s, &uri).await) });
+    }
+    let mut ranked_tracks: Vec<(usize, Track)> = Vec::new();
+    while let Some(res) = track_set.join_next().await {
+        if let Ok((idx, Some(track))) = res {
+            ranked_tracks.push((idx, track));
+        }
+    }
+    ranked_tracks.sort_by_key(|(idx, _)| *idx);
+    let top_tracks: Vec<Track> = ranked_tracks.into_iter().map(|(_, t)| t).collect();
+
+    // 2. Discography (albums + singles, up to 12 unique releases resolved in parallel)
+    let mut album_uris: Vec<(SpotifyUri, &'static str)> = Vec::new();
+    for group in meta.albums.0.iter().take(8) {
+        if let Some(uri) = group.0 .0.first() {
+            album_uris.push((uri.clone(), "ALBUM"));
+        }
+    }
+    for group in meta.singles.0.iter().take(6) {
+        if let Some(uri) = group.0 .0.first() {
+            album_uris.push((uri.clone(), "SINGLE"));
+        }
+    }
+
+    let mut album_set = JoinSet::new();
+    for (uri, default_type) in album_uris.into_iter().take(12) {
+        let s = session.clone();
+        album_set.spawn(async move {
+            let al = LibrespotAlbum::get(&s, &uri).await.ok()?;
+            let id = al.id.to_id().ok()?;
+            let uri_str = al.id.to_uri().ok()?;
+            let cover_url = image_url_from_librespot(&al.cover_group)
+                .or_else(|| image_url_from_librespot(&al.covers));
+            let year = al.date.year();
+            let release_year = if year > 1900 {
+                year.to_string()
+            } else {
+                "—".to_string()
+            };
+            let album_type = match al.album_type {
+                AlbumType::SINGLE | AlbumType::EP => "SINGLE".to_string(),
+                AlbumType::COMPILATION => "COMPILATION".to_string(),
+                AlbumType::ALBUM => "ALBUM".to_string(),
+                _ => default_type.to_string(),
+            };
+            Some(ArtistAlbum {
+                id,
+                uri: uri_str,
+                name: al.name,
+                release_year,
+                album_type,
+                cover_url,
+            })
+        });
+    }
+    let mut albums = Vec::new();
+    while let Some(res) = album_set.join_next().await {
+        if let Ok(Some(al)) = res {
+            albums.push(al);
+        }
+    }
+    let albums = dedup_and_sort_artist_albums(albums);
+
+    // 3. Related artists (up to 8, resolving portraits in parallel if absent)
+    let mut rel_set = JoinSet::new();
+    for (idx, rel) in meta.related.0.into_iter().take(8).enumerate() {
+        let s = session.clone();
+        rel_set.spawn(async move {
+            let id = rel.id.to_id().ok()?;
+            let uri_str = rel.id.to_uri().ok()?;
+            let mut name = rel.name;
+            let mut image_url = image_url_from_librespot(&rel.portrait_group)
+                .or_else(|| image_url_from_librespot(&rel.portraits));
+            if name.trim().is_empty() || image_url.is_none() {
+                if let Ok(full) = LibrespotArtist::get(&s, &rel.id).await {
+                    if name.trim().is_empty() {
+                        name = full.name;
+                    }
+                    if image_url.is_none() {
+                        image_url = image_url_from_librespot(&full.portrait_group)
+                            .or_else(|| image_url_from_librespot(&full.portraits));
+                    }
+                }
+            }
+            if name.trim().is_empty() {
+                return None;
+            }
+            Some((
+                idx,
+                ArtistSummary {
+                    id,
+                    uri: uri_str,
+                    name,
+                    image_url,
+                    genres: Vec::new(),
+                    followers: None,
+                },
+            ))
+        });
+    }
+    let mut rel_ranked = Vec::new();
+    while let Some(res) = rel_set.join_next().await {
+        if let Ok(Some(item)) = res {
+            rel_ranked.push(item);
+        }
+    }
+    rel_ranked.sort_by_key(|(idx, _)| *idx);
+    let related_artists: Vec<ArtistSummary> = rel_ranked.into_iter().map(|(_, a)| a).collect();
+
+    Some(ArtistProfile {
+        artist,
+        top_tracks,
+        albums,
+        related_artists,
+    })
+}
+
 fn extract_playlist_cover_url(pl: &LibrespotPlaylist) -> Option<String> {
     for ps in pl.attributes.picture_sizes.iter() {
         let u = ps.url.trim();
@@ -1089,10 +1295,11 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_first_playlist_id, find_queue_index, is_recoverable_player_error,
-        normalize_spotify_uri, strip_html_entities,
+        dedup_and_sort_artist_albums, extract_first_playlist_id, find_queue_index,
+        is_recoverable_player_error, normalize_spotify_uri, select_country_top_tracks,
+        strip_html_entities,
     };
-    use crate::models::Track;
+    use crate::models::{ArtistAlbum, Track};
     use anyhow::anyhow;
 
     fn sample_track(id: &str, name: &str, artists: &str, duration_ms: u32) -> Track {
@@ -1172,5 +1379,60 @@ mod tests {
             "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
         );
         assert!(normalize_spotify_uri("not a valid uri").is_err());
+    }
+
+    #[test]
+    fn select_country_top_tracks_picks_largest_non_empty_bucket() {
+        let empty: Vec<(String, Vec<String>)> = vec![
+            ("UA".to_string(), vec![]),
+            ("US".to_string(), vec![]),
+        ];
+        assert!(select_country_top_tracks(&empty).is_empty());
+
+        let buckets = vec![
+            ("DE".to_string(), vec!["t1".to_string(), "t2".to_string()]),
+            (
+                "US".to_string(),
+                vec!["u1".to_string(), "u2".to_string(), "u3".to_string()],
+            ),
+        ];
+        assert_eq!(
+            select_country_top_tracks(&buckets),
+            vec!["u1".to_string(), "u2".to_string(), "u3".to_string()]
+        );
+    }
+
+    #[test]
+    fn dedup_and_sort_artist_albums_orders_newest_first() {
+        let albums = vec![
+            ArtistAlbum {
+                id: "1".to_string(),
+                uri: "spotify:album:1".to_string(),
+                name: "OutRun".to_string(),
+                release_year: "2013".to_string(),
+                album_type: "ALBUM".to_string(),
+                cover_url: None,
+            },
+            ArtistAlbum {
+                id: "2".to_string(),
+                uri: "spotify:album:2".to_string(),
+                name: "outrun".to_string(),
+                release_year: "2013".to_string(),
+                album_type: "ALBUM".to_string(),
+                cover_url: None,
+            },
+            ArtistAlbum {
+                id: "3".to_string(),
+                uri: "spotify:album:3".to_string(),
+                name: "Reborn".to_string(),
+                release_year: "2022".to_string(),
+                album_type: "ALBUM".to_string(),
+                cover_url: None,
+            },
+        ];
+        let out = dedup_and_sort_artist_albums(albums);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "Reborn");
+        assert_eq!(out[1].name, "OutRun");
     }
 }

@@ -4,14 +4,16 @@ use crate::ui::theme::{load_saved_audio_output, save_audio_output_pref};
 use crate::cache::MetadataCache;
 use crate::config::AppConfig;
 use crate::models::{
-    ConnectionState, CoreEvent, FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, MoodPreset,
-    PlayHistoryEntry, PlaybackSnapshot, RepeatMode, Track, TrackAudioProfile, UiCommand,
+    ArtistProfile, ConnectionState, CoreEvent, FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource,
+    MoodPreset, PlayHistoryEntry, PlaybackSnapshot, RepeatMode, Track, TrackAudioProfile,
+    UiCommand,
 };
 use crate::recommendations::{classify_play, primary_artist_key as rec_artist_key, RecEngineData};
 use crate::spotify::api::{PlaylistPageOutcome, SpotifyWebApi};
 use crate::spotify::auth;
 use crate::spotify::player::{
-    fetch_playlist_via_librespot, fetch_radio_tracks_via_librespot, is_recoverable_player_error,
+    fetch_artist_profile_via_librespot, fetch_playlist_via_librespot,
+    fetch_radio_tracks_via_librespot, is_recoverable_player_error,
     resolve_artist_radio_via_librespot, resolve_radio_mix_via_librespot, NativePlayer,
     PlayerInternalEvent,
 };
@@ -2023,14 +2025,40 @@ async fn run_core_loop(
                     ensure_fresh_token(&config, api).await;
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
+                    let covers_dir = config.covers_cache_dir();
+                    let http_c = cover_http.clone();
+                    let sem_c = cover_sem.clone();
+                    let inflight_c = in_flight_covers.clone();
                     tokio::spawn(async move {
-                        match api_clone.search(&trimmed).await {
-                            Ok(tracks) => {
+                        match api_clone.search_with_artists(&trimmed).await {
+                            Ok(output) => {
+                                let urls: Vec<String> = output
+                                    .artists
+                                    .iter()
+                                    .filter_map(|a| a.image_url.clone())
+                                    .chain(
+                                        output
+                                            .tracks
+                                            .iter()
+                                            .take(15)
+                                            .filter_map(|t| t.cover_url.clone()),
+                                    )
+                                    .collect();
+                                if !urls.is_empty() {
+                                    spawn_cover_prefetch(
+                                        urls,
+                                        covers_dir,
+                                        http_c,
+                                        sem_c,
+                                        inflight_c,
+                                        tx.clone(),
+                                    );
+                                }
                                 let _ = tx
                                     .send(CoreEvent::SearchResultsLoaded {
                                         query: trimmed,
-                                        tracks,
-                                        artists: Vec::new(),
+                                        tracks: output.tracks,
+                                        artists: output.artists,
                                     })
                                     .await;
                             }
@@ -2048,7 +2076,131 @@ async fn run_core_loop(
                 }
             }
 
-            UiCommand::LoadArtistProfile { .. } | UiCommand::PlayArtistRadio { .. } => {}
+            UiCommand::LoadArtistProfile { artist } => {
+                let sess_opt = player
+                    .as_ref()
+                    .filter(|p| p.is_alive())
+                    .map(|p| p.session());
+                if let Some(ref mut api) = web_api {
+                    ensure_fresh_token(&config, api).await;
+                }
+                let api_opt = web_api.clone();
+                let tx = event_tx.clone();
+                let covers_dir = config.covers_cache_dir();
+                let http_c = cover_http.clone();
+                let sem_c = cover_sem.clone();
+                let inflight_c = in_flight_covers.clone();
+                tokio::spawn(async move {
+                    let mut profile = if let Some(ref sess) = sess_opt {
+                        fetch_artist_profile_via_librespot(sess, &artist).await
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| ArtistProfile {
+                        artist: artist.clone(),
+                        top_tracks: Vec::new(),
+                        albums: Vec::new(),
+                        related_artists: Vec::new(),
+                    });
+
+                    if profile.top_tracks.is_empty() {
+                        if let Some(ref api) = api_opt {
+                            if let Ok(fallback) = api.search_artist_tracks(&profile.artist.name).await
+                            {
+                                profile.top_tracks = fallback;
+                            }
+                        }
+                    }
+
+                    let mut urls = Vec::new();
+                    if let Some(ref u) = profile.artist.image_url {
+                        urls.push(u.clone());
+                    }
+                    for t in &profile.top_tracks {
+                        if let Some(ref u) = t.cover_url {
+                            urls.push(u.clone());
+                        }
+                    }
+                    for al in &profile.albums {
+                        if let Some(ref u) = al.cover_url {
+                            urls.push(u.clone());
+                        }
+                    }
+                    for rel in &profile.related_artists {
+                        if let Some(ref u) = rel.image_url {
+                            urls.push(u.clone());
+                        }
+                    }
+                    if !urls.is_empty() {
+                        spawn_cover_prefetch(
+                            urls,
+                            covers_dir,
+                            http_c,
+                            sem_c,
+                            inflight_c,
+                            tx.clone(),
+                        );
+                    }
+
+                    let _ = tx.send(CoreEvent::ArtistProfileLoaded(profile)).await;
+                });
+            }
+
+            UiCommand::PlayArtistRadio { artist } => {
+                let sess_opt = player
+                    .as_ref()
+                    .filter(|p| p.is_alive())
+                    .map(|p| p.session());
+                let tx = event_tx.clone();
+                let covers_dir = config.covers_cache_dir();
+                let http_c = cover_http.clone();
+                let sem_c = cover_sem.clone();
+                let inflight_c = in_flight_covers.clone();
+                tokio::spawn(async move {
+                    if let Some(ref sess) = sess_opt {
+                        let monogram = artist
+                            .name
+                            .split_whitespace()
+                            .filter_map(|w| w.chars().next())
+                            .take(2)
+                            .collect::<String>()
+                            .to_uppercase();
+                        let monogram = if monogram.is_empty() {
+                            "AR".to_string()
+                        } else {
+                            monogram
+                        };
+                        if let Some(mix) = resolve_artist_radio_via_librespot(
+                            sess,
+                            &artist,
+                            format!("◎ {} Radio", artist.name),
+                            "ARTIST RADIO".to_string(),
+                            monogram,
+                        )
+                        .await
+                        {
+                            if let Some(ref url) = mix.cover_url {
+                                spawn_cover_prefetch(
+                                    vec![url.clone()],
+                                    covers_dir,
+                                    http_c,
+                                    sem_c,
+                                    inflight_c,
+                                    tx.clone(),
+                                );
+                            }
+                            let _ = tx.send(CoreEvent::SeedRadioReady(mix)).await;
+                            return;
+                        }
+                    }
+                    let _ = tx
+                        .send(CoreEvent::ErrorMessage(format!(
+                            "Could not generate Artist Radio for '{}' — connect built-in player first.",
+                            artist.name
+                        )))
+                        .await;
+                });
+            }
 
             UiCommand::PrefetchCovers(urls) => {
                 spawn_cover_prefetch(
