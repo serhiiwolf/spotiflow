@@ -2,9 +2,9 @@ use crate::audio_viz::{VizMode, VizState};
 use crate::bridge::CoreBridge;
 use crate::viz_sims::VizQuality;
 use crate::models::{
-    AudioOutputDevice, ConnectionState, CoreEvent, GenreCluster, HomeMix, HomeMixFilter,
-    HomeMixSource, MoodPreset, NavSection, PlaybackSnapshot, Playlist, SpotifyDevice,
-    TasteSummary, Track, UiCommand,
+    ArtistAlbumFilter, ArtistProfile, ArtistSummary, AudioOutputDevice, ConnectionState, CoreEvent,
+    GenreCluster, HomeMix, HomeMixFilter, HomeMixSource, MoodPreset, NavSection, PlaybackSnapshot,
+    Playlist, SpotifyDevice, TasteSummary, Track, UiCommand,
 };
 use crate::ui::components::UI_FONT;
 use crate::ui::image_cache::BoundedLruImageCache;
@@ -91,6 +91,11 @@ pub struct SpotiflowApp {
     pub active_playlist_total: usize,
     pub is_loading_collection: bool,
     pub search_results: Vec<Track>,
+    pub search_artists: Vec<ArtistSummary>,
+    pub active_artist_profile: Option<ArtistProfile>,
+    pub artist_loading: bool,
+    pub artist_album_filter: ArtistAlbumFilter,
+    pub nav_history: Vec<NavSection>,
     pub search_query: String,
     pub command_input: String,
     pub last_command_hint: String,
@@ -181,6 +186,11 @@ impl SpotiflowApp {
             active_playlist_total: 0,
             is_loading_collection: false,
             search_results: Vec::new(),
+            search_artists: Vec::new(),
+            active_artist_profile: None,
+            artist_loading: false,
+            artist_album_filter: ArtistAlbumFilter::All,
+            nav_history: Vec::new(),
             search_query: String::new(),
             command_input: String::new(),
             last_command_hint: "recently".to_string(),
@@ -636,6 +646,7 @@ impl SpotiflowApp {
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.search_query.clear();
         self.search_results.clear();
+        self.search_artists.clear();
         self.last_command_hint = "search clear".to_string();
         cx.notify();
     }
@@ -835,13 +846,24 @@ impl SpotiflowApp {
                     }
                 }
             }
-            CoreEvent::SearchResultsLoaded { query, tracks, .. } => {
+            CoreEvent::SearchResultsLoaded {
+                query,
+                tracks,
+                artists,
+            } => {
                 if query.is_empty() || query == self.search_query.trim() {
                     self.search_results = tracks;
+                    self.search_artists = artists;
                     self.is_loading_collection = false;
                 }
             }
-            CoreEvent::ArtistProfileLoaded(_) => {}
+            CoreEvent::ArtistProfileLoaded(profile) => {
+                if should_accept_artist_profile(&self.active_section, &profile.artist.id) {
+                    self.active_artist_profile = Some(profile);
+                    self.artist_loading = false;
+                    self.sync_selected_row_to_current_track();
+                }
+            }
             CoreEvent::SimilarTracksReady { seed_name, tracks } => {
                 let added = tracks.len();
                 self.playback.queue.extend(tracks.clone());
@@ -1005,10 +1027,12 @@ impl SpotiflowApp {
             }
             NavSection::Playlist { .. } => &self.active_playlist_tracks,
             NavSection::Search => &self.search_results,
-            NavSection::Artist { .. }
-            | NavSection::Home
-            | NavSection::PlaylistsOverview
-            | NavSection::Settings => &[],
+            NavSection::Artist { .. } => self
+                .active_artist_profile
+                .as_ref()
+                .map(|p| p.top_tracks.as_slice())
+                .unwrap_or(&[]),
+            NavSection::Home | NavSection::PlaylistsOverview | NavSection::Settings => &[],
         }
     }
 
@@ -1256,6 +1280,68 @@ impl SpotiflowApp {
         self.active_section = section;
         self.sync_selected_row_to_current_track();
         cx.notify();
+    }
+
+    pub fn open_artist(&mut self, artist: ArtistSummary, cx: &mut Context<Self>) {
+        let current = self.active_section.clone();
+        push_nav_history(&mut self.nav_history, current);
+        self.overlay = OverlayKind::None;
+        self.input_mode = InputMode::Normal;
+        self.last_command_hint = format!("artist {}", artist.name.to_lowercase());
+        self.active_section = NavSection::Artist {
+            id: artist.id.clone(),
+            name: artist.name.clone(),
+        };
+        self.active_artist_profile = Some(ArtistProfile {
+            artist: artist.clone(),
+            top_tracks: Vec::new(),
+            albums: Vec::new(),
+            related_artists: Vec::new(),
+        });
+        self.artist_loading = true;
+        self.artist_album_filter = ArtistAlbumFilter::All;
+        self.selected_row = Some(0);
+        self.bridge.send(UiCommand::LoadArtistProfile { artist });
+        cx.notify();
+    }
+
+    pub fn navigate_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let prev = self.nav_history.pop().unwrap_or(NavSection::Search);
+        match prev {
+            NavSection::Artist { id, name } => {
+                let seed = ArtistSummary {
+                    id: id.clone(),
+                    uri: format!("spotify:artist:{id}"),
+                    name: name.clone(),
+                    image_url: None,
+                    genres: Vec::new(),
+                    followers: None,
+                };
+                self.overlay = OverlayKind::None;
+                self.input_mode = InputMode::Normal;
+                self.active_section = NavSection::Artist { id, name };
+                self.active_artist_profile = Some(ArtistProfile {
+                    artist: seed.clone(),
+                    top_tracks: Vec::new(),
+                    albums: Vec::new(),
+                    related_artists: Vec::new(),
+                });
+                self.artist_loading = true;
+                self.artist_album_filter = ArtistAlbumFilter::All;
+                self.selected_row = Some(0);
+                self.bridge.send(UiCommand::LoadArtistProfile { artist: seed });
+                cx.notify();
+            }
+            other => {
+                self.select_section(other, cx);
+                // Keep Normal mode when returning to Search so the user can browse results right away
+                if self.active_section == NavSection::Search {
+                    self.input_mode = InputMode::Normal;
+                    cx.notify();
+                }
+            }
+        }
+        true
     }
 
     pub fn activate_visible_row(&mut self, index: usize, shuffle: bool, cx: &mut Context<Self>) {
@@ -2378,6 +2464,9 @@ impl SpotiflowApp {
 
         match key {
             "space" => self.bridge.send(UiCommand::TogglePlayPause),
+            "backspace" if matches!(self.active_section, NavSection::Artist { .. }) => {
+                self.navigate_back(cx);
+            }
             "tab" if self.active_section == NavSection::Home => {
                 self.cycle_home_filter(!shift, cx);
             }
@@ -2570,9 +2659,27 @@ impl Render for SpotiflowApp {
     }
 }
 
+pub(crate) fn push_nav_history(history: &mut Vec<NavSection>, section: NavSection) {
+    if history.last() == Some(&section) {
+        return;
+    }
+    history.push(section);
+    if history.len() > 20 {
+        history.remove(0);
+    }
+}
+
+pub(crate) fn should_accept_artist_profile(active_section: &NavSection, artist_id: &str) -> bool {
+    matches!(active_section, NavSection::Artist { id, .. } if id == artist_id)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalize_uk_command, parse_seek_timestamp_ms};
+    use super::{
+        normalize_uk_command, parse_seek_timestamp_ms, push_nav_history,
+        should_accept_artist_profile,
+    };
+    use crate::models::NavSection;
 
     #[test]
     fn parses_seek_timestamps_seconds_and_mmss() {
@@ -2590,5 +2697,33 @@ mod tests {
         assert_eq!(normalize_uk_command("дшлу"), "like");
         assert_eq!(normalize_uk_command("іуул"), "seek");
         assert_eq!(normalize_uk_command("sync"), "sync");
+    }
+
+    #[test]
+    fn nav_history_push_and_pop_restores_search_and_previous_artist() {
+        let mut history = Vec::new();
+        push_nav_history(&mut history, NavSection::Search);
+        push_nav_history(&mut history, NavSection::Search); // consecutive duplicate ignored
+        assert_eq!(history.len(), 1);
+
+        let artist_a = NavSection::Artist {
+            id: "A".to_string(),
+            name: "M83".to_string(),
+        };
+        push_nav_history(&mut history, artist_a.clone());
+        assert_eq!(history.pop(), Some(artist_a));
+        assert_eq!(history.pop(), Some(NavSection::Search));
+        assert_eq!(history.pop(), None);
+    }
+
+    #[test]
+    fn stale_artist_profile_is_ignored() {
+        let active_b = NavSection::Artist {
+            id: "B".to_string(),
+            name: "Kavinsky".to_string(),
+        };
+        assert!(!should_accept_artist_profile(&active_b, "A"));
+        assert!(should_accept_artist_profile(&active_b, "B"));
+        assert!(!should_accept_artist_profile(&NavSection::Search, "B"));
     }
 }
