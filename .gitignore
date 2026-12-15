@@ -20,3 +20,6 @@ credentials.json
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local agent instructions
+AGENTS.md
