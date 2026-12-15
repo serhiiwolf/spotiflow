@@ -132,7 +132,57 @@ impl SpotiflowApp {
                                 is_playlists_active,
                                 NavSection::PlaylistsOverview,
                                 cx,
-                            )),
+                            ))
+                            .when_some(
+                                match &self.active_section {
+                                    NavSection::Artist { name, .. } => Some(name.clone()),
+                                    _ => None,
+                                },
+                                |d, artist_name| {
+                                    d.child(
+                                        div()
+                                            .id("nav-active-artist")
+                                            .h(px(36.0))
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_selected)
+                                            .border_1()
+                                            .border_color(theme.accent_command)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(theme.accent_command)
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_bright)
+                                                    .child(artist_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme.accent_command)
+                                                    .child("ARTIST"),
+                                            ),
+                                    )
+                                },
+                            ),
                     )
                     // SidebarDivider
                     .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
