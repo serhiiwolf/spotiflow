@@ -3,8 +3,15 @@ use gpui::{div, img, prelude::*, px, svg, AnyElement, FontWeight, Rgba, SharedSt
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(target_os = "windows")]
 pub const UI_FONT: &str = "Segoe UI";
+#[cfg(not(target_os = "windows"))]
+pub const UI_FONT: &str = "sans-serif";
+
+#[cfg(target_os = "windows")]
 pub const MONO_FONT: &str = "Cascadia Mono";
+#[cfg(not(target_os = "windows"))]
+pub const MONO_FONT: &str = "monospace";
 
 /// Figma `KbdBadge` (`5:2`): Monospace keyboard shortcut badge for TUI-hybrid hints.
 pub fn kbd_badge(label: &'static str, theme: &ThemePalette) -> impl IntoElement {

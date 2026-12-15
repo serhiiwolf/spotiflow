@@ -1,0 +1,83 @@
+name: Release Linux (x86_64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload Linux build to (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libssl-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Linux release archive
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist/pkg
+          cp target/release/spotiflow dist/pkg/spotiflow
+          chmod +x dist/pkg/spotiflow
+          cp .env.example dist/pkg/.env.example
+          cp README.md dist/pkg/README.md
+
+          ARCHIVE="spotiflow-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist/pkg .
+          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS-linux.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS-linux.txt
+
+      - name: Upload Linux assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          ARCHIVE="dist/spotiflow-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ARCHIVE}" dist/SHA256SUMS-linux.txt --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${ARCHIVE}" dist/SHA256SUMS-linux.txt \
+              --title "Spotiflow ${RELEASE_TAG}" \
+              --generate-notes
+          fi
