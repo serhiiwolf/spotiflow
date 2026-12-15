@@ -70,6 +70,74 @@ pub struct TopArtist {
     pub genres: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    pub followers: Option<u64>,
+}
+
+impl ArtistSummary {
+    pub fn to_top_artist(&self) -> TopArtist {
+        TopArtist {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            uri: self.uri.clone(),
+            image_url: self.image_url.clone(),
+            genres: self.genres.clone(),
+        }
+    }
+
+    pub fn initials(&self) -> String {
+        let mut parts = self
+            .name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next());
+        match (parts.next(), parts.next()) {
+            (Some(a), Some(b)) => format!("{}{}", a.to_uppercase(), b.to_uppercase()),
+            (Some(a), None) => {
+                let mut chars = self.name.chars();
+                let first = a.to_uppercase().to_string();
+                let _ = chars.next();
+                match chars.next() {
+                    Some(b) => format!("{first}{}", b.to_uppercase()),
+                    None => first,
+                }
+            }
+            _ => "AR".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistAlbum {
+    pub id: String,
+    pub uri: String,
+    pub name: String,
+    pub release_year: String,
+    pub album_type: String,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistProfile {
+    pub artist: ArtistSummary,
+    pub top_tracks: Vec<Track>,
+    pub albums: Vec<ArtistAlbum>,
+    pub related_artists: Vec<ArtistSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtistAlbumFilter {
+    All,
+    Albums,
+    Singles,
+}
+
 /// Coarse macro-genre bucket used for mood segregation, Daily Mix clustering,
 /// and compact UI genre badges in track tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -463,6 +531,7 @@ pub enum NavSection {
     Queue,
     Settings,
     Playlist { id: String, name: String },
+    Artist { id: String, name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,6 +645,12 @@ pub enum UiCommand {
     LoadAudioOutputs,
     SetAudioOutput(Option<String>),
     Search(String),
+    LoadArtistProfile {
+        artist: ArtistSummary,
+    },
+    PlayArtistRadio {
+        artist: TopArtist,
+    },
     PrefetchCovers(Vec<String>),
     Shutdown,
 }
@@ -616,7 +691,12 @@ pub enum CoreEvent {
         tracks: Vec<Track>,
         total: usize,
     },
-    SearchResultsLoaded { query: String, tracks: Vec<Track> },
+    SearchResultsLoaded {
+        query: String,
+        tracks: Vec<Track>,
+        artists: Vec<ArtistSummary>,
+    },
+    ArtistProfileLoaded(ArtistProfile),
     SimilarTracksReady { seed_name: String, tracks: Vec<Track> },
     AutoplayChanged(bool),
     AutoplayQueued { seed_name: String, tracks: Vec<Track> },
@@ -642,6 +722,16 @@ pub fn format_ms(ms: u32) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
+pub fn format_followers(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
 pub fn format_total_duration(tracks: &[Track]) -> String {
     let total_secs: u64 = tracks.iter().map(|t| t.duration_ms as u64 / 1000).sum();
     let hours = total_secs / 3600;
@@ -650,5 +740,36 @@ pub fn format_total_duration(tracks: &[Track]) -> String {
         format!("{hours}h {mins:02}m")
     } else {
         format!("{mins}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_followers_scales_compactly() {
+        assert_eq!(format_followers(950), "950");
+        assert_eq!(format_followers(12_400), "12.4K");
+        assert_eq!(format_followers(3_420_000), "3.4M");
+    }
+
+    #[test]
+    fn artist_summary_converts_to_top_artist_and_initials() {
+        let summary = ArtistSummary {
+            id: "63MQldklfxkjYDoUE4Tppz".to_string(),
+            uri: "spotify:artist:63MQldklfxkjYDoUE4Tppz".to_string(),
+            name: "The Midnight".to_string(),
+            image_url: Some("https://i.scdn.co/image/abc".to_string()),
+            genres: vec!["synthwave".to_string()],
+            followers: Some(1_100_000),
+        };
+        assert_eq!(summary.initials(), "TM");
+        let top = summary.to_top_artist();
+        assert_eq!(top.id, summary.id);
+        assert_eq!(top.uri, summary.uri);
+        assert_eq!(top.name, summary.name);
+        assert_eq!(top.image_url, summary.image_url);
+        assert_eq!(top.genres, summary.genres);
     }
 }

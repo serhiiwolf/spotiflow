@@ -91,6 +91,16 @@ impl SpotiflowApp {
                 self.render_collection_screen(tag, &title, &desc, "SYNTH // 84", cover, cx)
                     .into_any_element()
             }
+            NavSection::Artist { name, .. } => self
+                .render_collection_screen(
+                    "ARTIST PROFILE",
+                    name,
+                    "Loading artist profile...",
+                    "ARTIST // 320",
+                    None,
+                    cx,
+                )
+                .into_any_element(),
         };
 
         div()

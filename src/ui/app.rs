@@ -835,12 +835,13 @@ impl SpotiflowApp {
                     }
                 }
             }
-            CoreEvent::SearchResultsLoaded { query, tracks } => {
+            CoreEvent::SearchResultsLoaded { query, tracks, .. } => {
                 if query.is_empty() || query == self.search_query.trim() {
                     self.search_results = tracks;
                     self.is_loading_collection = false;
                 }
             }
+            CoreEvent::ArtistProfileLoaded(_) => {}
             CoreEvent::SimilarTracksReady { seed_name, tracks } => {
                 let added = tracks.len();
                 self.playback.queue.extend(tracks.clone());
@@ -1004,7 +1005,10 @@ impl SpotiflowApp {
             }
             NavSection::Playlist { .. } => &self.active_playlist_tracks,
             NavSection::Search => &self.search_results,
-            NavSection::Home | NavSection::PlaylistsOverview | NavSection::Settings => &[],
+            NavSection::Artist { .. }
+            | NavSection::Home
+            | NavSection::PlaylistsOverview
+            | NavSection::Settings => &[],
         }
     }
 
@@ -1243,6 +1247,10 @@ impl SpotiflowApp {
                 self.last_command_hint = "settings".to_string();
                 self.is_loading_collection = false;
                 self.bridge.send(UiCommand::LoadAudioOutputs);
+            }
+            NavSection::Artist { name, .. } => {
+                self.last_command_hint = format!("artist {}", name.to_lowercase());
+                self.is_loading_collection = false;
             }
         }
         self.active_section = section;

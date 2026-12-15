@@ -2014,6 +2014,7 @@ async fn run_core_loop(
                         .send(CoreEvent::SearchResultsLoaded {
                             query: String::new(),
                             tracks: Vec::new(),
+                            artists: Vec::new(),
                         })
                         .await;
                     continue;
@@ -2029,6 +2030,7 @@ async fn run_core_loop(
                                     .send(CoreEvent::SearchResultsLoaded {
                                         query: trimmed,
                                         tracks,
+                                        artists: Vec::new(),
                                     })
                                     .await;
                             }
@@ -2045,6 +2047,8 @@ async fn run_core_loop(
                         .await;
                 }
             }
+
+            UiCommand::LoadArtistProfile { .. } | UiCommand::PlayArtistRadio { .. } => {}
 
             UiCommand::PrefetchCovers(urls) => {
                 spawn_cover_prefetch(
