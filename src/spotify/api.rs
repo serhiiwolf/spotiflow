@@ -1,4 +1,4 @@
-use crate::models::{Playlist, SpotifyDevice, TopArtist, Track};
+use crate::models::{ArtistSummary, Playlist, SpotifyDevice, TopArtist, Track};
 use anyhow::{anyhow, Context, Result};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -16,6 +16,11 @@ pub enum PlaylistPageOutcome {
 pub struct SpotifyWebApi {
     http: Client,
     access_token: String,
+}
+
+pub struct SearchOutput {
+    pub tracks: Vec<Track>,
+    pub artists: Vec<ArtistSummary>,
 }
 
 impl SpotifyWebApi {
@@ -345,6 +350,101 @@ impl SpotifyWebApi {
         Ok(tracks)
     }
 
+    /// Extended search returning both tracks and artist summaries (respecting Dev Mode `limit=10`).
+    /// - `-p` mode: playlist search only (`artists` empty).
+    /// - `-a` only mode: up to 20 artists + 1 page of tracks matching `artist:"..."`.
+    /// - `All` / default mode: up to 5 matching artists alongside up to 30 tracks.
+    pub async fn search_with_artists(&self, raw_query: &str) -> Result<SearchOutput> {
+        let parsed = parse_search_modifiers(raw_query);
+        if parsed.spotify_query.trim().is_empty() && parsed.artist_query.trim().is_empty() {
+            return Ok(SearchOutput {
+                tracks: Vec::new(),
+                artists: Vec::new(),
+            });
+        }
+
+        if parsed.playlist_mode {
+            let tracks = self.search(raw_query).await?;
+            return Ok(SearchOutput {
+                tracks,
+                artists: Vec::new(),
+            });
+        }
+
+        let artist_q = if !parsed.artist_query.trim().is_empty() {
+            parsed.artist_query.trim().to_string()
+        } else {
+            parsed.spotify_query.trim().to_string()
+        };
+        let encoded_artist =
+            url::form_urlencoded::byte_serialize(artist_q.as_bytes()).collect::<String>();
+
+        let mut artists = Vec::new();
+        if parsed.artist_mode {
+            for offset in [0usize, 10] {
+                let path = format!(
+                    "/search?q={encoded_artist}&type=artist&limit=10&offset={offset}"
+                );
+                let Ok(resp) = self.get_json::<SearchResponse>(&path).await else {
+                    break;
+                };
+                let Some(art_page) = resp.artists else {
+                    break;
+                };
+                let count = art_page.items.len();
+                for a in art_page.items.into_iter().flatten() {
+                    if let Some(summary) = a.into_summary() {
+                        artists.push(summary);
+                    }
+                }
+                let total = art_page.total.unwrap_or(0);
+                if count < 10 || offset + 10 >= total {
+                    break;
+                }
+            }
+            let tracks = self.search_artist_tracks(&artist_q).await.unwrap_or_default();
+            return Ok(SearchOutput { tracks, artists });
+        }
+
+        // Standard search: fetch up to 5 artists + existing multi-page tracks
+        if !encoded_artist.is_empty() {
+            let art_path = format!("/search?q={encoded_artist}&type=artist&limit=5");
+            if let Ok(resp) = self.get_json::<SearchResponse>(&art_path).await {
+                if let Some(art_page) = resp.artists {
+                    for a in art_page.items.into_iter().flatten() {
+                        if let Some(summary) = a.into_summary() {
+                            artists.push(summary);
+                        }
+                    }
+                }
+            }
+        }
+
+        let tracks = self.search(raw_query).await?;
+        Ok(SearchOutput { tracks, artists })
+    }
+
+    /// Fallback track lookup for an artist when `librespot` metadata is unavailable.
+    pub async fn search_artist_tracks(&self, artist_name: &str) -> Result<Vec<Track>> {
+        let clean = artist_name.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let q = format!("artist:\"{clean}\"");
+        let encoded = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+        let path = format!("/search?q={encoded}&type=track&limit=10");
+        let resp: SearchResponse = self.get_json(&path).await?;
+        let mut tracks = Vec::new();
+        if let Some(tr_page) = resp.tracks {
+            for item in tr_page.items.into_iter().flatten() {
+                if let Some(t) = item.into_track() {
+                    tracks.push(t);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
     /// Lightweight playlist lookup (used as fallback for Home mixes if `librespot` session is offline).
     pub async fn search_first_playlist(&self, query: &str) -> Option<Playlist> {
         let encoded = url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect::<String>();
@@ -524,6 +624,8 @@ impl SpotifyWebApi {
 struct ParsedSearch {
     spotify_query: String,
     playlist_mode: bool,
+    artist_mode: bool,
+    artist_query: String,
 }
 
 /// Parses SpotitUI-style modifiers: `-p` (playlist), `-s`/`-t` (song/track), `-a` (artist), `-b` (album).
@@ -554,6 +656,17 @@ fn parse_search_modifiers(raw: &str) -> ParsedSearch {
         }
     }
 
+    let artist_only = !playlist_mode
+        && !artist_part.is_empty()
+        && track_part.is_empty()
+        && album_part.is_empty()
+        && free_part.is_empty();
+    let artist_query = if !artist_part.is_empty() {
+        artist_part.join(" ")
+    } else {
+        free_part.join(" ")
+    };
+
     let mut parts = Vec::new();
     if !free_part.is_empty() {
         parts.push(free_part.join(" "));
@@ -575,6 +688,8 @@ fn parse_search_modifiers(raw: &str) -> ParsedSearch {
             parts.join(" ")
         },
         playlist_mode,
+        artist_mode: artist_only,
+        artist_query,
     }
 }
 
@@ -701,6 +816,57 @@ impl WrappedTrackItem {
 struct SearchResponse {
     tracks: Option<Paging<Option<ApiTrack>>>,
     playlists: Option<Paging<Option<ApiPlaylist>>>,
+    artists: Option<Paging<Option<ApiFullArtist>>>,
+}
+
+#[derive(Deserialize)]
+struct ApiFollowers {
+    total: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ApiFullArtist {
+    id: Option<String>,
+    uri: Option<String>,
+    name: Option<String>,
+    images: Option<Vec<ApiImage>>,
+    genres: Option<Vec<String>>,
+    followers: Option<ApiFollowers>,
+}
+
+impl ApiFullArtist {
+    fn into_summary(self) -> Option<ArtistSummary> {
+        let name = self.name?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let id = self.id.or_else(|| {
+            self.uri
+                .as_deref()
+                .and_then(|u| u.rsplit(':').next().map(|s| s.to_string()))
+        })?;
+        let uri = self.uri.unwrap_or_else(|| format!("spotify:artist:{id}"));
+        let image_url = self.images.and_then(|imgs| {
+            imgs.get(1)
+                .or_else(|| imgs.first())
+                .map(|i| i.url.clone())
+        });
+        let genres = self
+            .genres
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| !g.trim().is_empty())
+            .collect();
+        let followers = self.followers.and_then(|f| f.total);
+        Some(ArtistSummary {
+            id,
+            uri,
+            name,
+            image_url,
+            genres,
+            followers,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -853,5 +1019,56 @@ mod tests {
         assert!(!m2.playlist_mode);
         assert!(m2.spotify_query.contains("artist:\"Daft Punk\""));
         assert!(m2.spotify_query.contains("track:\"Veridis\""));
+    }
+
+    #[test]
+    fn parses_search_artist_response_with_partial_fields() {
+        let json = r#"{
+            "artists": {
+                "items": [
+                    {
+                        "id": "63MQldklfxkjYDoUE4Tppz",
+                        "uri": "spotify:artist:63MQldklfxkjYDoUE4Tppz",
+                        "name": "M83",
+                        "images": [{"url": "https://i.scdn.co/image/m83"}],
+                        "genres": ["french shoegaze", "synthwave"],
+                        "followers": {"total": 3420000}
+                    },
+                    {
+                        "id": "partial123",
+                        "name": "Minimal Artist"
+                    },
+                    null
+                ],
+                "total": 2
+            }
+        }"#;
+        let resp: SearchResponse = serde_json::from_str(json).unwrap();
+        let artists: Vec<ArtistSummary> = resp
+            .artists
+            .unwrap()
+            .items
+            .into_iter()
+            .flatten()
+            .filter_map(ApiFullArtist::into_summary)
+            .collect();
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].name, "M83");
+        assert_eq!(artists[0].followers, Some(3_420_000));
+        assert_eq!(artists[0].genres.len(), 2);
+        assert_eq!(artists[1].uri, "spotify:artist:partial123");
+        assert_eq!(artists[1].image_url, None);
+        assert_eq!(artists[1].followers, None);
+        assert!(artists[1].genres.is_empty());
+    }
+
+    #[test]
+    fn parses_artist_only_modifier_flag() {
+        let m1 = parse_search_modifiers("-a M83");
+        assert!(m1.artist_mode);
+        assert_eq!(m1.artist_query, "M83");
+
+        let m2 = parse_search_modifiers("-a \"Daft Punk\" -s Veridis");
+        assert!(!m2.artist_mode);
     }
 }
