@@ -21,5 +21,7 @@ credentials.json
 .DS_Store
 Thumbs.db
 
-# Local agent instructions
+# Local agent instructions & tooling
 AGENTS.md
+graphify-out/
+docs/
