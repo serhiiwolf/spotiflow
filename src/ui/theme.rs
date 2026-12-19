@@ -1,4 +1,4 @@
-use gpui::{rgb, Rgba};
+use gpui::{rgb, rgba, Rgba};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -68,32 +68,32 @@ impl ThemeKind {
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // 01 · Gruvbox Material Dark (Default · Warm retro dark studio)
+            // 01 · Gruvbox Material Dark (Default · Warm charcoal studio — Unslop ramp)
             ThemeKind::GruvboxMaterialDark => ThemePalette {
-                surface_chrome: rgb(0x1B1B1B),
-                surface_canvas: rgb(0x282828),
-                surface_panel: rgb(0x32302F),
-                surface_elevated: rgb(0x3C3836),
-                surface_selected: rgb(0x45403D),
-                surface_track_bg: rgb(0x504945),
+                surface_chrome: rgb(0x1D2021),
+                surface_canvas: rgb(0x232322),
+                surface_panel: rgb(0x2B2928),
+                surface_elevated: rgb(0x353230),
+                surface_selected: rgb(0x3E3A37),
+                surface_track_bg: rgb(0x4A4440),
 
-                border_subtle: rgb(0x45403D),
-                border_default: rgb(0x504945),
-                border_strong: rgb(0x5A524C),
+                border_subtle: rgba(0xD4BE9814),
+                border_default: rgba(0xD4BE9820),
+                border_strong: rgba(0xD4BE9830),
 
-                text_bright: rgb(0xDDC7A1),
-                text_primary: rgb(0xD4BE98),
+                text_bright: rgb(0xEAE0CC),
+                text_primary: rgb(0xDFD4BE),
                 text_secondary: rgb(0xA89984),
-                text_muted: rgb(0x928374),
+                text_muted: rgb(0x8C7E70),
                 text_subtle: rgb(0x7C6F64),
-                text_on_accent: rgb(0x1B1B1B),
+                text_on_accent: rgb(0x1D2021),
 
-                chrome_text: rgb(0xDDC7A1),
+                chrome_text: rgb(0xEAE0CC),
                 chrome_secondary: rgb(0xA89984),
                 chrome_subtle: rgb(0x7C6F64),
-                chrome_surface: rgb(0x32302F),
-                chrome_elevated: rgb(0x3C3836),
-                chrome_border: rgb(0x504945),
+                chrome_surface: rgb(0x2B2928),
+                chrome_elevated: rgb(0x353230),
+                chrome_border: rgba(0xD4BE9818),
 
                 accent_primary: rgb(0xA9B665),
                 accent_secondary: rgb(0xD8A657),
@@ -113,23 +113,23 @@ impl ThemeKind {
                 surface_selected: rgb(0xDFD0A3),
                 surface_track_bg: rgb(0xD5C4A1),
 
-                border_subtle: rgb(0xE0CFA9),
-                border_default: rgb(0xD5C4A1),
-                border_strong: rgb(0xBDAE93),
+                border_subtle: rgba(0x4F382914),
+                border_default: rgba(0x4F382920),
+                border_strong: rgba(0x4F382930),
 
                 text_bright: rgb(0x4F3829),
                 text_primary: rgb(0x654735),
                 text_secondary: rgb(0x7C6F64),
-                text_muted: rgb(0x928374),
-                text_subtle: rgb(0xA89984),
+                text_muted: rgb(0x8C7B6B),
+                text_subtle: rgb(0x9E8D7B),
                 text_on_accent: rgb(0xFBF1C7),
 
                 chrome_text: rgb(0x4F3829),
                 chrome_secondary: rgb(0x654735),
                 chrome_subtle: rgb(0x7C6F64),
-                chrome_surface: rgb(0xFBF1C7),
+                chrome_surface: rgb(0xF7ECC8),
                 chrome_elevated: rgb(0xE2D2A6),
-                chrome_border: rgb(0xD5C4A1),
+                chrome_border: rgba(0x4F38291E),
 
                 accent_primary: rgb(0x6C782E),
                 accent_secondary: rgb(0xB47109),
@@ -149,15 +149,15 @@ impl ThemeKind {
                 surface_selected: rgb(0xDAD6CB),
                 surface_track_bg: rgb(0xC8C3B6),
 
-                border_subtle: rgb(0xDAD6CB),
-                border_default: rgb(0xC8C3B6),
-                border_strong: rgb(0xB2ACA0),
+                border_subtle: rgba(0x141B2D14),
+                border_default: rgba(0x141B2D20),
+                border_strong: rgba(0x141B2D30),
 
                 text_bright: rgb(0x141B2D),
                 text_primary: rgb(0x1F293D),
-                text_secondary: rgb(0x5B6375),
-                text_muted: rgb(0x7F8799),
-                text_subtle: rgb(0x949CAE),
+                text_secondary: rgb(0x4E576B),
+                text_muted: rgb(0x7C8496),
+                text_subtle: rgb(0x8E96A8),
                 text_on_accent: rgb(0xF6F5F1),
 
                 // TopBar & StatusBar sit on dark Navy Chrome (#141b2d)
@@ -166,7 +166,7 @@ impl ThemeKind {
                 chrome_subtle: rgb(0x8892A8),
                 chrome_surface: rgb(0x1D263E),
                 chrome_elevated: rgb(0x26314F),
-                chrome_border: rgb(0x334166),
+                chrome_border: rgba(0xF6F5F11A),
 
                 accent_primary: rgb(0xD81E28),
                 accent_secondary: rgb(0xE8A900),
@@ -174,7 +174,7 @@ impl ThemeKind {
                 accent_liked: rgb(0xD81E28),
                 accent_connected: rgb(0x38B29A),
                 accent_info: rgb(0x1E429F),
-                accent_radio: rgb(0x6C5CE7),
+                accent_radio: rgb(0xE8A900),
             },
         }
     }
@@ -238,32 +238,109 @@ fn default_theme_kind() -> ThemeKind {
     ThemeKind::GruvboxMaterialDark
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedUiPrefs {
+use crate::models::RepeatMode;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedUiPrefs {
     #[serde(default = "default_theme_kind")]
-    theme: ThemeKind,
+    pub theme: ThemeKind,
     #[serde(default)]
-    audio_output_device: Option<String>,
+    pub audio_output_device: Option<String>,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default = "default_repeat_slug")]
+    pub repeat_mode: String,
+    #[serde(default = "default_autoplay")]
+    pub autoplay_enabled: bool,
+    #[serde(default)]
+    pub viz_mode_index: usize,
+    #[serde(default)]
+    pub viz_extra_quality: bool,
+    #[serde(default = "default_viz_sync_delay_ms")]
+    pub viz_sync_delay_ms: u32,
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
+    #[serde(default)]
+    pub window_maximized: bool,
 }
 
-fn load_ui_prefs(path: &Path) -> SavedUiPrefs {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<SavedUiPrefs>(&s).ok())
-        .unwrap_or(SavedUiPrefs {
-            theme: ThemeKind::GruvboxMaterialDark,
+fn default_volume() -> f32 {
+    0.78
+}
+
+fn default_repeat_slug() -> String {
+    "off".to_string()
+}
+
+fn default_autoplay() -> bool {
+    true
+}
+
+fn default_viz_sync_delay_ms() -> u32 {
+    480
+}
+
+fn default_window_width() -> f32 {
+    1260.0
+}
+
+fn default_window_height() -> f32 {
+    780.0
+}
+
+impl Default for SavedUiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: default_theme_kind(),
             audio_output_device: None,
-        })
-}
-
-fn save_ui_prefs(path: &Path, prefs: &SavedUiPrefs) {
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(path, json);
+            volume: default_volume(),
+            shuffle: false,
+            repeat_mode: default_repeat_slug(),
+            autoplay_enabled: default_autoplay(),
+            viz_mode_index: 0,
+            viz_extra_quality: false,
+            viz_sync_delay_ms: default_viz_sync_delay_ms(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            window_maximized: false,
+        }
     }
 }
 
-pub fn load_saved_theme(path: &Path) -> ThemeKind {
-    load_ui_prefs(path).theme
+impl SavedUiPrefs {
+    pub fn repeat_mode_enum(&self) -> RepeatMode {
+        match self.repeat_mode.as_str() {
+            "context" => RepeatMode::Context,
+            "track" => RepeatMode::Track,
+            _ => RepeatMode::Off,
+        }
+    }
+
+    pub fn repeat_slug(mode: RepeatMode) -> String {
+        match mode {
+            RepeatMode::Off => "off",
+            RepeatMode::Context => "context",
+            RepeatMode::Track => "track",
+        }
+        .to_string()
+    }
+}
+
+pub fn load_ui_prefs(path: &Path) -> SavedUiPrefs {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<SavedUiPrefs>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ui_prefs(path: &Path, prefs: &SavedUiPrefs) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 pub fn save_theme_pref(path: &Path, theme: ThemeKind) {
@@ -285,4 +362,21 @@ pub fn save_audio_output_pref(path: &Path, device: Option<String>) {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     save_ui_prefs(path, &prefs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_ui_prefs_backwards_compatible_with_legacy_json() {
+        let legacy = r#"{"theme":"RedBullSuzuka","audio_output_device":"Headphones"}"#;
+        let parsed: SavedUiPrefs = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.theme, ThemeKind::RedBullSuzuka);
+        assert_eq!(parsed.audio_output_device.as_deref(), Some("Headphones"));
+        assert!((parsed.volume - 0.78).abs() < 0.001);
+        assert_eq!(parsed.repeat_mode_enum(), RepeatMode::Off);
+        assert!(parsed.autoplay_enabled);
+        assert_eq!(parsed.viz_sync_delay_ms, 480);
+    }
 }

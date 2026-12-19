@@ -44,7 +44,8 @@ jobs:
             libxcb-xfixes0-dev \
             libfontconfig1-dev \
             libfreetype6-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            libdbus-1-dev
 
       - name: Run unit tests
         run: cargo test

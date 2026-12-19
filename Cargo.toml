@@ -1,6 +1,6 @@
 [package]
 name = "spotiflow"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight native Spotify desktop client built with Rust and GPUI"
 
@@ -33,12 +33,19 @@ open = "5"
 # Local SQLite cache (bundled: no external sqlite3.dll needed)
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+# OS global media keys & Windows SMTC / Linux MPRIS
+souvlaki = "0.8"
+raw-window-handle = "0.6"
+
 # Config, logging & error handling
 anyhow = "1"
 directories = "6"
 dotenvy = "0.15"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [profile.dev]
 opt-level = 1

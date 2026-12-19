@@ -26,7 +26,10 @@ pub struct SearchOutput {
 impl SpotifyWebApi {
     pub fn new(access_token: String) -> Self {
         let http = Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Spotiflow/0.1")
+            .user_agent(concat!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Spotiflow/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .build()
             .expect("Failed to build HTTP client");
         Self { http, access_token }
@@ -146,7 +149,7 @@ impl SpotifyWebApi {
         let (status, body) = self.get_raw(&path).await?;
         if status == StatusCode::FORBIDDEN {
             return Err(anyhow!(
-                "Для Top Tracks натисніть «Re-authorize Spotify» у Settings (⚙), щоб додати дозвіл user-top-read."
+                "Top Tracks requires user-top-read permission — click \"Re-authorize Spotify\" in Settings (⚙)."
             ));
         }
         if !status.is_success() {
@@ -168,7 +171,7 @@ impl SpotifyWebApi {
         let resp = req.bearer_auth(&self.access_token).send().await?;
         if resp.status() == StatusCode::FORBIDDEN {
             return Err(anyhow!(
-                "Натисніть «Re-authorize Spotify» у Settings (⚙), щоб додати дозвіл user-library-modify."
+                "Saving tracks requires user-library-modify permission — click \"Re-authorize Spotify\" in Settings (⚙)."
             ));
         }
         if !resp.status().is_success() {
@@ -177,6 +180,50 @@ impl SpotifyWebApi {
             return Err(anyhow!("Library update failed ({status}): {text}"));
         }
         Ok(())
+    }
+
+    /// Fetch album tracks via Web API (`GET /v1/albums/{id}/tracks`).
+    pub async fn album_tracks(
+        &self,
+        album_id: &str,
+        album_name: &str,
+        cover_url: Option<String>,
+    ) -> Result<Vec<Track>> {
+        #[derive(Deserialize)]
+        struct SimpleAlbumTrack {
+            id: Option<String>,
+            uri: Option<String>,
+            name: String,
+            artists: Option<Vec<ApiArtist>>,
+            duration_ms: Option<u32>,
+        }
+        let path = format!("/albums/{album_id}/tracks?limit=50");
+        let page: Paging<SimpleAlbumTrack> = self.get_json(&path).await?;
+        let mut out = Vec::with_capacity(page.items.len());
+        for t in page.items {
+            let id = match t.id {
+                Some(id) if !id.is_empty() => id,
+                _ => continue,
+            };
+            let uri = t.uri.unwrap_or_else(|| format!("spotify:track:{id}"));
+            let artists = t
+                .artists
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(Track {
+                id,
+                uri,
+                name: t.name,
+                artists,
+                album: album_name.to_string(),
+                duration_ms: t.duration_ms.unwrap_or(0),
+                cover_url: cover_url.clone(),
+            });
+        }
+        Ok(out)
     }
 
     /// Fetch similar tracks by the primary artist (SpotitUI `:similar` / `R` radio helper).
@@ -299,12 +346,12 @@ impl SpotifyWebApi {
                     out.push(Track {
                         id: p.id.clone(),
                         uri: format!("spotify:playlist:{}", p.id),
-                        name: format!("▶ Плейліст: {}", p.name),
+                        name: format!("▶ Playlist: {}", p.name),
                         artists: owner,
                         album: if total > 0 {
-                            format!("{total} треків")
+                            format!("{total} tracks")
                         } else {
-                            "Плейліст".to_string()
+                            "Playlist".to_string()
                         },
                         duration_ms: 0,
                         cover_url: p

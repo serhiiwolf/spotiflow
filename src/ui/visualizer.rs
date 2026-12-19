@@ -1766,22 +1766,13 @@ impl SpotiflowApp {
             theme,
         };
 
-        let mut bpm_label = if viz.estimated_bpm > 0 {
-            format!("PCM LIVE · 320k · {} BPM", viz.estimated_bpm)
+        let bpm_label = if viz.estimated_bpm > 0 {
+            format!("320k · {} BPM", viz.estimated_bpm)
         } else if pb.is_playing {
-            "PCM LIVE · 320k".to_string()
+            "320k · Live".to_string()
         } else {
-            "PCM READY · PAUSED".to_string()
+            "Paused".to_string()
         };
-        if let Some(formula) = viz.active_formula_label() {
-            bpm_label.push_str(" · ");
-            bpm_label.push_str(formula);
-        }
-        if viz.quality == VizQuality::Extra
-            && matches!(viz.mode, VizMode::Plasma | VizMode::Fluid | VizMode::Reaction)
-        {
-            bpm_label.push_str(" · EXTRA");
-        }
 
         let (title, subtitle, current_uri, mini_cover) = match &pb.current_track {
             Some(t) => {
@@ -1967,11 +1958,22 @@ impl SpotiflowApp {
                             .gap(px(12.0))
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(14.0))
-                                    .text_color(theme.text_primary)
-                                    .child("♬ spotiflow"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        svg()
+                                            .path("icons/logo_mark.svg")
+                                            .size(px(16.0))
+                                            .text_color(theme.accent_primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text_primary)
+                                            .child("spotiflow"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2579,12 +2581,20 @@ impl SpotiflowApp {
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(11.0))
                                                     .text_color(theme.chrome_secondary)
-                                                    .child(format!(
-                                                        ":viz · {} ({}/{})",
-                                                        viz.mode.label(),
-                                                        viz.mode.index() + 1,
-                                                        VizMode::ALL.len()
-                                                    )),
+                                                    .child(match viz.active_formula_label() {
+                                                        Some(formula) => format!(
+                                                            ":viz · {} ({}/{}) · {formula}",
+                                                            viz.mode.label(),
+                                                            viz.mode.index() + 1,
+                                                            VizMode::ALL.len()
+                                                        ),
+                                                        None => format!(
+                                                            ":viz · {} ({}/{})",
+                                                            viz.mode.label(),
+                                                            viz.mode.index() + 1,
+                                                            VizMode::ALL.len()
+                                                        ),
+                                                    }),
                                             ),
                                     )
                                     .child(

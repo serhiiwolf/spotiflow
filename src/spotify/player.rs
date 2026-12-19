@@ -112,7 +112,7 @@ impl NativePlayer {
             None => {
                 let _ = event_tx
                     .send(CoreEvent::StatusMessage(
-                        "Відкрито браузер для авторизації аудіо-плеєра Spotify (PKCE)..."
+                        "Opened browser for Spotify audio player authorization (PKCE)..."
                             .to_string(),
                     ))
                     .await;
@@ -542,6 +542,34 @@ impl NativePlayer {
                 .and_then(|cur| find_queue_index(&tracks, None, cur));
             snap.queue = tracks;
             snap.queue_index = pos.or(Some(0));
+        }
+        snap.clone()
+    }
+
+    pub async fn remove_from_queue_state(
+        &self,
+        queue_offset: usize,
+    ) -> (Option<Track>, PlaybackSnapshot) {
+        let mut snap = self.state.lock().await;
+        let base = snap.queue_index.unwrap_or(0);
+        // Never remove the currently playing track (offset 0)
+        if queue_offset > 0 {
+            let abs_idx = base.saturating_add(queue_offset);
+            if abs_idx < snap.queue.len() {
+                let removed = snap.queue.remove(abs_idx);
+                return (Some(removed), snap.clone());
+            }
+        }
+        (None, snap.clone())
+    }
+
+    pub async fn clear_upcoming_queue_state(&self) -> PlaybackSnapshot {
+        let mut snap = self.state.lock().await;
+        if let Some(cur_idx) = snap.queue_index {
+            let keep = (cur_idx + 1).min(snap.queue.len());
+            snap.queue.truncate(keep);
+        } else if !snap.queue.is_empty() {
+            snap.queue.truncate(1);
         }
         snap.clone()
     }
@@ -1148,6 +1176,52 @@ pub async fn fetch_playlist_via_librespot(
     }
 
     Ok(all_tracks)
+}
+
+/// Fetch an album's tracklist directly via `librespot` metadata (works even without Web API).
+pub async fn fetch_album_tracks_via_librespot(
+    session: &Session,
+    album_id: &str,
+    fallback_album_name: &str,
+    fallback_cover: Option<String>,
+) -> Result<Vec<Track>> {
+    let sp_id = SpotifyId::from_base62(album_id)
+        .map_err(|_| anyhow!("Invalid album id '{album_id}'"))?;
+    let album_uri = SpotifyUri::Album { id: sp_id };
+    let al = LibrespotAlbum::get(session, &album_uri)
+        .await
+        .map_err(|e| anyhow!("Failed to fetch album metadata: {e}"))?;
+
+    let album_name = if al.name.is_empty() {
+        fallback_album_name.to_string()
+    } else {
+        al.name.clone()
+    };
+    let album_cover = image_url_from_librespot(&al.cover_group)
+        .or_else(|| image_url_from_librespot(&al.covers))
+        .or(fallback_cover);
+
+    let track_uris: Vec<SpotifyUri> = al.tracks().cloned().take(80).collect();
+    let mut set = JoinSet::new();
+    for (idx, uri) in track_uris.into_iter().enumerate() {
+        let s = session.clone();
+        set.spawn(async move { (idx, resolve_single_uri(&s, &uri).await) });
+    }
+
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, Some(mut track))) = res {
+            if track.album.is_empty() {
+                track.album = album_name.clone();
+            }
+            if track.cover_url.is_none() {
+                track.cover_url = album_cover.clone();
+            }
+            indexed.push((idx, track));
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, t)| t).collect())
 }
 
 async fn resolve_single_uri(session: &Session, uri: &SpotifyUri) -> Option<Track> {

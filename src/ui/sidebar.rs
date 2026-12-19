@@ -20,13 +20,13 @@ impl SpotiflowApp {
                        cx: &mut Context<Self>| {
             let base = div()
                 .id(id)
-                .h(px(36.0))
+                .h(px(32.0))
                 .w_full()
-                .px(px(10.0))
-                .rounded(px(6.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .cursor_pointer();
 
             let styled = if active {
@@ -80,14 +80,13 @@ impl SpotiflowApp {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(260.0))
+                    .w(px(248.0))
                     .h_full()
                     .bg(theme.surface_panel)
-                    .px(px(14.0))
-                    .pt(px(16.0))
-                    .pb(px(14.0))
-                    .gap(px(16.0))
-                    // LIBRARY section (1..3)
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .gap(px(20.0))
+                    // Library section (1..3)
                     .child(
                         div()
                             .flex()
@@ -96,12 +95,13 @@ impl SpotiflowApp {
                             .w_full()
                             .child(
                                 div()
-                                    .pb(px(2.0))
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.0))
+                                    .px(px(12.0))
+                                    .pb(px(4.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_muted)
-                                    .child("LIBRARY"),
+                                    .child("Library"),
                             )
                             .child(nav_row(
                                 "nav-1-home",
@@ -142,22 +142,22 @@ impl SpotiflowApp {
                                     d.child(
                                         div()
                                             .id("nav-active-artist")
-                                            .h(px(36.0))
+                                            .h(px(32.0))
                                             .w_full()
-                                            .px(px(10.0))
-                                            .rounded(px(6.0))
+                                            .px(px(12.0))
+                                            .rounded(px(8.0))
                                             .bg(theme.surface_selected)
                                             .border_1()
-                                            .border_color(theme.accent_command)
+                                            .border_color(theme.accent_primary)
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
                                             .child(
                                                 div()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
                                                     .rounded_full()
-                                                    .bg(theme.accent_command)
+                                                    .bg(theme.accent_primary)
                                                     .flex_shrink_0(),
                                             )
                                             .child(
@@ -175,10 +175,9 @@ impl SpotiflowApp {
                                             .child(
                                                 div()
                                                     .font_family(MONO_FONT)
-                                                    .text_size(px(9.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme.accent_command)
-                                                    .child("ARTIST"),
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.accent_primary)
+                                                    .child("Artist"),
                                             ),
                                     )
                                 },
@@ -201,13 +200,14 @@ impl SpotiflowApp {
                                     .items_center()
                                     .justify_between()
                                     .w_full()
-                                    .child(
+                                    .px(px(12.0))
+                                .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .line_height(px(14.0))
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.text_muted)
-                                            .child("PLAYLISTS"),
+                                            .child("Playlists"),
                                     )
                                     .child(
                                         div()
@@ -224,7 +224,7 @@ impl SpotiflowApp {
                                             }))
                                             .child(
                                                 svg()
-                                                    .path("icons/plus.svg")
+                                                    .path("icons/refresh.svg")
                                                     .size(px(14.0))
                                                     .text_color(theme.text_muted),
                                             ),

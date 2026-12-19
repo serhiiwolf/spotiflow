@@ -16,7 +16,7 @@ impl SpotiflowApp {
         let pb = &self.playback;
         let edge_inset = if is_maximized { px(0.0) } else { px(6.0) };
 
-        let (title, subtitle, current_uri, mini_cover) = match &pb.current_track {
+        let (title, subtitle, current_uri, current_artist, mini_cover) = match &pb.current_track {
             Some(t) => {
                 let sub = if t.album.is_empty() {
                     t.artists.clone()
@@ -31,12 +31,14 @@ impl SpotiflowApp {
                     SharedString::from(t.name.clone()),
                     SharedString::from(sub),
                     Some(t.uri.clone()),
+                    Some(t.artists.clone()),
                     cov,
                 )
             }
             None => (
                 SharedString::from("Nothing playing"),
                 SharedString::from("Select a track or press Space"),
+                None,
                 None,
                 None,
             ),
@@ -191,9 +193,24 @@ impl SpotiflowApp {
                                     )
                                     .child(
                                         div()
+                                            .id("player-artist-link")
+                                            .occlude()
                                             .text_size(px(12.0))
                                             .line_height(px(16.0))
                                             .text_color(theme.text_secondary)
+                                            .when_some(current_artist, |d, artist| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.text_color(theme.accent_primary))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.focus_handle.focus(window);
+                                                            this.open_artist_by_name(
+                                                                artist.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
                                             .whitespace_nowrap()
                                             .overflow_hidden()
                                             .child(subtitle),
@@ -320,12 +337,15 @@ impl SpotiflowApp {
                                                     .text_color(theme.text_primary),
                                             ),
                                     )
-                                    // Repeat
+                                    // Repeat (Off -> Context -> Track "1")
                                     .child(
                                         div()
                                             .id("bar-repeat")
                                             .occlude()
+                                            .relative()
                                             .p(px(4.0))
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.focus_handle.focus(window);
@@ -345,7 +365,24 @@ impl SpotiflowApp {
                                                             theme.text_secondary
                                                         },
                                                     ),
-                                            ),
+                                            )
+                                            .when(pb.repeat_mode == RepeatMode::Track, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(0.0))
+                                                        .right(px(0.0))
+                                                        .px(px(2.5))
+                                                        .rounded(px(3.0))
+                                                        .bg(theme.accent_primary)
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(8.0))
+                                                        .line_height(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme.text_on_accent)
+                                                        .child("1"),
+                                                )
+                                            }),
                                     )
                                     // Smart Queue Autoplay toggle (a)
                                     .child(

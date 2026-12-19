@@ -2,6 +2,9 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use std::path::PathBuf;
 
+pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:8889/callback";
+pub const DEFAULT_DEVICE_NAME: &str = "Spotiflow";
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub client_id: Option<String>,
@@ -13,8 +16,17 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn load() -> Result<Self> {
-        // Load .env from current working directory or exe parent if present
+        // Load .env from current working directory and/or beside the executable
+        // (`dotenvy` preserves already-set env vars, so CWD/process env takes precedence).
         let _ = dotenvy::dotenv();
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let exe_env = exe_dir.join(".env");
+                if exe_env.is_file() {
+                    let _ = dotenvy::from_path(&exe_env);
+                }
+            }
+        }
 
         let proj_dirs = ProjectDirs::from("dev", "spotiflow", "Spotiflow")
             .context("Failed to determine OS application directories")?;
@@ -37,10 +49,16 @@ impl AppConfig {
 
         let redirect_uri = std::env::var("SPOTIFY_REDIRECT_URI")
             .or_else(|_| std::env::var("SPOTIPY_REDIRECT_URI"))
-            .unwrap_or_else(|_| "http://127.0.0.1:8888/callback".to_string());
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_REDIRECT_URI.to_string());
 
         let device_name = std::env::var("SPOTIFLOW_DEVICE_NAME")
-            .unwrap_or_else(|_| "cmdplayer".to_string());
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_string());
 
         Ok(Self {
             client_id,
@@ -69,5 +87,20 @@ impl AppConfig {
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("spotiflow_cache.db")
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.data_dir.join("spotiflow.log")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_constants_match_env_example() {
+        assert_eq!(DEFAULT_REDIRECT_URI, "http://127.0.0.1:8889/callback");
+        assert_eq!(DEFAULT_DEVICE_NAME, "Spotiflow");
     }
 }

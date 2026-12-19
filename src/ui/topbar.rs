@@ -1,7 +1,7 @@
 use crate::models::{ConnectionState, NavSection};
 use crate::ui::app::{InputMode, OverlayKind, SpotiflowApp};
 use crate::ui::components::{chrome_kbd_badge, MONO_FONT};
-use gpui::{div, prelude::*, px, rgb, svg, Context, FontWeight, SharedString, WindowControlArea};
+use gpui::{div, prelude::*, px, svg, Context, FontWeight, SharedString, WindowControlArea};
 
 impl SpotiflowApp {
     /// Figma `TopBar` (`6:3`, 48px height):
@@ -32,7 +32,7 @@ impl SpotiflowApp {
         } else if !self.search_query.is_empty() && self.active_section == NavSection::Search {
             self.search_query.clone()
         } else {
-            "Search tracks, playlists, or type : for commands...".to_string()
+            "Search or :command".to_string()
         };
 
         let top_bar_is_placeholder = !search_active
@@ -64,115 +64,50 @@ impl SpotiflowApp {
                             .right(edge_inset)
                             .bottom(px(0.0)),
                     )
-                    // Left: Custom Window Controls (Close / Minimize / Maximize-Restore) + Brand Logo
+                    // Left: Brand Logo (`Flow Bars` SVG + `spotiflow ▾`)
                     .child(
                         div()
+                            .id("topbar-brand-menu")
+                            .occlude()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .h(px(32.0))
+                            .rounded(px(8.0))
+                            .bg(theme.chrome_surface)
+                            .border_1()
+                            .border_color(if self.overlay == OverlayKind::BrandMenu {
+                                theme.accent_primary
+                            } else {
+                                theme.chrome_border
+                            })
                             .flex()
                             .items_center()
-                            .gap(px(11.0))
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(theme.accent_primary))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_handle.focus(window);
+                                this.toggle_brand_menu(cx);
+                            }))
                             .child(
-                                div()
-                                    .ml(px(-3.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(1.0))
-                                    // Red = Close window (native Win32 HTCLOSE -> WM_CLOSE)
-                                    .child(
-                                        div()
-                                            .id("win-btn-close")
-                                            .window_control_area(WindowControlArea::Close)
-                                            .occlude()
-                                            .size(px(18.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.8))
-                                            .child(
-                                                div().size(px(12.0)).rounded_full().bg(rgb(0xEA6962)),
-                                            ),
-                                    )
-                                    // Yellow = Minimize window (native Win32 HTMINBUTTON -> SW_MINIMIZE)
-                                    .child(
-                                        div()
-                                            .id("win-btn-min")
-                                            .window_control_area(WindowControlArea::Min)
-                                            .occlude()
-                                            .size(px(18.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.8))
-                                            .child(
-                                                div().size(px(12.0)).rounded_full().bg(rgb(0xD8A657)),
-                                            ),
-                                    )
-                                    // Green = Maximize / Restore toggle (native Win32 HTMAXBUTTON:
-                                    // toggles SW_MAXIMIZE <-> SW_NORMAL + Win11 Snap Layouts on hover)
-                                    .child(
-                                        div()
-                                            .id("win-btn-max")
-                                            .window_control_area(WindowControlArea::Max)
-                                            .occlude()
-                                            .size(px(18.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.8))
-                                            .child(
-                                                div().size(px(12.0)).rounded_full().bg(rgb(0xA9B665)),
-                                            ),
-                                    ),
+                                svg()
+                                    .path("icons/logo_mark.svg")
+                                    .size(px(16.0))
+                                    .text_color(theme.accent_primary),
                             )
                             .child(
                                 div()
-                                    .id("topbar-brand-menu")
-                                    .occlude()
-                                    .pl(px(8.0))
-                                    .pr(px(7.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.chrome_surface)
-                                    .border_1()
-                                    .border_color(if self.overlay == OverlayKind::BrandMenu {
-                                        theme.accent_primary
-                                    } else {
-                                        theme.chrome_border
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(theme.accent_primary))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_handle.focus(window);
-                                        this.toggle_brand_menu(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.0))
-                                            .line_height(px(20.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_primary)
-                                            .child("♬"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_size(px(13.0))
-                                            .line_height(px(18.0))
-                                            .text_color(theme.chrome_text)
-                                            .child("spotiflow"),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron_down.svg")
-                                            .size(px(10.0))
-                                            .text_color(theme.chrome_subtle),
-                                    ),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.0))
+                                    .line_height(px(18.0))
+                                    .text_color(theme.chrome_text)
+                                    .child("spotiflow"),
+                            )
+                            .child(
+                                svg()
+                                    .path("icons/chevron_down.svg")
+                                    .size(px(10.0))
+                                    .text_color(theme.chrome_subtle),
                             ),
                     )
                     // Left flexible spacer (empty space drags via `topbar-drag-region`)
@@ -187,18 +122,18 @@ impl SpotiflowApp {
                             .flex_shrink()
                             .h(px(32.0))
                             .pl(px(12.0))
-                            .pr(px(10.0))
-                            .rounded(px(6.0))
+                            .pr(px(8.0))
+                            .rounded(px(8.0))
                             .bg(theme.chrome_surface)
                             .border_1()
                             .border_color(if search_active {
-                                theme.accent_info
+                                theme.accent_primary
                             } else {
                                 theme.chrome_border
                             })
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .cursor_text()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus_handle.focus(window);
@@ -263,20 +198,19 @@ impl SpotiflowApp {
                     )
                     // Right flexible spacer (empty space drags via `topbar-drag-region`)
                     .child(div().flex_1().min_w(px(8.0)))
-                    // Right: DevicePill + ThemeBurgerButton + SettingsButton
+                    // Right: DevicePill + ThemeBurgerButton + SettingsButton + Native Windows Caption Controls
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .id("topbar-device-pill")
                                     .occlude()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .h(px(28.0))
-                                    .rounded(px(6.0))
+                                    .px(px(12.0))
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
                                     .bg(theme.chrome_surface)
                                     .border_1()
                                     .border_color(if self.overlay == OverlayKind::DevicesMenu {
@@ -286,7 +220,7 @@ impl SpotiflowApp {
                                     })
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
                                     .cursor_pointer()
                                     .hover(|s| s.border_color(theme.accent_connected))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -312,9 +246,9 @@ impl SpotiflowApp {
                                 div()
                                     .id("topbar-theme-burger")
                                     .occlude()
-                                    .size(px(30.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.chrome_elevated)
+                                    .size(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.chrome_surface)
                                     .border_1()
                                     .border_color(if self.overlay == OverlayKind::ThemeMenu {
                                         theme.accent_primary
@@ -334,16 +268,16 @@ impl SpotiflowApp {
                                         svg()
                                             .path("icons/burger.svg")
                                             .size(px(15.0))
-                                            .text_color(theme.chrome_text),
+                                            .text_color(theme.chrome_secondary),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("topbar-settings-btn")
                                     .occlude()
-                                    .size(px(30.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.chrome_elevated)
+                                    .size(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.chrome_surface)
                                     .border_1()
                                     .border_color(if self.active_section == NavSection::Settings {
                                         theme.accent_primary
@@ -363,7 +297,77 @@ impl SpotiflowApp {
                                         svg()
                                             .path("icons/gear.svg")
                                             .size(px(15.0))
-                                            .text_color(theme.chrome_text),
+                                            .text_color(theme.chrome_secondary),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(theme.chrome_border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    // Minimize (native Win32 HTMINBUTTON)
+                                    .child(
+                                        div()
+                                            .id("win-btn-min")
+                                            .window_control_area(WindowControlArea::Min)
+                                            .occlude()
+                                            .size(px(32.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.chrome_subtle)
+                                            .hover(|s| {
+                                                s.bg(theme.chrome_elevated)
+                                                    .text_color(theme.chrome_text)
+                                            })
+                                            .child("─"),
+                                    )
+                                    // Maximize / Restore (native Win32 HTMAXBUTTON + Snap Layouts)
+                                    .child(
+                                        div()
+                                            .id("win-btn-max")
+                                            .window_control_area(WindowControlArea::Max)
+                                            .occlude()
+                                            .size(px(32.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.chrome_subtle)
+                                            .hover(|s| {
+                                                s.bg(theme.chrome_elevated)
+                                                    .text_color(theme.chrome_text)
+                                            })
+                                            .child("□"),
+                                    )
+                                    // Close (native Win32 HTCLOSE)
+                                    .child(
+                                        div()
+                                            .id("win-btn-close")
+                                            .window_control_area(WindowControlArea::Close)
+                                            .occlude()
+                                            .size(px(32.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(13.0))
+                                            .text_color(theme.chrome_subtle)
+                                            .hover(|s| {
+                                                s.bg(theme.accent_liked)
+                                                    .text_color(theme.text_on_accent)
+                                            })
+                                            .child("×"),
                                     ),
                             ),
                     ),

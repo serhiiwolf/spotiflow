@@ -5,6 +5,7 @@ mod audio_viz;
 mod bridge;
 mod cache;
 mod config;
+mod media_controls;
 mod models;
 mod recommendations;
 mod spotify;
@@ -19,14 +20,86 @@ use crate::ui::assets::SpotiflowAssets;
 use gpui::{
     px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
 };
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tracing_subscriber::EnvFilter;
 
-fn main() {
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn open_log_file(path: &Path) -> Option<Arc<Mutex<File>>> {
+    let truncate = std::fs::metadata(path)
+        .map(|m| m.len() > MAX_LOG_FILE_BYTES)
+        .unwrap_or(false);
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    opts.open(path).ok().map(|f| Arc::new(Mutex::new(f)))
+}
+
+fn init_logging(log_path: &Path) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("spotiflow=info,librespot=warn"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    let log_file = open_log_file(log_path);
+
+    if let Some(panic_file) = log_file.clone() {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Ok(mut f) = panic_file.lock() {
+                let _ = writeln!(f, "[PANIC] {info}");
+                let _ = f.flush();
+            }
+            prev_hook(info);
+        }));
+    }
+
+    // In Windows release builds (`windows_subsystem = "windows"`), stderr has no console,
+    // so route tracing logs into `%LOCALAPPDATA%\spotiflow\Spotiflow\spotiflow.log`.
+    #[cfg(all(windows, not(debug_assertions)))]
+    if let Some(file) = log_file {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(move || SharedFileWriter(file.clone()))
+            .init();
+        return;
+    }
+
+    let _ = log_file;
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+struct SharedFileWriter(Arc<Mutex<File>>);
+
+#[cfg(all(windows, not(debug_assertions)))]
+impl Write for SharedFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut f) = self.0.lock() {
+            f.write(buf)
+        } else {
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut f) = self.0.lock() {
+            f.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn main() {
     let config = AppConfig::load().expect("Failed to initialize Spotiflow configuration");
+    init_logging(&config.log_path());
     let device_name = config.device_name.clone();
     let ui_prefs_path = config.ui_prefs_path();
     let bridge = CoreBridge::spawn(config);
@@ -43,9 +116,17 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1260.0), px(780.0)), cx);
+            let saved_prefs = crate::ui::theme::load_ui_prefs(&ui_prefs_path);
+            let win_w = saved_prefs.window_width.clamp(780.0, 3840.0);
+            let win_h = saved_prefs.window_height.clamp(500.0, 2160.0);
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+            let window_bounds = if saved_prefs.window_maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(780.0), px(500.0))),
                 is_resizable: true,
                 is_movable: true,

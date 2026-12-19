@@ -4,7 +4,10 @@ use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
 use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
-const COMMAND_HINTS: [(&str, &str, &str); 21] = [
+pub const COMMAND_HINTS: [(&str, &str, &str); 24] = [
+    (":queue-add", "Add selected track to playback queue (Q)", "queue-add"),
+    (":queue-clear", "Clear upcoming tracks from playback queue", "queue-clear"),
+    (":logout", "Sign out and clear saved Spotify tokens", "logout"),
     (":man", "Open full Keybindings & Command Manual (?)", "man"),
     (":discover", "Open Local Discover Weekly mix", "discover"),
     (":mood <focus|energy|chill|night|match>", "Play BPM & energy matched Mood mix", "mood "),
@@ -27,6 +30,20 @@ const COMMAND_HINTS: [(&str, &str, &str); 21] = [
     (":player start|stop|toggle", "Control built-in librespot engine (Ctrl+P)", "player "),
     (":auth | :sync | :fs", "Re-auth Spotify, sync playlists, fullscreen", "auth"),
 ];
+
+pub fn filtered_command_hints(input: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    let query = input.trim().to_lowercase();
+    COMMAND_HINTS
+        .iter()
+        .copied()
+        .filter(|(syntax, desc, _)| {
+            query.is_empty()
+                || syntax.to_lowercase().contains(&query)
+                || desc.to_lowercase().contains(&query)
+        })
+        .take(12)
+        .collect()
+}
 
 impl SpotiflowApp {
     pub fn render_overlay(
@@ -390,28 +407,30 @@ impl SpotiflowApp {
         let theme = self.theme();
         let display_cmd = format!("{}|", self.command_input);
 
-        let query = self.command_input.trim().to_lowercase();
-        let filtered_hints: Vec<_> = COMMAND_HINTS
-            .iter()
-            .filter(|(syntax, desc, _)| {
-                query.is_empty()
-                    || syntax.to_lowercase().contains(&query)
-                    || desc.to_lowercase().contains(&query)
-            })
-            .take(12)
-            .collect();
+        let filtered_hints = filtered_command_hints(&self.command_input);
+        let active_ix = if filtered_hints.is_empty() {
+            0
+        } else {
+            self.overlay_cursor.min(filtered_hints.len() - 1)
+        };
 
         let hint_rows = filtered_hints.into_iter().enumerate().map(|(ix, (syntax, desc, fill))| {
-            let is_first = ix == 0;
-            let fill_str = (*fill).to_string();
+            let is_selected = ix == active_ix;
+            let fill_str = fill.to_string();
             div()
                 .id(("cmd-hint", ix))
                 .w_full()
                 .px(px(10.0))
                 .py(px(7.0))
-                .rounded(px(4.0))
-                .bg(if is_first {
+                .rounded(px(6.0))
+                .bg(if is_selected {
                     theme.surface_selected
+                } else {
+                    theme.surface_panel
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme.accent_primary
                 } else {
                     theme.surface_panel
                 })
@@ -423,30 +442,31 @@ impl SpotiflowApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.command_input = fill_str.clone();
+                    this.overlay_cursor = 0;
                     cx.notify();
                 }))
                 .child(
                     div()
-                        .w(px(170.0))
+                        .w(px(176.0))
                         .font_family(MONO_FONT)
                         .text_size(px(12.0))
-                        .text_color(if is_first {
+                        .text_color(if is_selected {
                             theme.accent_primary
                         } else {
-                            theme.accent_secondary
+                            theme.text_primary
                         })
-                        .child(*syntax),
+                        .child(syntax),
                 )
                 .child(
                     div()
                         .flex_1()
                         .text_size(px(12.0))
-                        .text_color(if is_first {
+                        .text_color(if is_selected {
                             theme.text_bright
                         } else {
                             theme.text_muted
                         })
-                        .child(*desc),
+                        .child(desc),
                 )
         });
 
@@ -513,7 +533,19 @@ impl SpotiflowApp {
                             )
                             .child(kbd_badge("Enter", &theme)),
                     )
-                    .children(hint_rows),
+                    .children(hint_rows)
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(theme.surface_chrome)
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("↑/↓ Select  ·  Tab Autocomplete  ·  Enter Run  ·  Esc Close"),
+                    ),
             )
     }
 

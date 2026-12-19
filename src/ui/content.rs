@@ -92,6 +92,24 @@ impl SpotiflowApp {
                     .into_any_element()
             }
             NavSection::Artist { .. } => self.render_artist_screen(cx).into_any_element(),
+            NavSection::Album {
+                name,
+                artist_name,
+                release_year,
+                cover_url,
+                ..
+            } => {
+                let title = name.clone();
+                let artist = artist_name.clone();
+                let year = release_year.clone();
+                let cover = cover_url
+                    .as_deref()
+                    .and_then(|u| self.cover_paths.get(u).cloned());
+                let badge = format!("ALBUM // {year}");
+                let desc = format!("← Backspace  ·  {artist} ↗");
+                self.render_collection_screen("ALBUM", &title, &desc, &badge, cover, cx)
+                    .into_any_element()
+            }
         };
 
         div()
@@ -157,13 +175,6 @@ impl SpotiflowApp {
                 }))
                 .child(label)
         };
-
-        let greeting_name = self
-            .web_api_user
-            .as_deref()
-            .and_then(|n| n.split_whitespace().next())
-            .unwrap_or("Listener");
-        let greeting = format!("Welcome back, {greeting_name}");
 
         let updated_hint = match self.home_updated_at {
             Some(ts) => {
@@ -668,10 +679,10 @@ impl SpotiflowApp {
                 body_sections.push(
                     self.render_mix_shelf(
                         "for-you",
-                        "MADE FOR YOU · LOCAL TASTE ENGINE",
-                        "Daily Mixes, Discover Weekly & Fresh Picks scored from your SQLite listening graph",
-                        ":discover · :taste · x Dislike",
-                        theme.accent_command,
+                        "Made for you",
+                        "Daily Mixes, Discover Weekly & Fresh Picks from your local listening graph",
+                        ":discover · :taste · x dislike",
+                        theme.text_bright,
                         &sections.for_you,
                         cursor_base,
                         1,
@@ -693,10 +704,10 @@ impl SpotiflowApp {
                 body_sections.push(
                     self.render_mix_shelf(
                         "moods",
-                        "MOODS & TEMPO · PASSIVE PCM PROFILER",
-                        "Matched by real-time BPM, energy & spectral balance — zero external API limits",
+                        "Moods & tempo",
+                        "Matched by live BPM, energy & spectral balance",
                         &mood_hint,
-                        theme.accent_info,
+                        theme.text_bright,
                         &sections.moods,
                         cursor_base,
                         3,
@@ -711,10 +722,10 @@ impl SpotiflowApp {
                 body_sections.push(
                     self.render_mix_shelf(
                         "top",
-                        "BASED ON YOUR TOP TRACKS",
-                        "Smart-rotated seeds via /inspiredby-mix/v2",
+                        "From your top tracks",
+                        "Smart-rotated seeds",
                         "h/j/k/l Move · Enter Open · Shift+Enter Play",
-                        theme.accent_primary,
+                        theme.text_bright,
                         &sections.top,
                         cursor_base,
                         0,
@@ -729,10 +740,10 @@ impl SpotiflowApp {
                 body_sections.push(
                     self.render_mix_shelf(
                         "artists",
-                        "TOP ARTISTS RADIO",
-                        "Generated from your most-played artists · press R for fresh seeds",
+                        "Top artist radio",
+                        "Generated from your most-played artists · press r for fresh seeds",
                         &updated_hint,
-                        theme.accent_connected,
+                        theme.text_bright,
                         &sections.artists,
                         cursor_base,
                         2,
@@ -747,10 +758,10 @@ impl SpotiflowApp {
                 body_sections.push(
                     self.render_mix_shelf(
                         "recent",
-                        "INSPIRED BY RECENTLY PLAYED",
+                        "Inspired by recently played",
                         "Fresh stations seeded from your latest listening session",
                         &updated_hint,
-                        theme.accent_secondary,
+                        theme.text_bright,
                         &sections.recent,
                         cursor_base,
                         4,
@@ -818,25 +829,11 @@ impl SpotiflowApp {
                     .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(10.0))
-                                    .text_color(theme.accent_command)
-                                    .child("HOME · PERSONALIZED RADIO · LIBRESPOT SPCLIENT"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(22.0))
-                                    .line_height(px(28.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.text_bright)
-                                    .child(greeting),
-                            ),
+                            .text_size(px(26.0))
+                            .line_height(px(32.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_bright)
+                            .child("Home"),
                     )
                     .child(
                         div()
@@ -1464,16 +1461,69 @@ impl SpotiflowApp {
                                     .overflow_hidden()
                                     .child(SharedString::from(title.to_string())),
                             )
-                            // Hero Description
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(18.0))
-                                    .text_color(theme.text_secondary)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .child(SharedString::from(description.to_string())),
-                            )
+                            // Hero Description (clickable artist link on Album Detail)
+                            .child({
+                                let album_artist = match &self.active_section {
+                                    NavSection::Album { artist_name, .. } => {
+                                        Some(artist_name.clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(artist_name) = album_artist {
+                                    let artist_for_click = artist_name.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("album-back-btn")
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .font_family(MONO_FONT)
+                                                .text_color(theme.text_muted)
+                                                .hover(|s| s.text_color(theme.text_bright))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.navigate_back(cx);
+                                                }))
+                                                .child("← Backspace"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_muted)
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("album-artist-link")
+                                                .cursor_pointer()
+                                                .text_size(px(13.0))
+                                                .line_height(px(18.0))
+                                                .text_color(theme.text_secondary)
+                                                .hover(|s| s.text_color(theme.accent_primary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_artist_by_name(
+                                                        artist_for_click.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(SharedString::from(format!(
+                                                    "{artist_name} ↗"
+                                                ))),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(18.0))
+                                        .text_color(theme.text_secondary)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(SharedString::from(description.to_string()))
+                                        .into_any_element()
+                                }
+                            })
                             // HeroActions: PlayButton + Shuffle [s] + Radio / Similar [R]
                             .child(
                                 div()
@@ -1481,7 +1531,17 @@ impl SpotiflowApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(
+                                    .child({
+                                        let current_in_view = self
+                                            .playback
+                                            .current_track
+                                            .as_ref()
+                                            .map(|ct| {
+                                                self.visible_tracks()
+                                                    .iter()
+                                                    .any(|t| t.matches_playback(ct))
+                                            })
+                                            .unwrap_or(false);
                                         div()
                                             .id("hero-play-btn")
                                             .cursor_pointer()
@@ -1503,8 +1563,11 @@ impl SpotiflowApp {
                                                     this.activate_visible_row(0, false, cx);
                                                 }
                                             }))
-                                            .child(play_circle_icon(self.playback.is_playing, &theme)),
-                                    )
+                                            .child(play_circle_icon(
+                                                current_in_view && self.playback.is_playing,
+                                                &theme,
+                                            ))
+                                    })
                                     .child(
                                         div()
                                             .id("hero-shuffle-btn")
@@ -1578,7 +1641,60 @@ impl SpotiflowApp {
                                                     .child("Radio / Similar"),
                                             )
                                             .child(kbd_badge("R", &theme)),
-                                    ),
+                                    )
+                                    .when(self.active_section == NavSection::Queue, |d| {
+                                        d.child(
+                                            div()
+                                                .id("hero-clear-queue-btn")
+                                                .px(px(12.0))
+                                                .py(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.surface_elevated)
+                                                .border_1()
+                                                .border_color(theme.border_default)
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.border_color(theme.accent_liked)
+                                                        .text_color(theme.accent_liked)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_queue(cx);
+                                                }))
+                                                .child("Clear queue"),
+                                        )
+                                    })
+                                    .when(self.active_section != NavSection::Queue, |d| {
+                                        d.child(
+                                            div()
+                                                .id("hero-queue-all-btn")
+                                                .pl(px(12.0))
+                                                .pr(px(10.0))
+                                                .py(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.surface_elevated)
+                                                .border_1()
+                                                .border_color(theme.border_default)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.border_color(theme.accent_primary))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.queue_all_visible(cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .line_height(px(18.0))
+                                                        .text_color(theme.text_primary)
+                                                        .child("Queue all"),
+                                                )
+                                                .child(kbd_badge("Q", &theme)),
+                                        )
+                                    }),
                             ),
                     ),
             )
@@ -1676,14 +1792,14 @@ impl SpotiflowApp {
         let header_eyebrow = if has_query {
             if !self.search_artists.is_empty() {
                 format!(
-                    "SEARCH RESULTS · {} ARTISTS · {match_count} TRACKS",
+                    "{} artists · {match_count} tracks",
                     self.search_artists.len()
                 )
             } else {
-                format!("SEARCH RESULTS · {match_count} MATCHES")
+                format!("{match_count} matches")
             }
         } else {
-            "SEARCH · TYPE IN TOP BAR (/) · PRESS ENTER TO SEARCH".to_string()
+            "Type in top bar (/) · press Enter to search".to_string()
         };
         let header_title = if has_query {
             format!("“{}”", self.search_query.trim())
@@ -1703,8 +1819,8 @@ impl SpotiflowApp {
             let initials = artist.initials();
             let followers_str = artist
                 .followers
-                .map(|f| format!("{} FOLLOWERS", format_followers(f)))
-                .unwrap_or_else(|| "ARTIST".to_string());
+                .map(|f| format!("{} followers", format_followers(f)))
+                .unwrap_or_else(|| "Artist".to_string());
             let cluster = GenreCluster::classify(&artist.genres);
             let genre_badge = if !cluster.label().is_empty() {
                 cluster.label().to_string()
@@ -1756,6 +1872,7 @@ impl SpotiflowApp {
                                 img(path)
                                     .w(px(avatar_size))
                                     .h(px(avatar_size))
+                                    .rounded_full()
                                     .object_fit(ObjectFit::Cover),
                             )
                         })
@@ -2026,16 +2143,15 @@ impl SpotiflowApp {
         let has_avatar = artist_avatar_path.is_some();
         let initials = artist.initials();
         let cluster = GenreCluster::classify(&artist.genres);
-        let genre_eyebrow = if !cluster.label().is_empty() {
-            cluster.label()
-        } else {
-            "ARTIST"
-        };
         let followers_chunk = artist
             .followers
-            .map(|f| format!(" · {} FOLLOWERS", format_followers(f)))
+            .map(|f| format!(" · {} followers", format_followers(f)))
             .unwrap_or_default();
-        let hero_eyebrow = format!("ARTIST · {genre_eyebrow}{followers_chunk}");
+        let hero_eyebrow = if !cluster.label().is_empty() {
+            format!("Artist · {}{followers_chunk}", cluster.display_name())
+        } else {
+            format!("Artist{followers_chunk}")
+        };
         let is_muted = self
             .muted_artists
             .iter()
@@ -2144,14 +2260,6 @@ impl SpotiflowApp {
                                     .child(back_label),
                             )
                             .child(kbd_badge("Backspace", &theme)),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(10.0))
-                            .text_color(theme.accent_info)
-                            .child("ARTIST PROFILE · LIBRESPOT METADATA"),
                     ),
             )
             // 2. Hero Card
@@ -2184,6 +2292,7 @@ impl SpotiflowApp {
                                     img(path)
                                         .w(px(108.0))
                                         .h(px(108.0))
+                                        .rounded_full()
                                         .object_fit(ObjectFit::Cover),
                                 )
                             })
@@ -2415,7 +2524,7 @@ impl SpotiflowApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_size(px(10.5))
                                     .text_color(theme.text_secondary)
-                                    .child("POPULAR · TOP TRACKS"),
+                                    .child("Popular tracks"),
                             )
                             .child(
                                 div()
@@ -2615,7 +2724,7 @@ impl SpotiflowApp {
                                         .font_weight(FontWeight::BOLD)
                                         .text_size(px(10.5))
                                         .text_color(theme.text_secondary)
-                                        .child(format!("DISCOGRAPHY ({})", filtered_albums.len())),
+                                        .child(format!("Discography ({})", filtered_albums.len())),
                                 )
                                 .child(
                                     div()
@@ -2656,8 +2765,8 @@ impl SpotiflowApp {
                                             .and_then(|u| self.cover_paths.get(u).cloned());
                                         let has_cover = cover.is_some();
                                         let swatch = theme.swatch_for_index(idx + 2);
-                                        let play_uri = al.uri.clone();
-                                        let title_for_toast = al.name.clone();
+                                        let album_for_open = al.clone();
+                                        let artist_for_album = profile.artist.name.clone();
 
                                         div()
                                             .id(SharedString::from(format!(
@@ -2679,13 +2788,11 @@ impl SpotiflowApp {
                                             .flex_col()
                                             .gap(px(8.0))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.status_banner = Some((
-                                                    format!("Playing release '{}'...", title_for_toast),
-                                                    false,
-                                                ));
-                                                this.bridge
-                                                    .send(UiCommand::PlayUri(play_uri.clone()));
-                                                cx.notify();
+                                                this.open_album(
+                                                    album_for_open.clone(),
+                                                    artist_for_album.clone(),
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 div()
@@ -3307,7 +3414,7 @@ impl SpotiflowApp {
                             .font_family(MONO_FONT)
                             .text_size(px(12.0))
                             .text_color(theme.text_muted)
-                            .child("v0.1.0 · .env + SQLite"),
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"), " · .env + SQLite")),
                     ),
             )
             // Appearance card (`10:413`)
@@ -3331,7 +3438,7 @@ impl SpotiflowApp {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.accent_secondary)
-                                    .child("APPEARANCE & COLOR SCHEME"),
+                                    .child("Appearance & color scheme"),
                             )
                             .child(
                                 div()
@@ -3365,17 +3472,26 @@ impl SpotiflowApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(12.0))
+                                    .w_full()
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_primary)
-                                            .child("SPOTIFY ACCOUNT & AUTHORIZATION"),
+                                            .text_color(theme.text_bright)
+                                            .child("Spotify account"),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_right()
                                             .font_family(MONO_FONT)
-                                            .text_size(px(12.0))
+                                            .text_size(px(11.0))
                                             .text_color(theme.accent_connected)
                                             .child(SharedString::from(user_status)),
                                     ),
@@ -3390,10 +3506,108 @@ impl SpotiflowApp {
                                         "Add SPOTIFY_CLIENT_ID to .env to enable Web API library & search."
                                     }),
                             )
+                            // Inline SPOTIFY_CLIENT_ID onboarding row
+                            .child({
+                                let editing_cid = self.input_mode == InputMode::ClientId;
+                                let cid_display = if editing_cid {
+                                    format!("{}|", self.client_id_input)
+                                } else if !self.client_id_input.is_empty() {
+                                    self.client_id_input.clone()
+                                } else if self.has_client_id {
+                                    "SPOTIFY_CLIENT_ID  ••••••••".to_string()
+                                } else {
+                                    "Paste SPOTIFY_CLIENT_ID...".to_string()
+                                };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("settings-client-id-input")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_chrome)
+                                            .border_1()
+                                            .border_color(if editing_cid {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.border_default
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(if editing_cid {
+                                                theme.text_bright
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .cursor_text()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window);
+                                                this.input_mode = InputMode::ClientId;
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(cid_display)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-save-client-id")
+                                            .px(px(12.0))
+                                            .py(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.text_bright)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_on_accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let id = this.client_id_input.trim().to_string();
+                                                if !id.is_empty() {
+                                                    this.bridge.send(UiCommand::SaveClientId(id));
+                                                } else {
+                                                    this.status_banner = Some((
+                                                        "Click the Client ID field and paste your Spotify Client ID first."
+                                                            .to_string(),
+                                                        false,
+                                                    ));
+                                                }
+                                                this.input_mode = InputMode::Normal;
+                                                cx.notify();
+                                            }))
+                                            .child("Save"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-open-config-folder")
+                                            .px(px(12.0))
+                                            .py(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_default)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme.accent_primary))
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.bridge.send(UiCommand::OpenConfigFolder);
+                                            }))
+                                            .child("Config folder"),
+                                    )
+                            })
                             .child(
                                 div()
                                     .flex()
-                                    .gap(px(10.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .id("settings-reauth-webapi")
@@ -3402,16 +3616,41 @@ impl SpotiflowApp {
                                             .rounded(px(6.0))
                                             .bg(theme.surface_elevated)
                                             .border_1()
-                                            .border_color(theme.accent_primary)
+                                            .border_color(theme.border_default)
                                             .font_family(MONO_FONT)
                                             .text_size(px(12.0))
-                                            .text_color(theme.accent_primary)
+                                            .text_color(theme.text_primary)
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(theme.surface_selected))
+                                            .hover(|s| {
+                                                s.bg(theme.surface_selected)
+                                                    .border_color(theme.accent_primary)
+                                            })
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 this.bridge.send(UiCommand::ConnectWebApi);
                                             }))
                                             .child("Re-authorize Spotify"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-logout-btn")
+                                            .px(px(14.0))
+                                            .py(px(8.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_panel)
+                                            .border_1()
+                                            .border_color(theme.border_default)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.border_color(theme.accent_liked)
+                                                    .text_color(theme.accent_liked)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.bridge.send(UiCommand::Logout);
+                                            }))
+                                            .child("Log out"),
                                     ),
                             ),
                     )
@@ -3432,17 +3671,26 @@ impl SpotiflowApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(12.0))
+                                    .w_full()
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_connected)
-                                            .child("PLAYER CONNECTION · LIBRESPOT"),
+                                            .text_color(theme.text_bright)
+                                            .child("Player engine · librespot"),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_right()
                                             .font_family(MONO_FONT)
-                                            .text_size(px(12.0))
+                                            .text_size(px(11.0))
                                             .text_color(theme.accent_connected)
                                             .child(SharedString::from(player_status)),
                                     ),
@@ -3649,7 +3897,7 @@ impl SpotiflowApp {
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.accent_info)
-                                            .child("AUDIO OUTPUT DEVICE · WASAPI"),
+                                            .child("Audio output · WASAPI"),
                                     )
                                     .child(
                                         div()
@@ -4175,15 +4423,27 @@ impl SpotiflowApp {
                                                             )
                                                         }),
                                                 )
-                                                .child(
+                                                .child({
+                                                    let artist_for_open = t.artists.clone();
                                                     div()
+                                                        .id(("row-artist-link", ix))
                                                         .text_size(px(12.0))
                                                         .line_height(px(16.0))
                                                         .text_color(theme.text_secondary)
+                                                        .hover(|s| s.text_color(theme.accent_primary))
                                                         .whitespace_nowrap()
                                                         .overflow_hidden()
-                                                        .child(artists),
-                                                ),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_artist_by_name(
+                                                                    artist_for_open.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(artists)
+                                                }),
                                         )
                                         // 4. Album (176px)
                                         .child(
@@ -4238,7 +4498,37 @@ impl SpotiflowApp {
                                                     )
                                                 }),
                                         )
-                                        // 5. Liked Heart (15×15) + Dislike (✕)
+                                        // 5. Add to Queue (+Q) + Liked Heart (15×15) + Dislike/Remove (✕)
+                                        .when(this.active_section != NavSection::Queue, |r| {
+                                            let track_for_queue = track_for_dislike.clone();
+                                            r.child(
+                                                div()
+                                                    .id(("queue-add-row", ix))
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.surface_panel)
+                                                    .border_1()
+                                                    .border_color(theme.border_default)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .hover(|s| {
+                                                        s.border_color(theme.accent_info)
+                                                            .text_color(theme.accent_info)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.queue_track(
+                                                                track_for_queue.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("+Q"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(("like-row", ix))
@@ -4265,7 +4555,10 @@ impl SpotiflowApp {
                                                         }),
                                                 ),
                                         )
-                                        .child(
+                                        .child({
+                                            let is_queue_view =
+                                                this.active_section == NavSection::Queue;
+                                            let hide_remove = is_queue_view && ix == 0;
                                             div()
                                                 .id(("dislike-row", ix))
                                                 .size(px(20.0))
@@ -4274,20 +4567,32 @@ impl SpotiflowApp {
                                                 .justify_center()
                                                 .rounded(px(4.0))
                                                 .text_size(px(11.0))
-                                                .text_color(theme.text_muted)
-                                                .hover(|s| {
-                                                    s.text_color(theme.accent_liked)
-                                                        .bg(theme.surface_panel)
+                                                .text_color(if hide_remove {
+                                                    theme.surface_canvas
+                                                } else {
+                                                    theme.text_muted
                                                 })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.dislike_track(
-                                                        track_for_dislike.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("✕"),
-                                        )
+                                                .when(!hide_remove, |d| {
+                                                    d.hover(|s| {
+                                                        s.text_color(theme.accent_liked)
+                                                            .bg(theme.surface_panel)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if is_queue_view {
+                                                                this.remove_from_queue(ix, cx);
+                                                            } else {
+                                                                this.dislike_track(
+                                                                    track_for_dislike.clone(),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                                })
+                                                .child(if hide_remove { "" } else { "✕" })
+                                        })
                                         // 6. Monospace Duration (48px)
                                         .child(
                                             div()

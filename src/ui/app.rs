@@ -1,15 +1,16 @@
 use crate::audio_viz::{VizMode, VizState};
 use crate::bridge::CoreBridge;
+use crate::media_controls::OsMediaControls;
 use crate::viz_sims::VizQuality;
 use crate::models::{
-    ArtistAlbumFilter, ArtistProfile, ArtistSummary, AudioOutputDevice, ConnectionState, CoreEvent,
-    GenreCluster, HomeMix, HomeMixFilter, HomeMixSource, MoodPreset, NavSection, PlaybackSnapshot,
-    Playlist, SpotifyDevice, TasteSummary, Track, UiCommand,
+    ArtistAlbum, ArtistAlbumFilter, ArtistProfile, ArtistSummary, AudioOutputDevice,
+    ConnectionState, CoreEvent, GenreCluster, HomeMix, HomeMixFilter, HomeMixSource, MoodPreset,
+    NavSection, PlaybackSnapshot, Playlist, SpotifyDevice, TasteSummary, Track, UiCommand,
 };
 use crate::ui::components::UI_FONT;
 use crate::ui::image_cache::BoundedLruImageCache;
 use crate::ui::theme::{
-    load_saved_audio_output, load_saved_theme, save_theme_pref, ThemeKind, ThemePalette,
+    load_ui_prefs, save_theme_pref, save_ui_prefs, SavedUiPrefs, ThemeKind, ThemePalette,
 };
 use gpui::{
     div, image_cache, prelude::*, px, AsyncApp, Context, Entity, FocusHandle, KeyDownEvent, Render,
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 pub enum InputMode {
     Normal,
     Search,
+    ClientId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +97,10 @@ pub struct SpotiflowApp {
     pub active_artist_profile: Option<ArtistProfile>,
     pub artist_loading: bool,
     pub artist_album_filter: ArtistAlbumFilter,
+    pub active_album_tracks: Vec<Track>,
+    pub album_loading: bool,
+    pub pending_artist_lookup: bool,
+    pub client_id_input: String,
     pub nav_history: Vec<NavSection>,
     pub search_query: String,
     pub command_input: String,
@@ -128,6 +134,8 @@ pub struct SpotiflowApp {
     pub viz_hud_visible: bool,
     viz_task: Option<Task<()>>,
     pre_mute_volume: f32,
+    last_saved_prefs: SavedUiPrefs,
+    media_controls: Option<OsMediaControls>,
 }
 
 impl SpotiflowApp {
@@ -140,10 +148,43 @@ impl SpotiflowApp {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
-        let theme_kind = load_saved_theme(&ui_prefs_path);
-        let selected_audio_output = load_saved_audio_output(&ui_prefs_path);
+        let saved_prefs = load_ui_prefs(&ui_prefs_path);
+        let theme_kind = saved_prefs.theme;
+        let selected_audio_output = saved_prefs
+            .audio_output_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let cover_image_cache = BoundedLruImageCache::new(128, cx);
 
+        let mut playback = PlaybackSnapshot::default();
+        playback.volume = saved_prefs.volume.clamp(0.0, 1.0);
+        playback.shuffle = saved_prefs.shuffle;
+        playback.repeat_mode = saved_prefs.repeat_mode_enum();
+        let pre_mute_volume = if playback.volume > 0.05 {
+            playback.volume
+        } else {
+            0.78
+        };
+
+        let mut viz = VizState::new();
+        viz.mode = VizMode::from_index(saved_prefs.viz_mode_index);
+        viz.set_quality(if saved_prefs.viz_extra_quality {
+            VizQuality::Extra
+        } else {
+            VizQuality::Normal
+        });
+        bridge
+            .viz_tap()
+            .set_sync_delay_ms(saved_prefs.viz_sync_delay_ms);
+        bridge.send(UiCommand::SetVolume(playback.volume));
+        bridge.send(UiCommand::SetShuffle(playback.shuffle));
+        bridge.send(UiCommand::SetRepeat(playback.repeat_mode));
+        bridge.send(UiCommand::SetAutoplay(saved_prefs.autoplay_enabled));
+        let autoplay_enabled = saved_prefs.autoplay_enabled;
+
+        let media_controls = OsMediaControls::attach(window, bridge.clone());
         let event_rx = bridge.events();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(event) = event_rx.recv().await {
@@ -170,7 +211,7 @@ impl SpotiflowApp {
             player_connection: ConnectionState::Disconnected,
             web_api_user: None,
             has_client_id: false,
-            playback: PlaybackSnapshot::default(),
+            playback,
             liked_songs: Vec::new(),
             liked_total: 0,
             liked_uris: HashSet::new(),
@@ -190,6 +231,10 @@ impl SpotiflowApp {
             active_artist_profile: None,
             artist_loading: false,
             artist_album_filter: ArtistAlbumFilter::All,
+            active_album_tracks: Vec::new(),
+            album_loading: false,
+            pending_artist_lookup: false,
+            client_id_input: String::new(),
             nav_history: Vec::new(),
             search_query: String::new(),
             command_input: String::new(),
@@ -208,7 +253,7 @@ impl SpotiflowApp {
             selected_audio_output,
             active_audio_output: None,
             active_radio_uri: None,
-            autoplay_enabled: true,
+            autoplay_enabled,
             autoplay_uris: HashSet::new(),
             disliked_uris: HashSet::new(),
             muted_artists: Vec::new(),
@@ -218,11 +263,49 @@ impl SpotiflowApp {
             artist_genres: HashMap::new(),
             taste_summary: None,
             overlay_cursor: 0,
-            viz: VizState::new(),
+            viz,
             viz_last_mouse_move: Instant::now(),
             viz_hud_visible: true,
             viz_task: None,
-            pre_mute_volume: 0.7,
+            pre_mute_volume,
+            last_saved_prefs: saved_prefs,
+            media_controls,
+        }
+    }
+
+    fn sync_prefs_if_changed(&mut self, window: &Window) {
+        let is_maximized = window.is_maximized();
+        let bounds = window.bounds().size;
+        let (win_w, win_h) = if is_maximized || window.is_fullscreen() {
+            (
+                self.last_saved_prefs.window_width,
+                self.last_saved_prefs.window_height,
+            )
+        } else {
+            let w: f32 = bounds.width.into();
+            let h: f32 = bounds.height.into();
+            (w.round().clamp(780.0, 3840.0), h.round().clamp(500.0, 2160.0))
+        };
+
+        let quantized_vol = (self.playback.volume.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let next = SavedUiPrefs {
+            theme: self.theme_kind,
+            audio_output_device: self.selected_audio_output.clone(),
+            volume: quantized_vol,
+            shuffle: self.playback.shuffle,
+            repeat_mode: SavedUiPrefs::repeat_slug(self.playback.repeat_mode),
+            autoplay_enabled: self.autoplay_enabled,
+            viz_mode_index: self.viz.mode.index(),
+            viz_extra_quality: self.viz.quality == VizQuality::Extra,
+            viz_sync_delay_ms: self.bridge.viz_tap().sync_delay_ms(),
+            window_width: win_w,
+            window_height: win_h,
+            window_maximized: is_maximized,
+        };
+
+        if next != self.last_saved_prefs {
+            save_ui_prefs(&self.ui_prefs_path, &next);
+            self.last_saved_prefs = next;
         }
     }
 
@@ -746,6 +829,9 @@ impl SpotiflowApp {
                 self.viz
                     .set_track(snapshot.current_track.as_ref().map(|t| t.uri.as_str()));
                 self.playback = snapshot;
+                if let Some(ref mut mc) = self.media_controls {
+                    mc.sync(&self.playback);
+                }
 
                 if track_changed {
                     self.follow_selected_row_on_track_change(prev_track.as_ref());
@@ -858,11 +944,48 @@ impl SpotiflowApp {
                 }
             }
             CoreEvent::ArtistProfileLoaded(profile) => {
-                if should_accept_artist_profile(&self.active_section, &profile.artist.id) {
+                if self.pending_artist_lookup {
+                    self.pending_artist_lookup = false;
+                    let current = self.active_section.clone();
+                    push_nav_history(&mut self.nav_history, current);
+                    self.overlay = OverlayKind::None;
+                    self.input_mode = InputMode::Normal;
+                    self.last_command_hint = format!("artist {}", profile.artist.name.to_lowercase());
+                    self.active_section = NavSection::Artist {
+                        id: profile.artist.id.clone(),
+                        name: profile.artist.name.clone(),
+                    };
+                    self.active_artist_profile = Some(profile);
+                    self.artist_loading = false;
+                    self.artist_album_filter = ArtistAlbumFilter::All;
+                    self.selected_row = Some(0);
+                    self.sync_selected_row_to_current_track();
+                } else if should_accept_artist_profile(&self.active_section, &profile.artist.id) {
                     self.active_artist_profile = Some(profile);
                     self.artist_loading = false;
                     self.sync_selected_row_to_current_track();
                 }
+            }
+            CoreEvent::AlbumTracksLoaded { album_id, tracks } => {
+                if matches!(&self.active_section, NavSection::Album { id, .. } if id == &album_id) {
+                    self.active_album_tracks = tracks;
+                    self.album_loading = false;
+                    self.is_loading_collection = false;
+                    self.sync_selected_row_to_current_track();
+                }
+            }
+            CoreEvent::LoggedOut => {
+                self.web_api_user = None;
+                self.liked_songs.clear();
+                self.liked_uris.clear();
+                self.liked_total = 0;
+                self.playlists.clear();
+                self.playback = PlaybackSnapshot::default();
+            }
+            CoreEvent::ClientIdSaved => {
+                self.has_client_id = true;
+                self.client_id_input.clear();
+                self.input_mode = InputMode::Normal;
             }
             CoreEvent::SimilarTracksReady { seed_name, tracks } => {
                 let added = tracks.len();
@@ -969,9 +1092,33 @@ impl SpotiflowApp {
             }
             CoreEvent::TrackLikeUpdated { uri, liked } => {
                 if liked {
-                    self.liked_uris.insert(uri);
+                    self.liked_uris.insert(uri.clone());
+                    if !self.liked_songs.iter().any(|t| t.uri == uri) {
+                        let found = self
+                            .playback
+                            .current_track
+                            .as_ref()
+                            .filter(|t| t.uri == uri)
+                            .cloned()
+                            .or_else(|| {
+                                self.visible_tracks()
+                                    .iter()
+                                    .find(|t| t.uri == uri)
+                                    .cloned()
+                            });
+                        if let Some(track) = found {
+                            self.liked_songs.insert(0, track);
+                            self.liked_total = self.liked_total.max(self.liked_songs.len());
+                        }
+                    }
                 } else {
                     self.liked_uris.remove(&uri);
+                    let before = self.liked_songs.len();
+                    self.liked_songs.retain(|t| t.uri != uri);
+                    let removed = before.saturating_sub(self.liked_songs.len());
+                    if removed > 0 {
+                        self.liked_total = self.liked_total.saturating_sub(removed);
+                    }
                 }
             }
             CoreEvent::CoversCached(entries) => {
@@ -1032,6 +1179,7 @@ impl SpotiflowApp {
                 .as_ref()
                 .map(|p| p.top_tracks.as_slice())
                 .unwrap_or(&[]),
+            NavSection::Album { .. } => &self.active_album_tracks,
             NavSection::Home | NavSection::PlaylistsOverview | NavSection::Settings => &[],
         }
     }
@@ -1276,9 +1424,108 @@ impl SpotiflowApp {
                 self.last_command_hint = format!("artist {}", name.to_lowercase());
                 self.is_loading_collection = false;
             }
+            NavSection::Album {
+                id,
+                name,
+                cover_url,
+                ..
+            } => {
+                self.last_command_hint = format!("album {}", name.to_lowercase());
+                self.active_album_tracks.clear();
+                self.album_loading = true;
+                self.is_loading_collection = true;
+                self.bridge.send(UiCommand::LoadAlbumTracks {
+                    album_id: id.clone(),
+                    album_name: name.clone(),
+                    cover_url: cover_url.clone(),
+                });
+            }
         }
         self.active_section = section;
         self.sync_selected_row_to_current_track();
+        cx.notify();
+    }
+
+    pub fn open_album(
+        &mut self,
+        album: ArtistAlbum,
+        artist_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.active_section.clone();
+        push_nav_history(&mut self.nav_history, current);
+        self.overlay = OverlayKind::None;
+        self.input_mode = InputMode::Normal;
+        self.last_command_hint = format!("album {}", album.name.to_lowercase());
+        self.active_album_tracks.clear();
+        self.album_loading = true;
+        self.is_loading_collection = true;
+        self.selected_row = Some(0);
+        self.active_section = NavSection::Album {
+            id: album.id.clone(),
+            name: album.name.clone(),
+            artist_name: artist_name.clone(),
+            release_year: album.release_year,
+            cover_url: album.cover_url.clone(),
+        };
+        self.bridge.send(UiCommand::LoadAlbumTracks {
+            album_id: album.id,
+            album_name: album.name,
+            cover_url: album.cover_url,
+        });
+        cx.notify();
+    }
+
+    pub fn open_artist_by_name(&mut self, name: String, cx: &mut Context<Self>) {
+        let primary = name
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if primary.is_empty() {
+            return;
+        }
+        self.pending_artist_lookup = true;
+        self.status_banner = Some((format!("Opening artist '{primary}'..."), false));
+        self.bridge.send(UiCommand::OpenArtistByName(primary));
+        cx.notify();
+    }
+
+    pub fn queue_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        self.bridge.send(UiCommand::AddToQueue(vec![track]));
+        cx.notify();
+    }
+
+    pub fn queue_selected_track(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .selected_row
+            .and_then(|ix| self.visible_tracks().get(ix).cloned())
+            .or_else(|| self.playback.current_track.clone());
+        if let Some(track) = target {
+            self.queue_track(track, cx);
+        }
+    }
+
+    pub fn queue_all_visible(&mut self, cx: &mut Context<Self>) {
+        let tracks = self.visible_tracks().to_vec();
+        if !tracks.is_empty() {
+            self.bridge.send(UiCommand::AddToQueue(tracks));
+            cx.notify();
+        }
+    }
+
+    pub fn remove_from_queue(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if offset == 0 {
+            self.status_banner = Some(("Cannot remove the currently playing track.".to_string(), false));
+        } else {
+            self.bridge.send(UiCommand::RemoveFromQueue(offset));
+        }
+        cx.notify();
+    }
+
+    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.bridge.send(UiCommand::ClearQueue);
         cx.notify();
     }
 
@@ -1382,6 +1629,7 @@ impl SpotiflowApp {
             NavSection::Playlist { id, .. } if !id.starts_with("rec:") => {
                 Some(format!("spotify:playlist:{id}"))
             }
+            NavSection::Album { id, .. } => Some(format!("spotify:album:{id}")),
             _ => None,
         };
 
@@ -1871,6 +2119,17 @@ impl SpotiflowApp {
             "fullscreen" | "fs" => {
                 window.toggle_fullscreen();
             }
+            "queue-add" | "qa" => {
+                self.queue_selected_track(cx);
+                return;
+            }
+            "queue-clear" | "qc" => {
+                self.clear_queue(cx);
+                return;
+            }
+            "logout" | "signout" => {
+                self.bridge.send(UiCommand::Logout);
+            }
             "quit" | "exit" => {
                 self.bridge.send(UiCommand::Shutdown);
                 window.remove_window();
@@ -1930,18 +2189,55 @@ impl SpotiflowApp {
                 self.close_overlays(cx);
                 return;
             }
+            if key == "down" {
+                let len = crate::ui::overlays::filtered_command_hints(&self.command_input).len();
+                if len > 0 {
+                    self.overlay_cursor = (self.overlay_cursor + 1) % len;
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "up" {
+                let len = crate::ui::overlays::filtered_command_hints(&self.command_input).len();
+                if len > 0 {
+                    self.overlay_cursor = if self.overlay_cursor == 0 {
+                        len - 1
+                    } else {
+                        self.overlay_cursor - 1
+                    };
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "tab" {
+                let hints = crate::ui::overlays::filtered_command_hints(&self.command_input);
+                if let Some((_, _, fill)) = hints.get(self.overlay_cursor.min(hints.len().saturating_sub(1))) {
+                    self.command_input = (*fill).to_string();
+                    self.overlay_cursor = 0;
+                    cx.notify();
+                }
+                return;
+            }
             if key == "enter" {
+                if self.command_input.trim().is_empty() {
+                    let hints = crate::ui::overlays::filtered_command_hints("");
+                    if let Some((_, _, fill)) = hints.get(self.overlay_cursor.min(hints.len().saturating_sub(1))) {
+                        self.command_input = (*fill).trim().to_string();
+                    }
+                }
                 self.execute_colon_command(window, cx);
                 return;
             }
             if key == "backspace" {
                 self.command_input.pop();
+                self.overlay_cursor = 0;
                 cx.notify();
                 return;
             }
             if ctrl && key.eq_ignore_ascii_case("v") {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     self.command_input.push_str(&text.replace(['\r', '\n'], ""));
+                    self.overlay_cursor = 0;
                     cx.notify();
                 }
                 return;
@@ -1950,11 +2246,53 @@ impl SpotiflowApp {
                 if let Some(ch) = &event.keystroke.key_char {
                     if !ch.chars().any(|c| c.is_control()) {
                         self.command_input.push_str(ch);
+                        self.overlay_cursor = 0;
                         cx.notify();
                     }
                 } else if key == "space" {
                     self.command_input.push(' ');
+                    self.overlay_cursor = 0;
                     cx.notify();
+                }
+            }
+            return;
+        }
+
+        // 1a. Inline SPOTIFY_CLIENT_ID input mode in Settings
+        if self.input_mode == InputMode::ClientId {
+            if key == "escape" {
+                self.input_mode = InputMode::Normal;
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                let id = self.client_id_input.trim().to_string();
+                if !id.is_empty() {
+                    self.bridge.send(UiCommand::SaveClientId(id));
+                }
+                self.input_mode = InputMode::Normal;
+                cx.notify();
+                return;
+            }
+            if key == "backspace" {
+                self.client_id_input.pop();
+                cx.notify();
+                return;
+            }
+            if ctrl && key.eq_ignore_ascii_case("v") {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.client_id_input
+                        .push_str(&text.replace(['\r', '\n', ' '], ""));
+                    cx.notify();
+                }
+                return;
+            }
+            if !ctrl && !event.keystroke.modifiers.alt {
+                if let Some(ch) = &event.keystroke.key_char {
+                    if !ch.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        self.client_id_input.push_str(ch);
+                        cx.notify();
+                    }
                 }
             }
             return;
@@ -2088,7 +2426,11 @@ impl SpotiflowApp {
                         cx.notify();
                         return;
                     }
-                    "-" => {
+                    "Q" | "Й" => {
+                    self.queue_selected_track(cx);
+                    return;
+                }
+                "-" => {
                         let next = (self.playback.volume - 0.05).max(0.0);
                         self.playback.volume = next;
                         self.bridge.send(UiCommand::SetVolume(next));
@@ -2451,6 +2793,10 @@ impl SpotiflowApp {
                     cx.notify();
                     return;
                 }
+                "Q" | "Й" => {
+                    self.queue_selected_track(cx);
+                    return;
+                }
                 "-" => {
                     let next = (self.playback.volume - 0.05).max(0.0);
                     self.playback.volume = next;
@@ -2464,8 +2810,18 @@ impl SpotiflowApp {
 
         match key {
             "space" => self.bridge.send(UiCommand::TogglePlayPause),
-            "backspace" if matches!(self.active_section, NavSection::Artist { .. }) => {
+            "backspace"
+                if matches!(
+                    self.active_section,
+                    NavSection::Artist { .. } | NavSection::Album { .. }
+                ) =>
+            {
                 self.navigate_back(cx);
+            }
+            "delete" if self.active_section == NavSection::Queue => {
+                if let Some(ix) = self.selected_row {
+                    self.remove_from_queue(ix, cx);
+                }
             }
             "tab" if self.active_section == NavSection::Home => {
                 self.cycle_home_filter(!shift, cx);
@@ -2601,6 +2957,7 @@ fn normalize_uk_command(cmd: &str) -> String {
 
 impl Render for SpotiflowApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_prefs_if_changed(window);
         let theme = self.theme();
         let is_fullscreen = window.is_fullscreen();
         let is_maximized = window.is_maximized() || is_fullscreen;

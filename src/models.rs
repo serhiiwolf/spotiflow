@@ -532,6 +532,13 @@ pub enum NavSection {
     Settings,
     Playlist { id: String, name: String },
     Artist { id: String, name: String },
+    Album {
+        id: String,
+        name: String,
+        artist_name: String,
+        release_year: String,
+        cover_url: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +658,18 @@ pub enum UiCommand {
     PlayArtistRadio {
         artist: TopArtist,
     },
+    AddToQueue(Vec<Track>),
+    RemoveFromQueue(usize),
+    ClearQueue,
+    LoadAlbumTracks {
+        album_id: String,
+        album_name: String,
+        cover_url: Option<String>,
+    },
+    OpenArtistByName(String),
+    Logout,
+    SaveClientId(String),
+    OpenConfigFolder,
     PrefetchCovers(Vec<String>),
     Shutdown,
 }
@@ -697,6 +716,12 @@ pub enum CoreEvent {
         artists: Vec<ArtistSummary>,
     },
     ArtistProfileLoaded(ArtistProfile),
+    AlbumTracksLoaded {
+        album_id: String,
+        tracks: Vec<Track>,
+    },
+    LoggedOut,
+    ClientIdSaved,
     SimilarTracksReady { seed_name: String, tracks: Vec<Track> },
     AutoplayChanged(bool),
     AutoplayQueued { seed_name: String, tracks: Vec<Track> },
