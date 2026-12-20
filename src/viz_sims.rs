@@ -21,6 +21,16 @@ pub const PLASMA_NORMAL_H: usize = 22;
 pub const PLASMA_EXTRA_W: usize = 192;
 pub const PLASMA_EXTRA_H: usize = 108;
 
+pub const FRACTAL_NORMAL_W: usize = 96;
+pub const FRACTAL_NORMAL_H: usize = 54;
+pub const FRACTAL_EXTRA_W: usize = 144;
+pub const FRACTAL_EXTRA_H: usize = 81;
+
+pub const BLACK_HOLE_NORMAL_W: usize = 128;
+pub const BLACK_HOLE_NORMAL_H: usize = 72;
+pub const BLACK_HOLE_EXTRA_W: usize = 192;
+pub const BLACK_HOLE_EXTRA_H: usize = 108;
+
 /// Visual simulation quality preset (`:visualisation normal` vs `:visualisation extra`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VizQuality {
@@ -33,6 +43,20 @@ impl VizQuality {
         match self {
             VizQuality::Normal => (PLASMA_NORMAL_W, PLASMA_NORMAL_H),
             VizQuality::Extra => (PLASMA_EXTRA_W, PLASMA_EXTRA_H),
+        }
+    }
+
+    pub fn fractal_dims(self) -> (usize, usize) {
+        match self {
+            VizQuality::Normal => (FRACTAL_NORMAL_W, FRACTAL_NORMAL_H),
+            VizQuality::Extra => (FRACTAL_EXTRA_W, FRACTAL_EXTRA_H),
+        }
+    }
+
+    pub fn black_hole_dims(self) -> (usize, usize) {
+        match self {
+            VizQuality::Normal => (BLACK_HOLE_NORMAL_W, BLACK_HOLE_NORMAL_H),
+            VizQuality::Extra => (BLACK_HOLE_EXTRA_W, BLACK_HOLE_EXTRA_H),
         }
     }
 

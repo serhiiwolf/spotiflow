@@ -624,7 +624,7 @@ impl VizState {
         self.reaction.apply_track_seed(seed);
     }
 
-    /// Short human-readable label for the current song's formula in Plasma / Fluid / Reaction.
+    /// Short human-readable label for the current song's formula in Plasma / Fractal / Fluid / Reaction.
     pub fn active_formula_label(&self) -> Option<&'static str> {
         match self.mode {
             VizMode::Plasma => Some(match (self.track_seed % 5) as usize {
@@ -633,6 +633,20 @@ impl VizState {
                 2 => "Diamond Grid",
                 3 => "Twin Ripples",
                 _ => "Hyperbolic Warp",
+            }),
+            VizMode::BlackHole => Some(match (self.track_seed % 5) as usize {
+                0 => "Gargantua",
+                1 => "Quasar Jet",
+                2 => "Kerr Spin",
+                3 => "Tidal Surge",
+                _ => "Void Corona",
+            }),
+            VizMode::Fractal => Some(match (self.track_seed % 5) as usize {
+                0 => "Electric Julia",
+                1 => "Kaliset Fold",
+                2 => "Burning Ship",
+                3 => "Phoenix Spiral",
+                _ => "Newton Prism",
             }),
             VizMode::Fluid => Some(self.fluid.formula_label()),
             VizMode::Reaction => Some(self.reaction.formula_label()),
@@ -826,10 +840,11 @@ impl VizState {
             self.beat_pulse *= (-dt * (10.5 * self.tempo_scale)).exp();
         }
 
-        // Traveling physical beat shockwave for Plasma Extra
+        // Traveling physical beat shockwave for Plasma Extra, Black Hole & Fractal
         if onset_fired
-            && self.mode == VizMode::Plasma
-            && self.quality == VizQuality::Extra
+            && ((self.mode == VizMode::Plasma && self.quality == VizQuality::Extra)
+                || self.mode == VizMode::BlackHole
+                || self.mode == VizMode::Fractal)
             && (self.plasma_wave_strength < 0.42 || self.plasma_wave_r > 0.38)
         {
             self.plasma_wave_r = 0.03;
@@ -1177,5 +1192,25 @@ mod tests {
             "Expected ~120 BPM from sample-clock passive profiler, got {bpm}"
         );
         assert!(energy > 0.1);
+    }
+
+    #[test]
+    fn black_hole_regimes_and_quality_dims_are_valid() {
+        assert_eq!(VizQuality::Normal.black_hole_dims(), (128, 72));
+        assert_eq!(VizQuality::Extra.black_hole_dims(), (192, 108));
+
+        let mut viz = VizState::new();
+        viz.mode = VizMode::BlackHole;
+        let expected = [
+            "Gargantua",
+            "Quasar Jet",
+            "Kerr Spin",
+            "Tidal Surge",
+            "Void Corona",
+        ];
+        for (i, label) in expected.iter().enumerate() {
+            viz.track_seed = i as u64;
+            assert_eq!(viz.active_formula_label(), Some(*label));
+        }
     }
 }
