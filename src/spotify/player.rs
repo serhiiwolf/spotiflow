@@ -533,6 +533,12 @@ impl NativePlayer {
         snap.clone()
     }
 
+    pub async fn play_next_in_queue_state(&self, track: Track) -> PlaybackSnapshot {
+        let mut snap = self.state.lock().await;
+        apply_play_next(&mut snap, track);
+        snap.clone()
+    }
+
     pub async fn replace_queue_state(&self, tracks: Vec<Track>) -> PlaybackSnapshot {
         let mut snap = self.state.lock().await;
         if !tracks.is_empty() {
@@ -561,6 +567,16 @@ impl NativePlayer {
             }
         }
         (None, snap.clone())
+    }
+
+    pub async fn move_queue_item_state(
+        &self,
+        from_offset: usize,
+        to_offset: usize,
+    ) -> (bool, PlaybackSnapshot) {
+        let mut snap = self.state.lock().await;
+        let moved = apply_move_queue_item(&mut snap, from_offset, to_offset);
+        (moved, snap.clone())
     }
 
     pub async fn clear_upcoming_queue_state(&self) -> PlaybackSnapshot {
@@ -1373,11 +1389,11 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        dedup_and_sort_artist_albums, extract_first_playlist_id, find_queue_index,
-        is_recoverable_player_error, normalize_spotify_uri, select_country_top_tracks,
-        strip_html_entities,
+        apply_move_queue_item, apply_play_next, dedup_and_sort_artist_albums,
+        extract_first_playlist_id, find_queue_index, is_recoverable_player_error,
+        normalize_spotify_uri, select_country_top_tracks, strip_html_entities,
     };
-    use crate::models::{ArtistAlbum, Track};
+    use crate::models::{ArtistAlbum, PlaybackSnapshot, Track};
     use anyhow::anyhow;
 
     fn sample_track(id: &str, name: &str, artists: &str, duration_ms: u32) -> Track {
@@ -1522,4 +1538,89 @@ mod tests {
         assert_eq!(out[1].name, "OutRun");
         assert_eq!(out[2].name, "Unknown Year Demo");
     }
+
+    fn mk_queue_track(id: &str) -> Track {
+        sample_track(id, &format!("Track {id}"), "Artist", 180_000)
+    }
+
+    #[test]
+    fn play_next_inserts_after_active_and_deduplicates_upcoming() {
+        let mut snap = PlaybackSnapshot {
+            queue: vec![
+                mk_queue_track("a"),
+                mk_queue_track("b"),
+                mk_queue_track("c"),
+                mk_queue_track("d"),
+            ],
+            queue_index: Some(1), // playing "b"
+            ..Default::default()
+        };
+
+        // Move upcoming duplicate "d" directly after active "b"
+        apply_play_next(&mut snap, mk_queue_track("d"));
+        let ids: Vec<&str> = snap.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "d", "c"]);
+
+        // Insert brand-new track "e" directly after active "b"
+        apply_play_next(&mut snap, mk_queue_track("e"));
+        let ids: Vec<&str> = snap.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "e", "d", "c"]);
+    }
+
+    #[test]
+    fn move_queue_item_reorders_upcoming_and_guards_active_and_bounds() {
+        let mut snap = PlaybackSnapshot {
+            queue: vec![
+                mk_queue_track("a"),
+                mk_queue_track("b"),
+                mk_queue_track("c"),
+                mk_queue_track("d"),
+            ],
+            queue_index: Some(1), // playing "b"; upcoming: offset 1="c", offset 2="d"
+            ..Default::default()
+        };
+
+        // Cannot move active track (offset 0) or out-of-bounds offset
+        assert!(!apply_move_queue_item(&mut snap, 0, 1));
+        assert!(!apply_move_queue_item(&mut snap, 1, 0));
+        assert!(!apply_move_queue_item(&mut snap, 1, 5));
+        assert!(!apply_move_queue_item(&mut snap, 2, 2));
+
+        // Valid reorder: move "d" (offset 2) ahead of "c" (offset 1)
+        assert!(apply_move_queue_item(&mut snap, 2, 1));
+        let ids: Vec<&str> = snap.queue.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "d", "c"]);
+    }
+}
+
+fn apply_play_next(snap: &mut PlaybackSnapshot, track: Track) {
+    let base = snap.queue_index.unwrap_or(0);
+    // Remove any upcoming duplicate of the same track so it moves cleanly to the top
+    if base + 1 < snap.queue.len() {
+        let mut idx = base + 1;
+        while idx < snap.queue.len() {
+            if snap.queue[idx].uri == track.uri {
+                snap.queue.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    let insert_at = (base + 1).min(snap.queue.len());
+    snap.queue.insert(insert_at, track);
+}
+
+fn apply_move_queue_item(snap: &mut PlaybackSnapshot, from_offset: usize, to_offset: usize) -> bool {
+    let base = snap.queue_index.unwrap_or(0);
+    // Never move the currently playing track (offset 0)
+    if from_offset > 0 && to_offset > 0 && from_offset != to_offset {
+        let from_abs = base.saturating_add(from_offset);
+        let to_abs = base.saturating_add(to_offset);
+        if from_abs < snap.queue.len() && to_abs < snap.queue.len() {
+            let item = snap.queue.remove(from_abs);
+            snap.queue.insert(to_abs, item);
+            return true;
+        }
+    }
+    false
 }

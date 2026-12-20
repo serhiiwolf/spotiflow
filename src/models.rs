@@ -138,30 +138,51 @@ pub enum ArtistAlbumFilter {
     Singles,
 }
 
-/// Coarse macro-genre bucket used for mood segregation, Daily Mix clustering,
+/// Macro-genre bucket used for mood segregation, Daily Mix clustering,
 /// and compact UI genre badges in track tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GenreCluster {
     Heavy,
-    Electronic,
-    Chill,
-    Indie,
-    HipHop,
+    Punk,
+    PostPunk,
     Rock,
+    Indie,
+    Electronic,
+    Synthwave,
+    Dnb,
+    Phonk,
+    HipHop,
+    RnbSoul,
     Pop,
+    Chill,
+    Jazz,
+    Folk,
+    Classical,
+    Latin,
     Unknown,
 }
 
 impl GenreCluster {
+    /// Compact uppercase badge label (max 9 chars so pill + BPM always fit in track rows).
     pub fn label(self) -> &'static str {
         match self {
             GenreCluster::Heavy => "METAL",
-            GenreCluster::Electronic => "SYNTH",
-            GenreCluster::Chill => "CHILL",
-            GenreCluster::Indie => "INDIE",
-            GenreCluster::HipHop => "HIP-HOP",
+            GenreCluster::Punk => "PUNK",
+            GenreCluster::PostPunk => "POST-PUNK",
             GenreCluster::Rock => "ROCK",
+            GenreCluster::Indie => "INDIE",
+            GenreCluster::Electronic => "ELECTRO",
+            GenreCluster::Synthwave => "SYNTHWAVE",
+            GenreCluster::Dnb => "DNB",
+            GenreCluster::Phonk => "PHONK",
+            GenreCluster::HipHop => "HIP-HOP",
+            GenreCluster::RnbSoul => "R&B",
             GenreCluster::Pop => "POP",
+            GenreCluster::Chill => "AMBIENT",
+            GenreCluster::Jazz => "JAZZ",
+            GenreCluster::Folk => "FOLK",
+            GenreCluster::Classical => "CLASSICAL",
+            GenreCluster::Latin => "LATIN",
             GenreCluster::Unknown => "",
         }
     }
@@ -169,103 +190,223 @@ impl GenreCluster {
     pub fn display_name(self) -> &'static str {
         match self {
             GenreCluster::Heavy => "Metal & Heavy",
-            GenreCluster::Electronic => "Electronic & Synth",
-            GenreCluster::Chill => "Chill & Ambient",
-            GenreCluster::Indie => "Indie & Alt",
-            GenreCluster::HipHop => "Hip-Hop & R&B",
+            GenreCluster::Punk => "Punk & Emo",
+            GenreCluster::PostPunk => "Post-Punk & Wave",
             GenreCluster::Rock => "Rock",
-            GenreCluster::Pop => "Pop",
+            GenreCluster::Indie => "Indie & Alt",
+            GenreCluster::Electronic => "Electronic & Club",
+            GenreCluster::Synthwave => "Synthwave & Retrowave",
+            GenreCluster::Dnb => "Drum & Bass",
+            GenreCluster::Phonk => "Phonk & Drift",
+            GenreCluster::HipHop => "Hip-Hop & Rap",
+            GenreCluster::RnbSoul => "R&B & Soul",
+            GenreCluster::Pop => "Pop & Dance",
+            GenreCluster::Chill => "Ambient & Lo-Fi",
+            GenreCluster::Jazz => "Jazz & Blues",
+            GenreCluster::Folk => "Folk & Acoustic",
+            GenreCluster::Classical => "Classical & OST",
+            GenreCluster::Latin => "Latin & Reggae",
             GenreCluster::Unknown => "Mixed",
         }
     }
 
     pub fn is_heavy(self) -> bool {
-        matches!(self, GenreCluster::Heavy)
+        matches!(self, GenreCluster::Heavy | GenreCluster::Punk)
     }
 
-    /// Maps a list of raw Spotify genre tags (e.g. `["nu metal", "alternative metal"]`)
-    /// into a single macro-genre bucket.
+    /// Maps a list of raw Spotify/iTunes genre tags (e.g. `["nu metal", "alternative metal"]`)
+    /// into a single genre bucket.
     pub fn classify(genres: &[String]) -> Self {
         if genres.is_empty() {
             return GenreCluster::Unknown;
         }
         let mut heavy = 0i32;
-        let mut electronic = 0i32;
-        let mut chill = 0i32;
-        let mut indie = 0i32;
-        let mut hiphop = 0i32;
+        let mut punk = 0i32;
+        let mut post_punk = 0i32;
         let mut rock = 0i32;
+        let mut indie = 0i32;
+        let mut electronic = 0i32;
+        let mut synthwave = 0i32;
+        let mut dnb = 0i32;
+        let mut phonk = 0i32;
+        let mut hiphop = 0i32;
+        let mut rnb = 0i32;
         let mut pop = 0i32;
+        let mut chill = 0i32;
+        let mut jazz = 0i32;
+        let mut folk = 0i32;
+        let mut classical = 0i32;
+        let mut latin = 0i32;
 
         for raw in genres {
             let g = raw.to_lowercase();
-            // Heavy / Metal / Punk / Hardcore (checked first so "nu metal" / "post-hardcore" win over generic "rock")
+
+            // Post-punk / darkwave / coldwave / goth (checked before punk & metal)
+            if g.contains("post-punk")
+                || g.contains("post punk")
+                || g.contains("darkwave")
+                || g.contains("coldwave")
+                || g.contains("goth")
+                || g.contains("new wave")
+            {
+                post_punk += 4;
+            }
+            // Metal & Heavy
             if g.contains("metal")
-                || g.contains("hardcore")
-                || g.contains("punk")
-                || g.contains("grunge")
-                || g.contains("screamo")
-                || g.contains("thrash")
                 || g.contains("djent")
                 || g.contains("deathcore")
                 || g.contains("metalcore")
                 || g.contains("sludge")
                 || g.contains("doom")
                 || g.contains("grind")
-                || g.contains("emo")
+                || g.contains("thrash")
+                || g.contains("screamo")
                 || g.contains("hard rock")
             {
-                // post-punk leans indie/darkwave rather than pure metal
-                if g.contains("post-punk") || g.contains("coldwave") || g.contains("darkwave") {
-                    indie += 2;
-                    electronic += 1;
-                } else {
-                    heavy += 3;
-                }
+                heavy += 3;
             }
+            // Punk / Hardcore / Emo / Grunge
+            if (g.contains("punk") && !g.contains("post-punk") && !g.contains("post punk") && !g.contains("cyberpunk"))
+                || g.contains("hardcore")
+                || g.contains("emo")
+                || g.contains("grunge")
+            {
+                punk += 3;
+            }
+            // Phonk
+            if g.contains("phonk") || g.contains("memphis rap") {
+                phonk += 4;
+            }
+            // Drum & Bass / Jungle / Breakcore / UK Garage
+            if g.contains("drum and bass")
+                || g.contains("drum & bass")
+                || g.contains("dnb")
+                || g.contains("d&b")
+                || g.contains("jungle")
+                || g.contains("breakcore")
+                || g.contains("liquid funk")
+                || g.contains("neurofunk")
+                || g.contains("uk garage")
+            {
+                dnb += 4;
+            }
+            // Synthwave / Retrowave / Vaporwave / Darksynth
+            if g.contains("synthwave")
+                || g.contains("retrowave")
+                || g.contains("outrun")
+                || g.contains("vaporwave")
+                || g.contains("darksynth")
+                || g.contains("chillsynth")
+                || g.contains("synthpop")
+                || g.contains("synth-pop")
+                || g.contains("cyberpunk")
+            {
+                synthwave += 4;
+            }
+            // Electronic / Techno / House / Club
+            if g.contains("electronic")
+                || g.contains("techno")
+                || g.contains("house")
+                || g.contains("edm")
+                || g.contains("trance")
+                || g.contains("electro")
+                || g.contains("idm")
+                || g.contains("dubstep")
+                || g.contains("rave")
+                || g.contains("industrial")
+                || g.contains("hyperpop")
+                || g.contains("synth")
+                || g.contains("cyber")
+            {
+                electronic += 2;
+            }
+            // Classical / Soundtrack / Orchestral / Piano
+            if g.contains("classical")
+                || g.contains("orchestra")
+                || g.contains("soundtrack")
+                || g.contains("score")
+                || g.contains("cinematic")
+                || g.contains("neoclassical")
+                || g.contains("baroque")
+                || g.contains("opera")
+                || g.contains("piano")
+                || g.contains("anime")
+                || g.contains("video game")
+            {
+                classical += 3;
+            }
+            // Jazz & Blues
+            if g.contains("jazz")
+                || g.contains("blues")
+                || g.contains("bossa")
+                || g.contains("swing")
+                || g.contains("bebop")
+            {
+                jazz += 3;
+            }
+            // Folk / Acoustic / Country / Singer-Songwriter
+            if g.contains("folk")
+                || g.contains("acoustic")
+                || g.contains("country")
+                || g.contains("americana")
+                || g.contains("bluegrass")
+                || g.contains("singer-songwriter")
+                || g.contains("singer/songwriter")
+            {
+                folk += 3;
+            }
+            // Ambient / Lo-Fi / Chill / Downtempo
             if g.contains("chill")
                 || g.contains("ambient")
                 || g.contains("lofi")
                 || g.contains("lo-fi")
-                || g.contains("acoustic")
-                || g.contains("piano")
-                || g.contains("jazz")
                 || g.contains("downtempo")
                 || g.contains("trip hop")
                 || g.contains("trip-hop")
-                || g.contains("classical")
-                || g.contains("folk")
-                || g.contains("bossa")
                 || g.contains("sleep")
                 || g.contains("instrumental")
-                || g.contains("singer-songwriter")
-                || g.contains("singer/songwriter")
                 || g.contains("new age")
+                || g.contains("drone")
             {
                 chill += 3;
             }
-            if g.contains("synth")
-                || g.contains("wave")
-                || g.contains("electronic")
-                || g.contains("techno")
-                || g.contains("house")
-                || g.contains("phonk")
-                || g.contains("dnb")
-                || g.contains("drum and bass")
-                || g.contains("idm")
-                || g.contains("breakcore")
-                || g.contains("jungle")
-                || g.contains("edm")
-                || g.contains("trance")
-                || g.contains("electro")
-                || g.contains("cyber")
-                || g.contains("hyperpop")
-                || g.contains("industrial")
-                || g.contains("dubstep")
-                || g.contains("rave")
+            // Latin / Reggae / Afrobeat
+            if g.contains("latin")
+                || g.contains("reggaeton")
+                || g.contains("reggae")
+                || g.contains("salsa")
+                || g.contains("bachata")
+                || g.contains("dancehall")
+                || g.contains("afrobeat")
+                || g.contains("samba")
+                || g.contains("cumbia")
+                || g.contains("urbano")
+                || g.contains("flamenco")
+                || g.contains("dub")
             {
-                electronic += 2;
+                latin += 3;
             }
+            // R&B / Soul / Funk
+            if g.contains("r&b")
+                || g.contains("rnb")
+                || g.contains("soul")
+                || g.contains("funk")
+                || g.contains("motown")
+            {
+                rnb += 3;
+            }
+            // Hip-Hop / Rap / Trap / Drill
+            if g.contains("hip hop")
+                || g.contains("hip-hop")
+                || g.contains("rap")
+                || g.contains("trap")
+                || g.contains("drill")
+                || g.contains("grime")
+                || g.contains("boom bap")
+            {
+                hiphop += 2;
+            }
+            // Indie / Alternative / Shoegaze
             if g.contains("indie")
                 || g.contains("shoegaze")
                 || g.contains("dream pop")
@@ -279,22 +420,11 @@ impl GenreCluster {
             {
                 indie += 2;
             }
-            if g.contains("hip hop")
-                || g.contains("hip-hop")
-                || g.contains("rap")
-                || g.contains("trap")
-                || g.contains("r&b")
-                || g.contains("rnb")
-                || g.contains("soul")
-                || g.contains("funk")
-                || g.contains("drill")
-                || g.contains("grime")
-            {
-                hiphop += 2;
-            }
-            if g.contains("rock") || g.contains("britpop") || g.contains("blues") {
+            // Rock
+            if g.contains("rock") || g.contains("britpop") {
                 rock += 1;
             }
+            // Pop / Disco / Dance
             if g.contains("pop") || g.contains("disco") || g.contains("dance") {
                 pop += 1;
             }
@@ -302,7 +432,17 @@ impl GenreCluster {
 
         let candidates = [
             (GenreCluster::Heavy, heavy),
+            (GenreCluster::Punk, punk),
+            (GenreCluster::PostPunk, post_punk),
+            (GenreCluster::Phonk, phonk),
+            (GenreCluster::Dnb, dnb),
+            (GenreCluster::Synthwave, synthwave),
+            (GenreCluster::Classical, classical),
+            (GenreCluster::Jazz, jazz),
+            (GenreCluster::Folk, folk),
             (GenreCluster::Chill, chill),
+            (GenreCluster::Latin, latin),
+            (GenreCluster::RnbSoul, rnb),
             (GenreCluster::Electronic, electronic),
             (GenreCluster::Indie, indie),
             (GenreCluster::HipHop, hiphop),
@@ -520,6 +660,30 @@ pub struct HomeMix {
     pub source: HomeMixSource,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricLine {
+    pub time_ms: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricsKind {
+    Synced(Vec<LyricLine>),
+    Plain(Vec<String>),
+    Instrumental,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackLyrics {
+    pub track_uri: String,
+    pub track_name: String,
+    pub artist_name: String,
+    pub kind: LyricsKind,
+    pub from_cache: bool,
+    pub fetched_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavSection {
     Home,
@@ -529,6 +693,7 @@ pub enum NavSection {
     Recent,
     TopTracks,
     Queue,
+    Lyrics,
     Settings,
     Playlist { id: String, name: String },
     Artist { id: String, name: String },
@@ -625,6 +790,9 @@ pub enum UiCommand {
         artist_name: String,
     },
     UndoLastFeedback,
+    RemoveFeedback {
+        target_uri: String,
+    },
     PlayMoodMix(MoodPreset),
     LoadTasteSummary,
     QueueSimilar {
@@ -652,6 +820,10 @@ pub enum UiCommand {
     LoadAudioOutputs,
     SetAudioOutput(Option<String>),
     Search(String),
+    SearchMore {
+        query: String,
+        offset: usize,
+    },
     LoadArtistProfile {
         artist: ArtistSummary,
     },
@@ -659,8 +831,32 @@ pub enum UiCommand {
         artist: TopArtist,
     },
     AddToQueue(Vec<Track>),
+    PlayNext(Track),
     RemoveFromQueue(usize),
+    MoveQueueItem {
+        from_offset: usize,
+        to_offset: usize,
+    },
     ClearQueue,
+    CreatePlaylist {
+        name: String,
+        is_public: bool,
+        initial_track: Option<Track>,
+    },
+    AddTrackToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        track: Track,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: String,
+        track_uri: String,
+        track_name: String,
+    },
+    DeletePlaylist {
+        playlist_id: String,
+        playlist_name: String,
+    },
     LoadAlbumTracks {
         album_id: String,
         album_name: String,
@@ -670,6 +866,10 @@ pub enum UiCommand {
     Logout,
     SaveClientId(String),
     OpenConfigFolder,
+    LoadLyrics {
+        track: Track,
+        force_refresh: bool,
+    },
     PrefetchCovers(Vec<String>),
     Shutdown,
 }
@@ -715,6 +915,11 @@ pub enum CoreEvent {
         tracks: Vec<Track>,
         artists: Vec<ArtistSummary>,
     },
+    SearchResultsAppended {
+        query: String,
+        tracks: Vec<Track>,
+        has_more: bool,
+    },
     ArtistProfileLoaded(ArtistProfile),
     AlbumTracksLoaded {
         album_id: String,
@@ -728,6 +933,7 @@ pub enum CoreEvent {
     FeedbackUpdated {
         disliked_uris: Vec<String>,
         muted_artists: Vec<String>,
+        entries: Vec<FeedbackEntry>,
         can_undo: bool,
     },
     TasteSummaryLoaded(TasteSummary),
@@ -737,6 +943,15 @@ pub enum CoreEvent {
         artist_genres: Vec<(String, GenreCluster)>,
     },
     TrackLikeUpdated { uri: String, liked: bool },
+    PlaylistCreated(Playlist),
+    PlaylistTrackRemoved {
+        playlist_id: String,
+        track_uri: String,
+    },
+    PlaylistDeleted {
+        playlist_id: String,
+    },
+    LyricsLoaded(TrackLyrics),
     CoversCached(Vec<(String, PathBuf)>),
 }
 
@@ -796,5 +1011,40 @@ mod tests {
         assert_eq!(top.name, summary.name);
         assert_eq!(top.image_url, summary.image_url);
         assert_eq!(top.genres, summary.genres);
+    }
+
+    #[test]
+    fn expanded_genre_clusters_classify_and_fit_badge_budget() {
+        let cases = [
+            ("nu metal", GenreCluster::Heavy),
+            ("pop punk", GenreCluster::Punk),
+            ("post-punk", GenreCluster::PostPunk),
+            ("classic rock", GenreCluster::Rock),
+            ("shoegaze", GenreCluster::Indie),
+            ("melodic techno", GenreCluster::Electronic),
+            ("synthwave", GenreCluster::Synthwave),
+            ("drum and bass", GenreCluster::Dnb),
+            ("drift phonk", GenreCluster::Phonk),
+            ("boom bap", GenreCluster::HipHop),
+            ("neo soul", GenreCluster::RnbSoul),
+            ("dance pop", GenreCluster::Pop),
+            ("lo-fi beats", GenreCluster::Chill),
+            ("smooth jazz", GenreCluster::Jazz),
+            ("indie folk", GenreCluster::Folk),
+            ("orchestral soundtrack", GenreCluster::Classical),
+            ("reggaeton", GenreCluster::Latin),
+        ];
+
+        for (raw, expected) in cases {
+            let classified = GenreCluster::classify(&[raw.to_string()]);
+            assert_eq!(classified, expected, "raw tag: {raw}");
+            assert!(
+                classified.label().len() <= 9,
+                "badge '{}' exceeds 9-char row budget",
+                classified.label()
+            );
+            assert!(!classified.display_name().is_empty());
+        }
+        assert_eq!(GenreCluster::classify(&[]), GenreCluster::Unknown);
     }
 }

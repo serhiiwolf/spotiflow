@@ -309,23 +309,32 @@ impl RecEngineData {
         }
         // Lightweight fallback from track/album keywords when artist has no tags yet
         let text = format!("{} {}", track.name, track.album).to_lowercase();
-        if text.contains("metal")
-            || text.contains("hardcore")
-            || text.contains("punk")
-            || text.contains("grunge")
-        {
+        if text.contains("post-punk") || text.contains("darkwave") || text.contains("coldwave") {
+            GenreCluster::PostPunk
+        } else if text.contains("metal") {
             GenreCluster::Heavy
+        } else if text.contains("punk") || text.contains("hardcore") || text.contains("grunge") {
+            GenreCluster::Punk
+        } else if text.contains("phonk") {
+            GenreCluster::Phonk
+        } else if text.contains("dnb") || text.contains("drum and bass") || text.contains("breakcore") {
+            GenreCluster::Dnb
+        } else if text.contains("synthwave") || text.contains("retrowave") || text.contains("vaporwave") {
+            GenreCluster::Synthwave
+        } else if text.contains("soundtrack") || text.contains("orchestra") || text.contains("piano") {
+            GenreCluster::Classical
+        } else if text.contains("jazz") || text.contains("blues") {
+            GenreCluster::Jazz
+        } else if text.contains("folk") || text.contains("acoustic") {
+            GenreCluster::Folk
         } else if text.contains("ambient")
             || text.contains("lofi")
             || text.contains("lo-fi")
             || text.contains("chill")
-            || text.contains("acoustic")
-            || text.contains("piano")
         {
             GenreCluster::Chill
-        } else if text.contains("synth")
-            || text.contains("phonk")
-            || text.contains("techno")
+        } else if text.contains("techno")
+            || text.contains("house")
             || text.contains("cyberpunk")
             || text.contains("remix")
         {
@@ -425,12 +434,22 @@ impl RecEngineData {
         let cluster = self.resolve_genre_cluster(track, profile);
         let (mut bpm, mut energy, mut bass, mut mid, mut treble) = match cluster {
             GenreCluster::Heavy => (138.0, 0.86, 0.78, 0.68, 0.72),
-            GenreCluster::Chill => (82.0, 0.26, 0.32, 0.44, 0.28),
-            GenreCluster::Electronic => (124.0, 0.72, 0.76, 0.52, 0.62),
-            GenreCluster::Indie => (104.0, 0.46, 0.44, 0.52, 0.44),
-            GenreCluster::HipHop => (96.0, 0.62, 0.82, 0.50, 0.46),
+            GenreCluster::Punk => (152.0, 0.84, 0.70, 0.72, 0.70),
+            GenreCluster::PostPunk => (124.0, 0.56, 0.58, 0.56, 0.52),
             GenreCluster::Rock => (120.0, 0.68, 0.60, 0.62, 0.58),
+            GenreCluster::Indie => (104.0, 0.46, 0.44, 0.52, 0.44),
+            GenreCluster::Electronic => (126.0, 0.74, 0.78, 0.52, 0.64),
+            GenreCluster::Synthwave => (116.0, 0.62, 0.66, 0.54, 0.62),
+            GenreCluster::Dnb => (172.0, 0.85, 0.84, 0.54, 0.72),
+            GenreCluster::Phonk => (130.0, 0.78, 0.88, 0.50, 0.58),
+            GenreCluster::HipHop => (96.0, 0.62, 0.82, 0.50, 0.46),
+            GenreCluster::RnbSoul => (90.0, 0.44, 0.60, 0.56, 0.40),
             GenreCluster::Pop => (118.0, 0.64, 0.56, 0.56, 0.58),
+            GenreCluster::Chill => (82.0, 0.26, 0.32, 0.44, 0.28),
+            GenreCluster::Jazz => (96.0, 0.36, 0.42, 0.58, 0.42),
+            GenreCluster::Folk => (94.0, 0.34, 0.34, 0.56, 0.38),
+            GenreCluster::Classical => (86.0, 0.30, 0.30, 0.58, 0.46),
+            GenreCluster::Latin => (104.0, 0.68, 0.74, 0.58, 0.52),
             GenreCluster::Unknown => (112.0, 0.52, 0.48, 0.50, 0.45),
         };
         let text = format!("{} {}", track.name, track.album).to_lowercase();
@@ -1047,40 +1066,50 @@ fn genre_mood_bonus(
 ) -> f32 {
     match mood {
         MoodPreset::Chill => match cluster {
-            GenreCluster::Chill => 1.8,
+            GenreCluster::Chill | GenreCluster::Folk | GenreCluster::Jazz => 1.8,
+            GenreCluster::Classical | GenreCluster::RnbSoul => 1.2,
             GenreCluster::Indie => 0.85,
-            GenreCluster::Electronic if energy > 0.68 => -2.4,
-            GenreCluster::Heavy => -8.0,
+            GenreCluster::Electronic | GenreCluster::Synthwave if energy > 0.68 => -2.4,
+            GenreCluster::Heavy | GenreCluster::Punk => -8.0,
+            GenreCluster::Dnb | GenreCluster::Phonk => -4.5,
             GenreCluster::Rock if energy > 0.65 => -1.5,
             _ => 0.0,
         },
         MoodPreset::Focus => match cluster {
-            GenreCluster::Chill => 1.4,
-            GenreCluster::Electronic if energy <= 0.65 => 1.0,
-            GenreCluster::Indie => 0.65,
-            GenreCluster::Heavy => -6.0,
+            GenreCluster::Chill | GenreCluster::Classical | GenreCluster::Jazz => 1.5,
+            GenreCluster::Synthwave | GenreCluster::Electronic if energy <= 0.65 => 1.0,
+            GenreCluster::Indie | GenreCluster::Folk => 0.65,
+            GenreCluster::Heavy | GenreCluster::Punk => -6.0,
+            GenreCluster::Phonk => -3.5,
             _ => 0.0,
         },
         MoodPreset::Energy => match cluster {
-            GenreCluster::Heavy => 1.6,
-            GenreCluster::Electronic => 1.1,
+            GenreCluster::Heavy | GenreCluster::Punk | GenreCluster::Dnb => 1.6,
+            GenreCluster::Electronic | GenreCluster::Phonk => 1.25,
+            GenreCluster::Synthwave | GenreCluster::Latin => 0.8,
             GenreCluster::HipHop => 0.6,
             GenreCluster::Rock => 0.5,
-            GenreCluster::Chill => -3.5,
+            GenreCluster::Chill | GenreCluster::Classical | GenreCluster::Folk => -3.5,
             _ => 0.0,
         },
         MoodPreset::Night => match cluster {
-            GenreCluster::Electronic => 1.25,
-            GenreCluster::Indie => 0.95,
-            GenreCluster::Chill => 0.7,
-            GenreCluster::HipHop => 0.4,
-            GenreCluster::Heavy => -2.8,
+            GenreCluster::Synthwave | GenreCluster::PostPunk | GenreCluster::Electronic => 1.25,
+            GenreCluster::Indie | GenreCluster::RnbSoul | GenreCluster::Jazz => 0.95,
+            GenreCluster::Chill | GenreCluster::Classical => 0.7,
+            GenreCluster::HipHop | GenreCluster::Phonk => 0.5,
+            GenreCluster::Heavy | GenreCluster::Punk => -2.8,
             _ => 0.0,
         },
         MoodPreset::MatchCurrent => match current_cluster {
             Some(cur) if cur != GenreCluster::Unknown && cluster == cur => 1.8,
-            Some(GenreCluster::Chill) if cluster.is_heavy() => -3.2,
-            Some(GenreCluster::Heavy) if cluster == GenreCluster::Chill => -3.2,
+            Some(GenreCluster::Chill | GenreCluster::Classical | GenreCluster::Folk)
+                if cluster.is_heavy() =>
+            {
+                -3.2
+            }
+            Some(cur) if cur.is_heavy() && matches!(cluster, GenreCluster::Chill | GenreCluster::Classical) => {
+                -3.2
+            }
             _ => 0.0,
         },
     }

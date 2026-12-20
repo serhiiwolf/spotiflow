@@ -82,6 +82,185 @@ impl SpotifyWebApi {
         Ok(me.display_name.unwrap_or(me.id))
     }
 
+    pub async fn create_playlist(&self, name: &str, is_public: bool) -> Result<Playlist> {
+        let payload = serde_json::json!({
+            "name": name,
+            "public": is_public,
+            "description": "Created in Spotiflow",
+        });
+
+        let mut resp = self
+            .http
+            .post(format!("{API_BASE}/me/playlists"))
+            .bearer_auth(&self.access_token)
+            .json(&payload)
+            .send()
+            .await
+            .context("POST /me/playlists failed")?;
+
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
+            #[derive(Deserialize)]
+            struct UserIdOnly {
+                id: String,
+            }
+            let me: UserIdOnly = self.get_json("/me").await?;
+            resp = self
+                .http
+                .post(format!("{API_BASE}/users/{}/playlists", me.id))
+                .bearer_auth(&self.access_token)
+                .json(&payload)
+                .send()
+                .await
+                .context("POST /users/{id}/playlists failed")?;
+        }
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Playlist editing requires re-auth (:auth) to grant playlist-modify scopes"
+            ));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("Create playlist failed (HTTP {status}): {body}"));
+        }
+
+        let p: ApiPlaylist =
+            serde_json::from_str(&body).context("Failed to decode created playlist JSON")?;
+        let track_count = p.items.or(p.tracks).and_then(|t| t.total).unwrap_or(0);
+        let owner = p
+            .owner
+            .and_then(|o| o.display_name)
+            .unwrap_or_else(|| "You".to_string());
+        let cover_url = p.images.and_then(|imgs| imgs.into_iter().next().map(|i| i.url));
+        Ok(Playlist {
+            id: p.id,
+            name: p.name,
+            owner,
+            track_count,
+            cover_url,
+        })
+    }
+
+    pub async fn add_track_to_playlist(&self, playlist_id: &str, track_uri: &str) -> Result<()> {
+        let payload = serde_json::json!({ "uris": [track_uri] });
+        let mut resp = self
+            .http
+            .post(format!("{API_BASE}/playlists/{playlist_id}/items"))
+            .bearer_auth(&self.access_token)
+            .json(&payload)
+            .send()
+            .await
+            .context("POST /playlists/{id}/items failed")?;
+
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
+            resp = self
+                .http
+                .post(format!("{API_BASE}/playlists/{playlist_id}/tracks"))
+                .bearer_auth(&self.access_token)
+                .json(&payload)
+                .send()
+                .await
+                .context("POST /playlists/{id}/tracks failed")?;
+        }
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Playlist editing requires re-auth (:auth) to grant playlist-modify scopes"
+            ));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("Add track to playlist failed (HTTP {status}): {body}"));
+        }
+        Ok(())
+    }
+
+    pub async fn remove_track_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_uri: &str,
+    ) -> Result<()> {
+        let items_payload = serde_json::json!({ "items": [{ "uri": track_uri }] });
+        let mut resp = self
+            .http
+            .delete(format!("{API_BASE}/playlists/{playlist_id}/items"))
+            .bearer_auth(&self.access_token)
+            .json(&items_payload)
+            .send()
+            .await
+            .context("DELETE /playlists/{id}/items failed")?;
+
+        if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
+            let tracks_payload = serde_json::json!({ "tracks": [{ "uri": track_uri }] });
+            resp = self
+                .http
+                .delete(format!("{API_BASE}/playlists/{playlist_id}/tracks"))
+                .bearer_auth(&self.access_token)
+                .json(&tracks_payload)
+                .send()
+                .await
+                .context("DELETE /playlists/{id}/tracks failed")?;
+        }
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Playlist editing requires re-auth (:auth) to grant playlist-modify scopes"
+            ));
+        }
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Remove track from playlist failed (HTTP {status}): {body}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn unfollow_playlist(&self, playlist_id: &str) -> Result<()> {
+        let mut resp = self
+            .http
+            .delete(format!("{API_BASE}/playlists/{playlist_id}/followers"))
+            .bearer_auth(&self.access_token)
+            .send()
+            .await
+            .context("DELETE /playlists/{id}/followers failed")?;
+
+        if matches!(
+            resp.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            let encoded_uri = url::form_urlencoded::byte_serialize(
+                format!("spotify:playlist:{playlist_id}").as_bytes(),
+            )
+            .collect::<String>();
+            resp = self
+                .http
+                .delete(format!("{API_BASE}/me/library?uris={encoded_uri}"))
+                .bearer_auth(&self.access_token)
+                .send()
+                .await
+                .context("DELETE /me/library failed")?;
+        }
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::FORBIDDEN {
+            if body.to_ascii_lowercase().contains("scope") {
+                return Err(anyhow!(
+                    "Deleting playlists requires re-auth (:auth) to grant playlist-modify scopes"
+                ));
+            }
+            return Err(anyhow!("Delete playlist forbidden (HTTP 403): {body}"));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("Delete playlist failed (HTTP {status}): {body}"));
+        }
+        Ok(())
+    }
+
     /// Fetch a single page of Liked Songs (`/me/tracks`), returning `(tracks, total)`.
     /// Supports both 2026 `"item"` and legacy `"track"` wrapper keys.
     pub async fn liked_songs_page(&self, limit: usize, offset: usize) -> Result<(Vec<Track>, usize)> {
@@ -401,6 +580,53 @@ impl SpotifyWebApi {
     /// - `-p` mode: playlist search only (`artists` empty).
     /// - `-a` only mode: up to 20 artists + 1 page of tracks matching `artist:"..."`.
     /// - `All` / default mode: up to 5 matching artists alongside up to 30 tracks.
+    pub async fn search_tracks_page(
+        &self,
+        raw_query: &str,
+        start_offset: usize,
+    ) -> Result<(Vec<Track>, bool)> {
+        let parsed = parse_search_modifiers(raw_query);
+        if parsed.spotify_query.trim().is_empty() || parsed.artist_mode {
+            return Ok((Vec::new(), false));
+        }
+
+        let encoded = url::form_urlencoded::byte_serialize(parsed.spotify_query.as_bytes())
+            .collect::<String>();
+
+        let mut out = Vec::new();
+        let mut has_more = false;
+        let mut offset = start_offset;
+        for _ in 0..2 {
+            let path = format!("/search?q={encoded}&type=track&limit=10&offset={offset}");
+            let resp: SearchResponse = match self.get_json(&path).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if out.is_empty() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            let Some(page) = resp.tracks else {
+                has_more = false;
+                break;
+            };
+            let count = page.items.len();
+            for item in page.items.into_iter().flatten() {
+                if let Some(t) = item.into_track() {
+                    out.push(t);
+                }
+            }
+            let total = page.total.unwrap_or(0);
+            offset += count;
+            has_more = count == 10 && offset < total;
+            if !has_more {
+                break;
+            }
+        }
+        Ok((out, has_more))
+    }
+
     pub async fn search_with_artists(&self, raw_query: &str) -> Result<SearchOutput> {
         let parsed = parse_search_modifiers(raw_query);
         if parsed.spotify_query.trim().is_empty() && parsed.artist_query.trim().is_empty() {

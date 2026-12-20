@@ -5,10 +5,12 @@ mod audio_viz;
 mod bridge;
 mod cache;
 mod config;
+mod lyrics;
 mod media_controls;
 mod models;
 mod recommendations;
 mod spotify;
+mod tray;
 mod ui;
 mod viz_sims;
 
@@ -98,6 +100,10 @@ impl Write for SharedFileWriter {
 }
 
 fn main() {
+    let _single_instance = match tray::acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
     let config = AppConfig::load().expect("Failed to initialize Spotiflow configuration");
     init_logging(&config.log_path());
     let device_name = config.device_name.clone();

@@ -1,6 +1,6 @@
 use crate::models::{
-    FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, PlayHistoryEntry, Playlist, Track,
-    TrackAudioProfile,
+    FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, LyricsKind, PlayHistoryEntry, Playlist,
+    Track, TrackAudioProfile, TrackLyrics,
 };
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
@@ -121,6 +121,14 @@ impl MetadataCache {
                 day_bucket INTEGER NOT NULL,
                 seed_uri TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS track_lyrics (
+                track_uri TEXT PRIMARY KEY,
+                track_name TEXT NOT NULL,
+                artist_name TEXT NOT NULL,
+                kind_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -417,6 +425,36 @@ impl MetadataCache {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn remove_feedback(&mut self, target_uri: &str) -> Result<Option<FeedbackEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT target_uri, target_type, kind, label, created_at
+             FROM track_feedback
+             WHERE target_uri = ?1",
+        )?;
+        let mut rows = stmt.query(params![target_uri])?;
+        let found = if let Some(row) = rows.next()? {
+            let kind_raw: String = row.get(2)?;
+            Some(FeedbackEntry {
+                target_uri: row.get(0)?,
+                target_type: row.get(1)?,
+                kind: FeedbackKind::from_str(&kind_raw),
+                label: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        } else {
+            None
+        };
+        drop(rows);
+        drop(stmt);
+        if found.is_some() {
+            self.conn.execute(
+                "DELETE FROM track_feedback WHERE target_uri = ?1",
+                params![target_uri],
+            )?;
+        }
+        Ok(found)
     }
 
     /// Marker `sample_count` threshold indicating an authoritative API-sourced BPM
@@ -733,12 +771,58 @@ impl MetadataCache {
         }
         Ok(out)
     }
+
+    pub fn save_lyrics(&self, lyrics: &TrackLyrics) -> Result<()> {
+        let kind_json = serde_json::to_string(&lyrics.kind)?;
+        self.conn.execute(
+            "INSERT INTO track_lyrics (track_uri, track_name, artist_name, kind_json, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                track_name = excluded.track_name,
+                artist_name = excluded.artist_name,
+                kind_json = excluded.kind_json,
+                fetched_at = excluded.fetched_at",
+            params![
+                lyrics.track_uri,
+                lyrics.track_name,
+                lyrics.artist_name,
+                kind_json,
+                lyrics.fetched_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_lyrics(&self, track_uri: &str) -> Result<Option<TrackLyrics>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_name, artist_name, kind_json, fetched_at
+             FROM track_lyrics
+             WHERE track_uri = ?1",
+        )?;
+        let mut rows = stmt.query(params![track_uri])?;
+        if let Some(row) = rows.next()? {
+            let track_name: String = row.get(0)?;
+            let artist_name: String = row.get(1)?;
+            let kind_json: String = row.get(2)?;
+            let fetched_at: i64 = row.get(3)?;
+            let kind: LyricsKind = serde_json::from_str(&kind_json)?;
+            return Ok(Some(TrackLyrics {
+                track_uri: track_uri.to_string(),
+                track_name,
+                artist_name,
+                kind,
+                from_cache: true,
+                fetched_at,
+            }));
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::MetadataCache;
-    use crate::models::{HomeMix, HomeMixSource, Playlist, Track};
+    use crate::models::{HomeMix, HomeMixSource, LyricsKind, Playlist, Track, TrackLyrics};
 
     #[test]
     fn round_trips_playlists_and_tracks() {
@@ -809,6 +893,9 @@ mod tests {
         };
         cache.save_feedback(&fb).unwrap();
         assert_eq!(cache.load_feedback().unwrap().len(), 1);
+        assert_eq!(cache.remove_feedback(&fb.target_uri).unwrap(), Some(fb.clone()));
+        assert!(cache.load_feedback().unwrap().is_empty());
+        cache.save_feedback(&fb).unwrap();
         assert_eq!(cache.pop_latest_feedback().unwrap(), Some(fb));
         assert!(cache.load_feedback().unwrap().is_empty());
 
@@ -874,6 +961,50 @@ mod tests {
             .load_rec_playlist_snapshot("rec:daily-1", 20_000)
             .unwrap()
             .is_none());
+
+        // Lyrics cache round-trip
+        let lyrics = TrackLyrics {
+            track_uri: "spotify:track:t1".into(),
+            track_name: "Track 1".into(),
+            artist_name: "Artist".into(),
+            kind: LyricsKind::Synced(vec![crate::models::LyricLine {
+                time_ms: 12_500,
+                text: "Hello world".into(),
+            }]),
+            from_cache: false,
+            fetched_at: 1_700_000_800,
+        };
+        cache.save_lyrics(&lyrics).unwrap();
+        let loaded_lyrics = cache.load_lyrics("spotify:track:t1").unwrap().unwrap();
+        assert!(loaded_lyrics.from_cache);
+        assert_eq!(loaded_lyrics.kind, lyrics.kind);
+        assert_eq!(loaded_lyrics.fetched_at, 1_700_000_800);
+
+        // Feedback remove (Taste Manager Unblock / Unmute)
+        cache
+            .save_feedback(&crate::models::FeedbackEntry {
+                target_uri: "spotify:track:bad1".into(),
+                target_type: "track".into(),
+                kind: crate::models::FeedbackKind::Dislike,
+                label: "Bad Track".into(),
+                created_at: 1_700_000_900,
+            })
+            .unwrap();
+        cache
+            .save_feedback(&crate::models::FeedbackEntry {
+                target_uri: "artist:muted".into(),
+                target_type: "artist".into(),
+                kind: crate::models::FeedbackKind::MuteArtist,
+                label: "Muted Artist".into(),
+                created_at: 1_700_000_901,
+            })
+            .unwrap();
+        let removed = cache.remove_feedback("spotify:track:bad1").unwrap().unwrap();
+        assert_eq!(removed.label, "Bad Track");
+        assert!(cache.remove_feedback("spotify:track:missing").unwrap().is_none());
+        let remaining_fb = cache.load_feedback().unwrap();
+        assert_eq!(remaining_fb.len(), 1);
+        assert_eq!(remaining_fb[0].target_uri, "artist:muted");
 
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);

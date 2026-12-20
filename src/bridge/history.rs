@@ -1,0 +1,240 @@
+use super::mixes::unix_now;
+use super::SharedCache;
+use crate::audio_viz::AudioVizTap;
+use crate::cache::MetadataCache;
+use crate::models::{
+    CoreEvent, FeedbackEntry, FeedbackKind, PlayHistoryEntry, Track, TrackAudioProfile,
+};
+use crate::recommendations::{classify_play, RecEngineData};
+use crate::spotify::api::SpotifyWebApi;
+use crate::spotify::player::fetch_radio_tracks_via_librespot;
+use async_channel::Sender as EventSender;
+use librespot::core::session::Session;
+use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Merges local SQLite `play_history` (most recent first) on top of Spotify Web API / cached
+/// `recent` tracks, deduplicating by URI and relink-safe track identity.
+pub(crate) fn merge_recent_tracks(
+    history: &[PlayHistoryEntry],
+    fallback_recent: &[Track],
+    limit: usize,
+) -> Vec<Track> {
+    let mut out: Vec<Track> = Vec::with_capacity(limit);
+    for entry in history {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|existing| existing.matches_playback(&entry.track)) {
+            out.push(entry.track.clone());
+        }
+    }
+    for track in fallback_recent {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|existing| existing.matches_playback(track)) {
+            out.push(track.clone());
+        }
+    }
+    out
+}
+
+pub(super) fn build_merged_recent_from_cache(
+    cache: &MetadataCache,
+    api_recent: Option<&[Track]>,
+    limit: usize,
+) -> Vec<Track> {
+    let history = cache.load_play_history(limit * 2).unwrap_or_default();
+    let fallback: Vec<Track> = match api_recent {
+        Some(slice) => slice.to_vec(),
+        None => cache.load_tracks("recent").unwrap_or_default(),
+    };
+    merge_recent_tracks(&history, &fallback, limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn finalize_played_track(
+    prev_track: Track,
+    started_at: i64,
+    started_inst: std::time::Instant,
+    pending_user_skip: bool,
+    reached_end_of_track: bool,
+    context_uri: &Option<String>,
+    last_completed_seeds: &mut Vec<Track>,
+    viz_tap: &Arc<AudioVizTap>,
+    cache: &SharedCache,
+    event_tx: &EventSender<CoreEvent>,
+    now_s: i64,
+) {
+    let listened_ms = started_inst
+        .elapsed()
+        .as_millis()
+        .min(u32::MAX as u128) as u32;
+    if listened_ms < 2_500 && !reached_end_of_track {
+        viz_tap.reset_passive_profile();
+        return;
+    }
+
+    let (mut completed, mut skipped_early) =
+        classify_play(listened_ms, prev_track.duration_ms, pending_user_skip);
+    if reached_end_of_track {
+        completed = true;
+        skipped_early = false;
+    }
+
+    let entry = PlayHistoryEntry {
+        track: prev_track.clone(),
+        started_at,
+        listened_ms: listened_ms.max(if reached_end_of_track {
+            prev_track.duration_ms
+        } else {
+            0
+        }),
+        completed,
+        skipped_early,
+        source_context: context_uri
+            .clone()
+            .unwrap_or_else(|| "queue".to_string()),
+    };
+
+    if completed && !skipped_early {
+        last_completed_seeds.push(prev_track.clone());
+        if last_completed_seeds.len() > 5 {
+            last_completed_seeds.remove(0);
+        }
+    }
+
+    let passive_prof = viz_tap.take_passive_profile();
+    let mut saved_bpm: Option<(String, u16)> = None;
+    let mut updated_recent: Option<Vec<Track>> = None;
+
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(ref mut c) = *guard {
+            let _ = c.record_play(&entry);
+            let merged = build_merged_recent_from_cache(c, None, 50);
+            let _ = c.save_tracks("recent", &merged);
+            updated_recent = Some(merged);
+
+            if let Some((bpm, energy, bass, mid, treble, sample_count)) = passive_prof {
+                if listened_ms >= 15_000 {
+                    let _ = c.upsert_audio_profile(&TrackAudioProfile {
+                        track_uri: prev_track.uri.clone(),
+                        bpm,
+                        energy,
+                        bass,
+                        mid,
+                        treble,
+                        sample_count,
+                        updated_at: now_s,
+                    });
+                    if bpm >= 50.0 {
+                        saved_bpm = Some((prev_track.uri.clone(), bpm.round() as u16));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(recent) = updated_recent {
+        let _ = event_tx.send(CoreEvent::RecentTracksLoaded(recent)).await;
+    }
+    if let Some((uri, bpm_u16)) = saved_bpm {
+        let _ = event_tx
+            .send(CoreEvent::TrackMetadataSynced {
+                track_bpms: vec![(uri, bpm_u16)],
+                artist_genres: Vec::new(),
+            })
+            .await;
+    }
+}
+
+pub(super) fn load_rec_data_from_cache(c: &MetadataCache) -> RecEngineData {
+    let audio_profiles = c
+        .load_audio_profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.track_uri.clone(), p))
+        .collect();
+    RecEngineData {
+        history: c.load_play_history(800).unwrap_or_default(),
+        feedback: c.load_feedback().unwrap_or_default(),
+        audio_profiles,
+        artist_genres: c.load_artist_genres().unwrap_or_default(),
+        liked_tracks: c.load_tracks("liked").unwrap_or_default(),
+        top_tracks: c.load_tracks("top").unwrap_or_default(),
+        recent_tracks: c.load_tracks("recent").unwrap_or_default(),
+        candidates: c.load_rec_candidates(800).unwrap_or_default(),
+    }
+}
+
+pub(super) fn feedback_event_from_entries(entries: &[FeedbackEntry]) -> CoreEvent {
+    let mut disliked_uris = Vec::new();
+    let mut muted_artists = Vec::new();
+    for e in entries {
+        match e.kind {
+            FeedbackKind::Dislike => disliked_uris.push(e.target_uri.clone()),
+            FeedbackKind::MuteArtist => muted_artists.push(e.label.clone()),
+        }
+    }
+    CoreEvent::FeedbackUpdated {
+        disliked_uris,
+        muted_artists,
+        entries: entries.to_vec(),
+        can_undo: !entries.is_empty(),
+    }
+}
+
+pub(super) fn spawn_autoplay_fetch(
+    seed: Track,
+    exclude_uris: HashSet<String>,
+    session_opt: Option<Session>,
+    web_api_opt: Option<SpotifyWebApi>,
+    cache: SharedCache,
+    live_vibe: Option<(u16, f32)>,
+    autoplay_tx: UnboundedSender<(String, Vec<Track>)>,
+) {
+    tokio::spawn(async move {
+        let mut raw_candidates = Vec::new();
+        if let Some(ref sess) = session_opt {
+            raw_candidates = fetch_radio_tracks_via_librespot(sess, &seed, 20).await;
+            if !raw_candidates.is_empty() {
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some(ref mut c) = *guard {
+                        let _ = c.save_rec_candidates(
+                            &seed.uri,
+                            "autoplay_radio",
+                            &raw_candidates,
+                            unix_now(),
+                        );
+                    }
+                }
+            }
+        }
+        if raw_candidates.is_empty() {
+            if let Some(ref api) = web_api_opt {
+                if let Ok(sim) = api.similar_tracks(&seed, 16).await {
+                    raw_candidates = sim;
+                }
+            }
+        }
+
+        let ranked = if let Ok(guard) = cache.lock() {
+            if let Some(ref c) = *guard {
+                let data = load_rec_data_from_cache(c);
+                let vibe_tuple = live_vibe.and_then(|(bpm, energy)| {
+                    (bpm > 0 || energy > 0.01)
+                        .then_some((bpm as f32, energy, energy * 0.9, energy * 0.8, energy * 0.6))
+                });
+                data.rank_autoplay_candidates(&raw_candidates, &exclude_uris, unix_now(), vibe_tuple, 8)
+            } else {
+                raw_candidates.into_iter().take(8).collect()
+            }
+        } else {
+            raw_candidates.into_iter().take(8).collect()
+        };
+
+        let _ = autoplay_tx.send((seed.name, ranked));
+    });
+}

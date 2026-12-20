@@ -15,7 +15,7 @@ const TOKEN_ENDPOINT: &str = "https://accounts.spotify.com/api/token";
 const AUTHORIZE_ENDPOINT: &str = "https://accounts.spotify.com/authorize";
 
 const WEB_API_SCOPES: &str =
-    "user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-top-read";
+    "user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-recently-played user-top-read";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedWebToken {
