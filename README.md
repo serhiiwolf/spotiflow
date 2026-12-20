@@ -10,11 +10,15 @@ A lightweight, keyboard-first native Windows Spotify desktop client built with *
 - **Spotify Connect Devices (`d` / `:devices`):** Inspect active devices and transfer playback directly from the keyboard or the top bar.
 - **Keyboard-First UI & EN/UK Layouts:** Vim-style navigation (`h/j/k/l`), Command Palette (`:`), and an in-app Manual (`?` / `:man`). Shortcuts and colon commands work seamlessly on both English and Ukrainian keyboard layouts (e.g., `м`, `в`, `і`, `к`, `:рщьу`).
 - **3 Built-In Color Themes (`t` / `T` / `:theme`):** `Gruvbox Material Dark`, `Gruvbox Material Light`, and `Red Bull Suzuka`.
+- **Synced Lyrics (`L` / `:lyrics`):** Live LRC lyrics fetched from `lrclib.net` (no Spotify Dev Mode limits) with SQLite caching, active line highlighting, auto-scroll, click-to-seek, timing offset (`[` / `]`, ±250 ms), and plain-text / instrumental fallbacks.
+- **Playlist Editing & Track Context Menu:** Create playlists (`Sidebar +` / `:pl new <name>`), add tracks via the `Add to playlist` picker (`P` / `:pl-add`), remove tracks (`Del`) or delete owned playlists (`Delete` button in header / `:pl delete`), and right-click (or click `⋯`) any track for quick actions (`Play next`, `Add to queue`, `Add to playlist`, `Start radio`, `Go to artist`).
+- **Windows System Tray & Single-Instance Guard:** Native tray icon with playback menu (`Show`, `Play/Pause`, `Next`, `Prev`, `Quit`), `Minimize to tray` toggle in Settings, and automatic window focus on relaunch.
+- **Queue Management & Smooth Scrubbing:** Add (`Q` / `:queue-add`), remove (`Del`), clear (`:queue-clear`), and reorder upcoming tracks (`Shift+J`/`Shift+K`, `Shift+↑/↓`, or drag the `⋮⋮` handle); continuous drag-to-scrub with hover timestamp preview and mouse-wheel volume control.
+- **Unified Search (Search v2):** Single search input in the TopBar (`/` or `Ctrl+K`) with filter chips (`All`, `-s`, `-a`, `-p`, `-b`), `Load more` pagination, and full cursor editing (`←/→`, `Home/End`, `Ctrl+Backspace`, `Ctrl+U/K`).
 - **Home v2 & Local Recommendation Engine:**
   - Personalized radio mixes via `librespot` `spclient`, **Local Discover Weekly** (`:discover`), **Daily Mix** (`:daily`), and BPM/energy-matched **Mood mixes** (`:mood focus|energy|chill|night|match`).
   - **Smart Queue / Autoplay** (`a` / `:autoplay`), **Instant Flow** (`F` / `:flow`), **Seed Radio** (`g` / `:seed`), and similar track queuing (`R` / `:similar`).
-  - Local SQLite **Taste Profile** (`:taste`) powered by listening history, track dislikes (`x` / `:dislike`), and muted artists (`:mute-artist`).
-- **Unified Search (Search v2):** Single search input in the TopBar (`/` or `Ctrl+K`) with filter chips (`All`, `-s`, `-a`, `-p`, `-b`).
+  - Local SQLite **Taste Profile** (`:taste`) and **Taste Manager** in Settings to view and unblock individual disliked tracks (`x` / `:dislike`) or muted artists (`:mute-artist`).
 - **Fullscreen Audio Visualizer (`v` / `:viz`):**
   - **9 GPU Modes:** `1 Spectrum`, `2 Waveform`, `3 Radial`, `4 Flow` (5 morphing parametric shapes), `5 Plasma` (5 wave interference formulas), `6 Black Hole` (relativistic accretion disk), `7 Fractal` (8-fold kaleidoscope with inverted concave fisheye), `8 Fluid` (Navier-Stokes simulation with 5 emitter physics), `9 Reaction` (Gray-Scott reaction-diffusion with 5 Turing regimes).
   - **Song-Adaptive DNA:** Each track deterministically selects mathematical formulas for `Plasma`, `Fluid`, and `Reaction`.
@@ -100,25 +104,31 @@ The full interactive reference is always available inside the app via `?` or `:m
 |---|---|
 | `Space` | Play / Pause (`:play`) |
 | `n` / `>` · `p` / `<` | Next / Previous track (`:next` / `:prev`) |
-| `h` / `l` · `←` / `→` | Seek ±10s (`Shift+←/→` in Visualizer, `:seek`) |
-| `+` / `-` | Volume ±5% (`:v <0-100|+10>`) |
+| `h` / `l` · `←` / `→` | Seek ±10s · Drag scrubber with hover timestamp preview (`:seek`) |
+| `+` / `-` · Mouse Wheel | Volume ±5% · Drag volume bar or scroll wheel over volume (`:v <0-100\|+10>`) |
 | `m` | Mute / Unmute audio (`:mute` / `:unmute`) |
 | `f` · `x` | Like (`:like`) / Dislike track (`:dislike`) |
+| `L` | Toggle Synced Lyrics (`:lyrics`; inside Lyrics: `j/k` scroll, `Enter` seek, `g` resume sync, `[` / `]` ±250 ms offset, `r` refetch) |
 | `a` | Toggle endless Smart Queue (`:autoplay`) |
 | `s` · `r` | Toggle Shuffle / Cycle Repeat |
 | `d` | Spotify Connect Devices (`j/k` + `Enter`, `:devices`) |
 | `F` · `g` | Instant Flow (`:flow`) / Seed Radio (`:seed`) |
 | `Ctrl+P` | Start / Stop built-in `librespot` engine (`:player`) |
 
-### Navigation & Library
+### Navigation, Queue & Text Editing
 | Key | Action |
 |---|---|
 | `1` `2` `3` `4` `5` | Home · Liked · Playlists · Queue · Recent |
-| `,` (or `б`) | Open Settings (`:settings`) |
-| `j` / `k` · `↑` / `↓` | Move cursor in lists and menus |
+| `,` (or `б`) | Open Settings & Taste Manager (`:settings`) |
+| `j` / `k` · `↑` / `↓` | Move cursor in lists, lyrics, and menus |
+| `P` · Right-click / `⋯` | Open `Add to playlist` picker (`:pl-add`) · Track context menu (`Play next`, `Queue`, `Playlist`, `Radio`) |
+| `Q` · `Del` | Add selected track to Queue (`:queue-add`) / Remove from Queue or owned playlist |
+| `Shift+J` / `Shift+K` · `⋮⋮` drag | Reorder upcoming tracks in Queue (`Shift+↑/↓` or drag handle) |
+| `Backspace` | Navigate back (Artist / Album / Lyrics) |
 | `h` / `l` · `Tab` | Move across Home grid / Cycle Home filters |
-| `Enter` / `Shift+Enter` | Open mix/playlist or play track / Play selected Home mix immediately |
-| `/` or `Ctrl+K` | Focus TopBar search (`Ctrl+L` to clear) |
+| `Enter` / `Shift+Enter` | Open mix/playlist, play track, or seek lyric / Play selected Home mix immediately |
+| `/` or `Ctrl+K` | Focus TopBar search (`Ctrl+L` clear) |
+| `←/→` · `Ctrl+←/→` · `Home`/`End` · `Ctrl+Backspace` | Full cursor editing in Search, Command Palette & Client ID (`Ctrl+U/K` line kill) |
 | `R` · `Ctrl+R` | Queue similar tracks (`:similar`) / Sync library (`:sync`) |
 | `t` / `T` · `b` | Theme menu / Cycle theme / Spotiflow brand menu (`Recent`, `Top Tracks`) |
 
@@ -130,14 +140,16 @@ The full interactive reference is always available inside the app via `?` or `:m
 | `[` / `]` · `←` / `→` | Previous / Next visualizer mode |
 | `q` · `{` / `}` | Toggle `Normal`/`Extra` quality · Adjust sync delay ±20 ms |
 | `F11` | Toggle native fullscreen (`:fs`) |
-| `:` | Open Vim-style Command Palette |
-| `?` · `Esc` | Toggle Manual (`:man`) / Close active overlay |
+| `:` · `Tab` · `Alt+↑/↓` | Open Command Palette · Autocomplete · Command history (`Ctrl+P/N`) |
+| `?` · `Esc` | Toggle Manual (`:man`) / Close active overlay or Lyrics |
 | `Ctrl+Q` | Quit Spotiflow (`:quit`) |
 
 ### Command Palette (`:`)
 | Command | Description |
 |---|---|
-| `:man` | Open Keybindings & Command Manual |
+| `:lyrics` | Toggle synced LRCLIB lyrics for the active track (`L`) |
+| `:queue-add` · `:queue-clear` | Add selected track to queue (`Q`) or clear upcoming queue |
+| `:man` | Open Keybindings & Command Manual (`?`) |
 | `:discover` · `:daily` | Open Local Discover Weekly / Daily Mix 01 |
 | `:mood <preset>` | Play BPM & energy matched Mood mix (`focus`, `energy`, `chill`, `night`, `match`) |
 | `:autoplay [on\|off\|now]` | Toggle Smart Queue or fill queue immediately |
@@ -146,8 +158,9 @@ The full interactive reference is always available inside the app via `?` or `:m
 | `:viz [1-9\|extra\|normal]` | Launch visualizer, switch mode, or set quality |
 | `:viz sync <ms\|+20>` | Adjust speaker-sync delay (default `480`) |
 | `:theme <name\|next>` | Switch color scheme (`gruvbox-dark`, `gruvbox-light`, `redbull-suzuka`) |
-| `:pl <query\|refresh>` | Jump to playlist or refresh list |
+| `:pl <query\|new <name>\|delete\|refresh>` | Jump to playlist, create new, delete open owned playlist, or refresh |
+| `:pl-add` | Open `Add to playlist` picker for selected/playing track (`P`) |
 | `:home [all\|foryou\|moods\|top\|artists\|refresh]` | Jump to Home, filter mixes, or refresh seeds |
 | `:seek <+10\|-10\|1:30>` · `:v <0-100\|+10>` | Seek playback or set volume |
 | `:flow` · `:seed` · `:similar <n>` | Instant Flow, Seed Radio, or queue similar tracks |
-| `:auth` · `:sync` · `:fs` · `:quit` | Re-authenticate, sync playlists, fullscreen, quit |
+| `:logout` · `:auth` · `:sync` · `:fs` · `:quit` | Sign out, re-authenticate, sync playlists, fullscreen, quit |
