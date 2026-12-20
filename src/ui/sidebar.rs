@@ -211,22 +211,50 @@ impl SpotiflowApp {
                                     )
                                     .child(
                                         div()
-                                            .id("sidebar-refresh-playlists")
-                                            .size(px(18.0))
-                                            .rounded(px(4.0))
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme.surface_elevated))
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.bridge.send(UiCommand::LoadPlaylists);
-                                            }))
+                                            .gap(px(4.0))
                                             .child(
-                                                svg()
-                                                    .path("icons/refresh.svg")
-                                                    .size(px(14.0))
-                                                    .text_color(theme.text_muted),
+                                                div()
+                                                    .id("sidebar-create-playlist")
+                                                    .size(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(14.0))
+                                                    .text_color(theme.text_muted)
+                                                    .hover(|s| {
+                                                        s.bg(theme.surface_elevated)
+                                                            .text_color(theme.accent_primary)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.focus_handle.focus(window);
+                                                        this.open_create_playlist(cx);
+                                                    }))
+                                                    .child("+"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sidebar-refresh-playlists")
+                                                    .size(px(18.0))
+                                                    .rounded(px(4.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.surface_elevated))
+                                                    .on_click(cx.listener(|this, _, _, _| {
+                                                        this.bridge.send(UiCommand::LoadPlaylists);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/refresh.svg")
+                                                            .size(px(14.0))
+                                                            .text_color(theme.text_muted),
+                                                    ),
                                             ),
                                     ),
                             )

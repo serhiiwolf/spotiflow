@@ -1,5 +1,5 @@
 use crate::models::{ConnectionState, NavSection};
-use crate::ui::app::{InputMode, OverlayKind, SpotiflowApp};
+use crate::ui::app::{format_with_cursor, InputMode, OverlayKind, SpotiflowApp};
 use crate::ui::components::{chrome_kbd_badge, MONO_FONT};
 use gpui::{div, prelude::*, px, svg, Context, FontWeight, SharedString, WindowControlArea};
 
@@ -24,11 +24,7 @@ impl SpotiflowApp {
 
         let search_active = self.input_mode == InputMode::Search;
         let top_bar_text = if search_active {
-            if self.search_query.is_empty() {
-                "|".to_string()
-            } else {
-                format!("{}|", self.search_query)
-            }
+            format_with_cursor(&self.search_query, self.search_cursor)
         } else if !self.search_query.is_empty() && self.active_section == NavSection::Search {
             self.search_query.clone()
         } else {

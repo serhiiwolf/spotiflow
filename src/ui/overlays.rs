@@ -1,10 +1,14 @@
 use crate::models::{ConnectionState, NavSection, UiCommand};
-use crate::ui::app::{OverlayKind, SpotiflowApp};
+use crate::ui::app::{format_with_cursor, OverlayKind, SpotiflowApp};
 use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
 use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
-pub const COMMAND_HINTS: [(&str, &str, &str); 24] = [
+pub const COMMAND_HINTS: [(&str, &str, &str); 28] = [
+    (":pl new <name>", "Create a new private Spotify playlist", "pl new "),
+    (":pl delete", "Delete the currently open owned playlist", "pl delete"),
+    (":pl-add", "Add selected or playing track to a playlist (P)", "pl-add"),
+    (":lyrics", "Toggle synced lyrics for the current track (L)", "lyrics"),
     (":queue-add", "Add selected track to playback queue (Q)", "queue-add"),
     (":queue-clear", "Clear upcoming tracks from playback queue", "queue-clear"),
     (":logout", "Sign out and clear saved Spotify tokens", "logout"),
@@ -59,6 +63,15 @@ impl SpotiflowApp {
             OverlayKind::Manual => Some(self.render_manual_overlay(cx).into_any_element()),
             OverlayKind::CommandPalette => {
                 Some(self.render_command_palette_overlay(cx).into_any_element())
+            }
+            OverlayKind::AddToPlaylist => {
+                Some(self.render_add_to_playlist_overlay(cx).into_any_element())
+            }
+            OverlayKind::CreatePlaylist => {
+                Some(self.render_create_playlist_overlay(cx).into_any_element())
+            }
+            OverlayKind::TrackContextMenu => {
+                Some(self.render_track_context_menu_overlay(cx).into_any_element())
             }
             OverlayKind::Visualizer => Some(
                 self.render_visualizer_overlay(is_fullscreen, cx)
@@ -405,7 +418,7 @@ impl SpotiflowApp {
     /// Figma `Overlay — Command Palette (:)` (`14:1081`, 560px width)
     fn render_command_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let display_cmd = format!("{}|", self.command_input);
+        let display_cmd = format_with_cursor(&self.command_input, self.command_cursor);
 
         let filtered_hints = filtered_command_hints(&self.command_input);
         let active_ix = if filtered_hints.is_empty() {
@@ -442,6 +455,8 @@ impl SpotiflowApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.command_input = fill_str.clone();
+                    this.command_cursor = this.command_input.len();
+                    this.command_history_index = None;
                     this.overlay_cursor = 0;
                     cx.notify();
                 }))
@@ -980,44 +995,52 @@ impl SpotiflowApp {
                 .children(items)
         };
 
-        const PLAYBACK_KEYS: [(&str, &str); 11] = [
+        const PLAYBACK_KEYS: [(&str, &str); 12] = [
             ("Space", "Play / Pause current track (:play)"),
             ("n/> · p/<", "Next / Previous track (:next / :prev)"),
-            ("h/l · ←/→", "Seek ±10s (Shift+←/→ in Viz, :seek)"),
-            ("+ / -", "Adjust volume ±5% (:v <0-100|+10>)"),
+            ("h/l · ←/→", "Seek ±10s · Drag scrubber w/ hover time (:seek)"),
+            ("+ / - · Wheel", "Volume ±5% · Drag or scroll over volume (:v)"),
             ("m", "Mute / Unmute audio (:mute / :unmute)"),
             ("f · x", "Like (:like) / Dislike track (:dislike)"),
+            ("L", "Toggle Synced Lyrics (:lyrics · [ / ] offset · g sync)"),
             ("a", "Toggle endless Smart Queue (:autoplay)"),
-            ("s · r", "Toggle Shuffle / Cycle Repeat (incl. Viz)"),
+            ("s · r", "Shuffle / Repeat (in Lyrics: r refetches LRCLIB)"),
             ("d", "Spotify Connect Devices (j/k+Enter, :devices)"),
             ("F · g", "Instant Flow (:flow) / Seed Radio (:seed)"),
             ("Ctrl+P", "Start / Stop built-in player (:player)"),
         ];
 
-        const NAV_KEYS: [(&str, &str); 9] = [
+        const NAV_KEYS: [(&str, &str); 12] = [
             ("1 2 3 4 5", "Home · Liked · Playlists · Queue · Recent"),
-            (",  (б)", "Open Settings (:settings)"),
-            ("j / k  ↑↓", "Move cursor (Tracks, Playlists, Menus)"),
+            (",  (б)", "Open Settings, Tray & Taste Manager (:settings)"),
+            ("j / k  ↑↓", "Move cursor (Tracks, Playlists, Lyrics, Menus)"),
+            ("P · RMB / ⋯", "Add to playlist (:pl-add) · Track context menu"),
+            ("Q · Del", "Queue track (:queue-add) / Remove (Queue/Owned)"),
+            ("Shift+J/K", "Reorder Queue (or drag ⋮⋮ handle with mouse)"),
+            ("Backspace", "Navigate back (Artist / Album / Lyrics)"),
             ("h/l · Tab", "Home grid move / Cycle Home filters"),
-            ("Enter", "Open mix/playlist / Play selected track"),
+            ("Enter", "Open / Play track / Seek selected lyric line"),
             ("Shift+Enter", "Play selected Home mix immediately"),
-            ("/  Ctrl+K", "Focus TopBar search (Ctrl+L clear)"),
-            ("R · Ctrl+R", "Shuffle/Similar (:similar) / Sync (:sync)"),
-            ("t / T · b", "Theme menu / Cycle theme / Brand menu"),
+            ("/  Ctrl+K", "Focus Search (←/→, Home/End, Ctrl+Bksp, Ctrl+L)"),
+            ("R · t/T · b", "Similar (:similar) · Themes · Brand menu"),
         ];
 
-        const VIZ_KEYS: [(&str, &str); 8] = [
+        const VIZ_KEYS: [(&str, &str); 9] = [
             ("v", "Toggle fullscreen Audio Visualizer (:viz)"),
             ("1 – 9", "Switch visualizer mode (in Viz)"),
             ("[ / ]  ←→", "Previous / Next visualizer mode"),
             ("q · { / }", "Toggle Normal/Extra · Sync delay ±20ms"),
             ("F11", "Toggle native fullscreen (:fs)"),
-            (":", "Open Vim-style Command Palette"),
+            (": · Tab", "Command Palette · Autocomplete command"),
+            ("Alt+↑/↓", "Command history (or Ctrl+P/N, ↑ on empty)"),
             ("? · Esc", "Toggle Manual (:man) / Close overlay"),
             ("Ctrl+Q", "Quit Spotiflow (:quit) · Ctrl+Shift+A Auth"),
         ];
 
-        const CMD_KEYS: [(&str, &str); 12] = [
+        const CMD_KEYS: [(&str, &str); 14] = [
+            (":lyrics", "Toggle synced LRCLIB lyrics for active track (L)"),
+            (":queue-add", "Add selected track to playback queue (Q)"),
+            (":queue-clear", "Clear upcoming tracks from playback queue"),
             (":man", "Open Keybindings & Command Manual (?)"),
             (":discover · :daily", "Open Local Discover Weekly / Daily Mix 01"),
             (":mood <preset>", "focus | energy | chill | night | match"),
@@ -1027,9 +1050,8 @@ impl SpotiflowApp {
             (":viz [1-9|extra]", "Launch visualizer, mode, or quality"),
             (":viz sync <ms>", "Adjust speaker-sync delay (default 480)"),
             (":theme <name|next>", "gruvbox-dark | gruvbox-light | redbull-suzuka"),
-            (":pl <name|refresh>", "Jump to playlist or refresh list (:sync)"),
-            (":home <filter>", "all | foryou | moods | top | artists | refresh"),
-            (":flow · :seed", "Instant Flow / Seed Radio / :auth / :similar"),
+            (":pl <name|new|delete>", "Jump, :pl new <name>, :pl delete, or :pl-add"),
+            (":logout · :auth", "Sign out & clear tokens · Re-auth Spotify"),
         ];
 
         div()
@@ -1202,5 +1224,728 @@ impl SpotiflowApp {
                             ),
                     ),
             )
+    }
+
+    fn render_add_to_playlist_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let track = self.target_track_for_menu.clone();
+        let track_sub = track
+            .as_ref()
+            .map(|t| format!("{} · {}", t.name, t.artists))
+            .unwrap_or_else(|| "Select a playlist".to_string());
+        let owned = self.owned_playlists_filtered(&self.playlist_modal_input);
+        let active_ix = if owned.is_empty() {
+            0
+        } else {
+            self.overlay_cursor.min(owned.len() - 1)
+        };
+        let input_display = if self.playlist_modal_input.is_empty() {
+            "Filter or create playlist... |".to_string()
+        } else {
+            format_with_cursor(&self.playlist_modal_input, self.playlist_modal_cursor)
+        };
+        let input_is_empty = self.playlist_modal_input.is_empty();
+        let create_label = if self.playlist_modal_input.trim().is_empty() {
+            "+ Create new playlist and add track".to_string()
+        } else {
+            format!(
+                "+ Create \"{}\" and add track",
+                self.playlist_modal_input.trim()
+            )
+        };
+
+        let rows = owned.into_iter().take(8).enumerate().map(|(ix, pl)| {
+            let is_selected = ix == active_ix;
+            let pl_id = pl.id.clone();
+            let pl_name = pl.name.clone();
+            let click_track = track.clone();
+            div()
+                .id(("add-pl-row", ix))
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .bg(if is_selected {
+                    theme.surface_elevated
+                } else {
+                    theme.surface_canvas
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme.accent_primary
+                } else {
+                    theme.surface_canvas
+                })
+                .hover(|s| s.bg(theme.surface_elevated))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(ref t) = click_track {
+                        this.bridge.send(UiCommand::AddTrackToPlaylist {
+                            playlist_id: pl_id.clone(),
+                            playlist_name: pl_name.clone(),
+                            track: t.clone(),
+                        });
+                    }
+                    this.close_overlays(cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(theme.text_primary)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(SharedString::from(pl.name)),
+                        )
+                        .when(is_selected, |d| {
+                            d.child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("Owned · {} tracks", pl.track_count)),
+                            )
+                        }),
+                )
+                .child(if is_selected {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.0))
+                                .text_color(theme.accent_primary)
+                                .child("Add"),
+                        )
+                        .child(kbd_badge("↵", &theme))
+                        .into_any_element()
+                } else {
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(format!("{} tracks", pl.track_count))
+                        .into_any_element()
+                })
+        });
+
+        let create_track = track.clone();
+        let create_name_raw = self.playlist_modal_input.trim().to_string();
+
+        div()
+            .id("overlay-backdrop-add-playlist")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0000008C))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_overlays(cx);
+            }))
+            .child(
+                div()
+                    .id("add-playlist-modal")
+                    .w(px(480.0))
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .shadow_xl()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("Add to playlist"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .child(SharedString::from(track_sub)),
+                                    ),
+                            )
+                            .child(kbd_badge("Esc", &theme)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_canvas)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.0))
+                            .text_color(if input_is_empty {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(SharedString::from(input_display)),
+                    )
+                    .child(div().flex().flex_col().gap(px(6.0)).children(rows))
+                    .child(
+                        div()
+                            .id("add-pl-create-new")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_canvas)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .hover(|s| s.border_color(theme.accent_primary))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(ref t) = create_track {
+                                    let name = if create_name_raw.is_empty() {
+                                        format!("{} Mix", t.name)
+                                    } else {
+                                        create_name_raw.clone()
+                                    };
+                                    this.bridge.send(UiCommand::CreatePlaylist {
+                                        name,
+                                        is_public: false,
+                                        initial_track: Some(t.clone()),
+                                    });
+                                }
+                                this.close_overlays(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_primary)
+                                    .child(SharedString::from(create_label)),
+                            )
+                            .child(kbd_badge("Ctrl+↵", &theme)),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("↑/↓ move · Enter add · Type to filter · Esc close"),
+                    ),
+            )
+    }
+
+    fn render_create_playlist_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let is_public = self.playlist_create_public;
+        let input_empty = self.playlist_modal_input.is_empty();
+        let display = if input_empty {
+            "Playlist name... |".to_string()
+        } else {
+            format_with_cursor(&self.playlist_modal_input, self.playlist_modal_cursor)
+        };
+        let can_submit = !self.playlist_modal_input.trim().is_empty();
+
+        div()
+            .id("overlay-backdrop-create-playlist")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0000008C))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_overlays(cx);
+            }))
+            .child(
+                div()
+                    .id("create-playlist-modal")
+                    .w(px(460.0))
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_panel)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .shadow_xl()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Create playlist"),
+                            )
+                            .child(kbd_badge("Esc", &theme)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_canvas)
+                            .border_1()
+                            .border_color(theme.accent_primary)
+                            .font_family(MONO_FONT)
+                            .text_size(px(13.0))
+                            .text_color(if input_empty {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(SharedString::from(display)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .p(px(4.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_canvas)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("create-pl-private")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(if !is_public {
+                                                theme.surface_elevated
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .text_color(if !is_public {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.playlist_create_public = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Private"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("create-pl-public")
+                                            .px(px(12.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_public {
+                                                theme.surface_elevated
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .text_color(if is_public {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.playlist_create_public = true;
+                                                cx.notify();
+                                            }))
+                                            .child("Public"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("create-pl-cancel")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_canvas)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.close_overlays(cx);
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("create-pl-submit")
+                                            .px(px(14.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if can_submit {
+                                                theme.accent_primary
+                                            } else {
+                                                theme.surface_elevated
+                                            })
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if can_submit {
+                                                theme.text_on_accent
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let name = this.playlist_modal_input.trim().to_string();
+                                                if !name.is_empty() {
+                                                    this.bridge.send(UiCommand::CreatePlaylist {
+                                                        name,
+                                                        is_public: this.playlist_create_public,
+                                                        initial_track: None,
+                                                    });
+                                                    this.close_overlays(cx);
+                                                }
+                                            }))
+                                            .child("Create playlist"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("Tab toggle visibility · Enter create · Esc cancel"),
+                    ),
+            )
+    }
+
+    fn render_track_context_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme();
+        let Some(track) = self.target_track_for_menu.clone() else {
+            return div().into_any_element();
+        };
+        let is_liked = self.liked_uris.contains(&track.uri);
+        let owned_playlist_id = match &self.active_section {
+            NavSection::Playlist { id, .. } if self.is_owned_playlist(id) => Some(id.clone()),
+            _ => None,
+        };
+        let is_queue_removable = self.active_section == NavSection::Queue
+            && self.target_track_row_index.map(|i| i >= 1).unwrap_or(false);
+        let queue_row_ix = self.target_track_row_index;
+
+        let menu_item = |id: &'static str,
+                         label: &'static str,
+                         hint: &'static str,
+                         danger: bool,
+                         on_click: Box<dyn Fn(&mut SpotiflowApp, &mut Context<SpotiflowApp>)>| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(theme.surface_elevated))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    on_click(this, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(if danger {
+                            theme.accent_liked
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(label),
+                )
+                .when(!hint.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.0))
+                            .text_color(if danger {
+                                theme.accent_liked
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(hint),
+                    )
+                })
+        };
+
+        let t_next = track.clone();
+        let t_queue = track.clone();
+        let t_pl = track.clone();
+        let t_radio = track.clone();
+        let t_artist = track
+            .artists
+            .split(',')
+            .next()
+            .unwrap_or(&track.artists)
+            .trim()
+            .to_string();
+        let t_like_uri = track.uri.clone();
+        let t_dislike = track.clone();
+        let t_rem_uri = track.uri.clone();
+        let t_rem_name = track.name.clone();
+
+        let mut card = div()
+            .id("track-context-menu-card")
+            .w(px(272.0))
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_panel)
+            .border_1()
+            .border_color(theme.border_default)
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .mb(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(SharedString::from(track.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(SharedString::from(track.artists.clone())),
+                    ),
+            )
+            .child(menu_item(
+                "ctx-play-next",
+                "Play next",
+                "Queue top",
+                false,
+                Box::new(move |this, cx| {
+                    this.bridge.send(UiCommand::PlayNext(t_next.clone()));
+                    this.close_overlays(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-add-queue",
+                "Add to queue",
+                "Q",
+                false,
+                Box::new(move |this, cx| {
+                    this.bridge
+                        .send(UiCommand::AddToQueue(vec![t_queue.clone()]));
+                    this.close_overlays(cx);
+                }),
+            ))
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(theme.border_subtle))
+            .child(menu_item(
+                "ctx-add-playlist",
+                "Add to playlist...",
+                "P",
+                false,
+                Box::new(move |this, cx| {
+                    this.open_add_to_playlist(t_pl.clone(), cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-start-radio",
+                "Start track radio",
+                "g",
+                false,
+                Box::new(move |this, cx| {
+                    this.bridge
+                        .send(UiCommand::SeedRadioFromTrack(t_radio.clone()));
+                    this.close_overlays(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-go-artist",
+                "Go to artist",
+                "",
+                false,
+                Box::new(move |this, cx| {
+                    this.close_overlays(cx);
+                    if !t_artist.is_empty() {
+                        this.pending_artist_lookup = true;
+                        this.bridge
+                            .send(UiCommand::OpenArtistByName(t_artist.clone()));
+                        cx.notify();
+                    }
+                }),
+            ))
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(theme.border_subtle))
+            .child(menu_item(
+                "ctx-toggle-like",
+                if is_liked {
+                    "Remove from Liked"
+                } else {
+                    "Save to Liked"
+                },
+                "f",
+                false,
+                Box::new(move |this, cx| {
+                    this.bridge.send(UiCommand::ToggleLikeTrack {
+                        uri: t_like_uri.clone(),
+                        save: !is_liked,
+                    });
+                    this.close_overlays(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-dislike",
+                "Hide from recommendations",
+                "x",
+                false,
+                Box::new(move |this, cx| {
+                    this.bridge.send(UiCommand::DislikeTrack(t_dislike.clone()));
+                    this.close_overlays(cx);
+                }),
+            ));
+
+        if is_queue_removable {
+            if let Some(ix) = queue_row_ix {
+                card = card.child(menu_item(
+                    "ctx-remove-queue",
+                    "Remove from queue",
+                    "Del",
+                    true,
+                    Box::new(move |this, cx| {
+                        this.remove_from_queue(ix, cx);
+                        this.close_overlays(cx);
+                    }),
+                ));
+            }
+        }
+
+        if let Some(pl_id) = owned_playlist_id {
+            card = card.child(menu_item(
+                "ctx-remove-playlist",
+                "Remove from playlist",
+                "Del",
+                true,
+                Box::new(move |this, cx| {
+                    this.bridge.send(UiCommand::RemoveTrackFromPlaylist {
+                        playlist_id: pl_id.clone(),
+                        track_uri: t_rem_uri.clone(),
+                        track_name: t_rem_name.clone(),
+                    });
+                    this.close_overlays(cx);
+                }),
+            ));
+        }
+
+        let backdrop = div()
+            .id("overlay-backdrop-track-ctx")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_overlays(cx);
+            }));
+
+        if let Some((mx, my)) = self.context_menu_pos {
+            let left_px = (mx - 240.0).max(16.0);
+            let top_px = (my - 20.0).clamp(56.0, 440.0);
+            backdrop
+                .child(div().absolute().left(px(left_px)).top(px(top_px)).child(card))
+                .into_any_element()
+        } else {
+            backdrop
+                .bg(rgba(0x00000050))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card)
+                .into_any_element()
+        }
     }
 }

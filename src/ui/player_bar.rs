@@ -1,7 +1,10 @@
 use crate::models::{format_ms, NavSection, RepeatMode, UiCommand};
 use crate::ui::app::{InputMode, OverlayKind, SpotiflowApp};
 use crate::ui::components::{cover_thumbnail, play_circle_icon, MONO_FONT};
-use gpui::{div, prelude::*, px, relative, svg, Context, FontWeight, SharedString, WindowControlArea};
+use gpui::{
+    canvas, div, prelude::*, px, relative, svg, Context, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, SharedString, WindowControlArea,
+};
 
 impl SpotiflowApp {
     /// Figma `BottomPlayerBar` (`6:244`, 84px) + `TUICommandStatusBar` (`6:292`, 28px).
@@ -55,43 +58,19 @@ impl SpotiflowApp {
             0.0
         };
         let duration_ms = pb.duration_ms;
+        let display_ratio = self.scrubbing_seek.unwrap_or(progress_ratio);
+        let display_pos_ms = self
+            .scrubbing_seek
+            .map(|r| (duration_ms as f32 * r).round() as u32)
+            .unwrap_or(pb.position_ms);
+        let hover_seek_ratio = self.hover_seek_ratio;
+        let is_scrubbing = self.scrubbing_seek.is_some();
+        let show_seek_thumb = is_scrubbing || hover_seek_ratio.is_some();
         let vol_clamped = pb.volume.clamp(0.0, 1.0);
         let vol_pct = (vol_clamped * 100.0).round() as u32;
-
-        // 40 invisible 16px-tall click targets overlaid on smooth continuous 5px pill scrubber
-        let seek_steps = (0_usize..40).map(|step| {
-            let frac = (step as f32 + 0.5) / 40.0;
-            div()
-                .id(("scrubber-seg", step))
-                .flex_1()
-                .h_full()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus_handle.focus(window);
-                    if duration_ms > 0 {
-                        let target = (duration_ms as f32 * frac) as u32;
-                        this.playback.position_ms = target;
-                        this.bridge.send(UiCommand::SeekMs(target));
-                        cx.notify();
-                    }
-                }))
-        });
-
-        // 20 invisible 16px-tall click targets overlaid on smooth continuous 4px volume pill
-        let vol_steps = (0_usize..20).map(|step| {
-            let level = (step + 1) as f32 / 20.0;
-            div()
-                .id(("vol-seg", step))
-                .flex_1()
-                .h_full()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus_handle.focus(window);
-                    this.playback.volume = level;
-                    this.bridge.send(UiCommand::SetVolume(level));
-                    cx.notify();
-                }))
-        });
+        let show_vol_thumb = self.hover_volume || self.dragging_volume;
+        let seek_bounds_cell = self.seek_bar_bounds.clone();
+        let vol_bounds_cell = self.volume_bar_bounds.clone();
 
         let (mode_label, mode_bg) = if self.overlay == OverlayKind::CommandPalette {
             ("COMMAND", theme.accent_command)
@@ -436,8 +415,12 @@ impl SpotiflowApp {
                                             .font_family(MONO_FONT)
                                             .text_size(px(12.0))
                                             .line_height(px(16.0))
-                                            .text_color(theme.text_muted)
-                                            .child(format_ms(pb.position_ms)),
+                                            .text_color(if is_scrubbing {
+                                                theme.text_primary
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(format_ms(display_pos_ms)),
                                     )
                                     .child(
                                         div()
@@ -448,6 +431,41 @@ impl SpotiflowApp {
                                             .h(px(16.0))
                                             .flex()
                                             .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                                    this.focus_handle.focus(window);
+                                                    this.begin_seek_scrub(ev.position.x, cx);
+                                                }),
+                                            )
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                                                    this.finish_seek_scrub(ev.position.x, cx);
+                                                }),
+                                            )
+                                            .on_mouse_up_out(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                                                    this.finish_seek_scrub(ev.position.x, cx);
+                                                }),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                |this, ev: &MouseMoveEvent, _window, cx| {
+                                                    this.update_seek_hover(
+                                                        ev.position.x,
+                                                        ev.pressed_button == Some(MouseButton::Left),
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .on_hover(cx.listener(|this, hovered, _window, cx| {
+                                                if !hovered && this.scrubbing_seek.is_none() {
+                                                    this.hover_seek_ratio = None;
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .child(
                                                 div()
                                                     .w_full()
@@ -458,16 +476,59 @@ impl SpotiflowApp {
                                                     .child(
                                                         div()
                                                             .h_full()
-                                                            .w(relative(progress_ratio))
+                                                            .w(relative(display_ratio))
                                                             .bg(theme.accent_primary),
                                                     ),
                                             )
+                                            .when(show_seek_thumb && duration_ms > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(3.0))
+                                                        .left(relative(display_ratio))
+                                                        .ml(px(-5.0))
+                                                        .size(px(10.0))
+                                                        .rounded_full()
+                                                        .bg(theme.text_primary)
+                                                        .border_1()
+                                                        .border_color(theme.accent_primary),
+                                                )
+                                            })
+                                            .when_some(
+                                                hover_seek_ratio.filter(|_| duration_ms > 0),
+                                                |d, hr| {
+                                                    let hover_ms =
+                                                        (duration_ms as f32 * hr).round() as u32;
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(18.0))
+                                                            .left(relative(hr))
+                                                            .ml(px(-22.0))
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.surface_elevated)
+                                                            .border_1()
+                                                            .border_color(theme.border_subtle)
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(10.0))
+                                                            .line_height(px(12.0))
+                                                            .text_color(theme.text_primary)
+                                                            .whitespace_nowrap()
+                                                            .child(format_ms(hover_ms)),
+                                                    )
+                                                },
+                                            )
                                             .child(
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .flex()
-                                                    .children(seek_steps),
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        seek_bounds_cell.set(bounds);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
                                             ),
                                     )
                                     .child(
@@ -491,6 +552,42 @@ impl SpotiflowApp {
                             .items_center()
                             .justify_end()
                             .gap(px(12.0))
+                            .child(
+                                div()
+                                    .id("bar-lyrics-btn")
+                                    .occlude()
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if self.active_section == NavSection::Lyrics {
+                                        theme.surface_panel
+                                    } else {
+                                        theme.surface_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.active_section == NavSection::Lyrics {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(if self.active_section == NavSection::Lyrics {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_lyrics(cx);
+                                    }))
+                                    .child("L"),
+                            )
                             .child(
                                 div()
                                     .id("bar-viz-btn")
@@ -553,6 +650,11 @@ impl SpotiflowApp {
                                         this.focus_handle.focus(window);
                                         this.toggle_mute(cx);
                                     }))
+                                    .on_scroll_wheel(cx.listener(
+                                        |this, ev: &ScrollWheelEvent, _window, cx| {
+                                            this.handle_volume_scroll(ev, cx);
+                                        },
+                                    ))
                                     .child(
                                         svg()
                                             .path("icons/volume.svg")
@@ -573,6 +675,46 @@ impl SpotiflowApp {
                                     .h(px(16.0))
                                     .flex()
                                     .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                            this.focus_handle.focus(window);
+                                            this.begin_volume_drag(ev.position.x, cx);
+                                        }),
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                                            this.finish_volume_drag(ev.position.x, cx);
+                                        }),
+                                    )
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
+                                            this.finish_volume_drag(ev.position.x, cx);
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        |this, ev: &MouseMoveEvent, _window, cx| {
+                                            this.update_volume_drag(
+                                                ev.position.x,
+                                                ev.pressed_button == Some(MouseButton::Left),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_scroll_wheel(cx.listener(
+                                        |this, ev: &ScrollWheelEvent, _window, cx| {
+                                            this.handle_volume_scroll(ev, cx);
+                                        },
+                                    ))
+                                    .on_hover(cx.listener(|this, hovered, _window, cx| {
+                                        if this.hover_volume != *hovered {
+                                            this.hover_volume = *hovered;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .child(
                                         div()
                                             .w_full()
@@ -587,12 +729,29 @@ impl SpotiflowApp {
                                                     .bg(theme.accent_primary),
                                             ),
                                     )
+                                    .when(show_vol_thumb, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.0))
+                                                .left(relative(vol_clamped))
+                                                .ml(px(-5.0))
+                                                .size(px(10.0))
+                                                .rounded_full()
+                                                .bg(theme.text_primary)
+                                                .border_1()
+                                                .border_color(theme.accent_primary),
+                                        )
+                                    })
                                     .child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .children(vol_steps),
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                vol_bounds_cell.set(bounds);
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
                                     ),
                             )
                             .child(
@@ -603,7 +762,11 @@ impl SpotiflowApp {
                                     .font_family(MONO_FONT)
                                     .text_size(px(12.0))
                                     .line_height(px(16.0))
-                                    .text_color(theme.text_muted)
+                                    .text_color(if show_vol_thumb {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    })
                                     .child(format!("{vol_pct}%")),
                             ),
                     ),
@@ -681,9 +844,13 @@ impl SpotiflowApp {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(if self.active_section == NavSection::Home {
-                                        "Space Play · h/j/k/l Mixes · Tab Filter · F Flow · / Search · v Viz · d Devices"
+                                        "Space Play · h/j/k/l Mixes · Tab Filter · F Flow · L Lyrics · / Search · v Viz · d Devices"
+                                    } else if self.active_section == NavSection::Lyrics {
+                                        "Space Play · j/k Scroll · Enter Seek · g Sync · [ / ] Offset · r Refetch · L / Esc Close"
+                                    } else if self.active_section == NavSection::Queue {
+                                        "Space Play · j/k Move · Shift+J/K Reorder · Del Remove · L Lyrics · v Viz · d Devices"
                                     } else {
-                                        "Space Play · j/k Move · h/l Seek · f Like · v Viz · d Devices · R Similar"
+                                        "Space Play · j/k Move · h/l Seek · f Like · L Lyrics · v Viz · d Devices · R Similar"
                                     }),
                             )
                             .child(

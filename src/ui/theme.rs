@@ -266,6 +266,8 @@ pub struct SavedUiPrefs {
     pub window_height: f32,
     #[serde(default)]
     pub window_maximized: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 fn default_volume() -> f32 {
@@ -307,6 +309,7 @@ impl Default for SavedUiPrefs {
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_maximized: false,
+            minimize_to_tray: false,
         }
     }
 }

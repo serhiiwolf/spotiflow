@@ -3,6 +3,7 @@ pub mod assets;
 pub mod components;
 pub mod content;
 pub mod image_cache;
+pub mod lyrics;
 pub mod overlays;
 pub mod player_bar;
 pub mod sidebar;
