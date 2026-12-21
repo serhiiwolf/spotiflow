@@ -942,6 +942,42 @@ impl SpotiflowApp {
                             )
                             .child(
                                 div()
+                                    .id("settings-waveform-rec-btn")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.waveform_recording {
+                                        theme.surface_selected
+                                    } else {
+                                        theme.surface_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.waveform_recording {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.border_default
+                                    })
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.0))
+                                    .text_color(if self.waveform_recording {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_waveform_recording(cx);
+                                    }))
+                                    .child(if self.waveform_recording {
+                                        "● Waveform recording: ON (:waveform on|off)"
+                                    } else {
+                                        "Waveform recording: OFF (:waveform on|off)"
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .id("settings-fullscreen-btn")
                                     .px(px(12.0))
                                     .py(px(7.0))

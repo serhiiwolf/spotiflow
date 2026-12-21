@@ -397,6 +397,27 @@ async fn run_core_loop(
     loop {
         let cmd = tokio::select! {
             _ = vibe_tick.tick() => {
+                if let Some((ref cur_track, _, _)) = active_track_started {
+                    if let Some(ref p) = player {
+                        let snap = p.snapshot().await;
+                        viz_tap.update_waveform_position(snap.position_ms, snap.duration_ms);
+                    }
+                    if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
+                        if let Ok(mut guard) = cache.lock() {
+                            if let Some(ref mut c) = *guard {
+                                let _ = c.upsert_track_waveform(&wf_uri, wf_dur, &wf_bins, unix_now());
+                            }
+                        }
+                        if wf_uri == cur_track.uri {
+                            let _ = event_tx
+                                .send(CoreEvent::WaveformUpdated {
+                                    track_uri: wf_uri,
+                                    bins: wf_bins,
+                                })
+                                .await;
+                        }
+                    }
+                }
                 if let Some((bpm, energy)) = viz_tap.current_passive_snapshot() {
                     if bpm > 0 {
                         // Persist passive PCM BPM mid-song once >= 10s have elapsed
@@ -514,6 +535,25 @@ async fn run_core_loop(
                             if active_track_started.is_none() {
                                 active_track_started = Some((new_track.clone(), now_s, std::time::Instant::now()));
                             }
+                            // Flush previous track's dirty waveform & load cached waveform for the new track
+                            if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
+                                if let Ok(mut guard) = cache.lock() {
+                                    if let Some(ref mut c) = *guard {
+                                        let _ = c.upsert_track_waveform(&wf_uri, wf_dur, &wf_bins, now_s);
+                                    }
+                                }
+                            }
+                            let cached_wf = cache
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().and_then(|c| c.get_track_waveform(&new_track.uri).ok().flatten()));
+                            viz_tap.reset_waveform(&new_track.uri, new_track.duration_ms, cached_wf);
+                            let _ = event_tx
+                                .send(CoreEvent::WaveformUpdated {
+                                    track_uri: new_track.uri.clone(),
+                                    bins: cached_wf.unwrap_or([0; 240]),
+                                })
+                                .await;
                             // Immediately enrich BPM for the newly playing track if not yet API-verified
                             spawn_bpm_enrichment(
                                 vec![new_track.clone()],
@@ -558,6 +598,20 @@ async fn run_core_loop(
                             }
                         }
                         PlayerInternalEvent::EndOfTrack => {
+                            viz_tap.finalize_waveform_tail();
+                            if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
+                                if let Ok(mut guard) = cache.lock() {
+                                    if let Some(ref mut c) = *guard {
+                                        let _ = c.upsert_track_waveform(&wf_uri, wf_dur, &wf_bins, unix_now());
+                                    }
+                                }
+                                let _ = event_tx
+                                    .send(CoreEvent::WaveformUpdated {
+                                        track_uri: wf_uri,
+                                        bins: wf_bins,
+                                    })
+                                    .await;
+                            }
                             // Record the completed track immediately into play_history & Recently Played
                             if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
                                 finalize_played_track(
@@ -2986,6 +3040,44 @@ async fn run_core_loop(
                         }
                     }
                 });
+            }
+
+            UiCommand::SetWaveformRecording(enabled) => {
+                viz_tap.set_waveform_recording(enabled);
+                if !enabled {
+                    if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
+                        if let Ok(mut guard) = cache.lock() {
+                            if let Some(ref mut c) = *guard {
+                                let _ = c.upsert_track_waveform(&wf_uri, wf_dur, &wf_bins, unix_now());
+                            }
+                        }
+                    }
+                }
+            }
+
+            UiCommand::LoadWaveform {
+                track_uri,
+                duration_ms,
+            } => {
+                let cached_wf = cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|c| c.get_track_waveform(&track_uri).ok().flatten()));
+                let bins = if let Some((live_uri, live_bins)) = viz_tap.peek_waveform() {
+                    if live_uri == track_uri {
+                        live_bins
+                    } else {
+                        cached_wf.unwrap_or([0; 240])
+                    }
+                } else {
+                    cached_wf.unwrap_or([0; 240])
+                };
+                if viz_tap.peek_waveform().map(|(u, _)| u != track_uri).unwrap_or(true) {
+                    viz_tap.reset_waveform(&track_uri, duration_ms, cached_wf);
+                }
+                let _ = event_tx
+                    .send(CoreEvent::WaveformUpdated { track_uri, bins })
+                    .await;
             }
 
             UiCommand::PrefetchCovers(urls) => {

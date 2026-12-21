@@ -590,6 +590,42 @@ impl SpotiflowApp {
                             )
                             .child(
                                 div()
+                                    .id("bar-waveform-btn")
+                                    .occlude()
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if self.active_section == NavSection::Waveform {
+                                        theme.surface_panel
+                                    } else {
+                                        theme.surface_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.active_section == NavSection::Waveform {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(if self.active_section == NavSection::Waveform {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_waveform(cx);
+                                    }))
+                                    .child("W"),
+                            )
+                            .child(
+                                div()
                                     .id("bar-viz-btn")
                                     .occlude()
                                     .size(px(28.0))
@@ -847,6 +883,8 @@ impl SpotiflowApp {
                                         "Space Play · h/j/k/l Mixes · Tab Filter · F Flow · L Lyrics · / Search · v Viz · d Devices"
                                     } else if self.active_section == NavSection::Lyrics {
                                         "Space Play · j/k Scroll · Enter Seek · g Sync · [ / ] Offset · r Refetch · L / Esc Close"
+                                    } else if self.active_section == NavSection::Waveform {
+                                        "Space Play · h/l Seek ±10s · Scroll ±5s · L Lyrics · v Viz · W / Esc Close"
                                     } else if self.active_section == NavSection::Queue {
                                         "Space Play · j/k Move · Shift+J/K Reorder · Del Remove · L Lyrics · v Viz · d Devices"
                                     } else {

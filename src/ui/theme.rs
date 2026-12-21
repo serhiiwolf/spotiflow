@@ -268,6 +268,12 @@ pub struct SavedUiPrefs {
     pub window_maximized: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_waveform_recording")]
+    pub waveform_recording: bool,
+}
+
+fn default_waveform_recording() -> bool {
+    true
 }
 
 fn default_volume() -> f32 {
@@ -310,6 +316,7 @@ impl Default for SavedUiPrefs {
             window_height: default_window_height(),
             window_maximized: false,
             minimize_to_tray: false,
+            waveform_recording: default_waveform_recording(),
         }
     }
 }

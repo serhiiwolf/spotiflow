@@ -343,9 +343,13 @@ impl SpotifyWebApi {
         let encoded = url::form_urlencoded::byte_serialize(track_uri.as_bytes()).collect::<String>();
         let url = format!("{API_BASE}/me/library?uris={encoded}");
         let req = if save {
-            self.http.put(&url)
+            self.http
+                .put(&url)
+                .header(reqwest::header::CONTENT_LENGTH, 0)
         } else {
-            self.http.delete(&url)
+            self.http
+                .delete(&url)
+                .header(reqwest::header::CONTENT_LENGTH, 0)
         };
         let resp = req.bearer_auth(&self.access_token).send().await?;
         if resp.status() == StatusCode::FORBIDDEN {
@@ -355,8 +359,15 @@ impl SpotifyWebApi {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Library update failed ({status}): {text}"));
+            let raw = resp.text().await.unwrap_or_default();
+            let compact: String = raw
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect();
+            return Err(anyhow!("Library update failed ({status}): {compact}"));
         }
         Ok(())
     }

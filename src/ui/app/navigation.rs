@@ -40,6 +40,7 @@ impl SpotiflowApp {
             NavSection::Home
             | NavSection::PlaylistsOverview
             | NavSection::Lyrics
+            | NavSection::Waveform
             | NavSection::Settings => &[],
         }
     }
@@ -276,6 +277,26 @@ impl SpotiflowApp {
                     self.request_lyrics_for_current(false, cx);
                 } else {
                     self.sync_lyrics_scroll_to_position(cx);
+                }
+            }
+            NavSection::Waveform => {
+                self.last_command_hint = "waveform view · W (480ms sync · 240 bins)".to_string();
+                self.status_banner = None;
+                self.waveform_scrubbing = None;
+                self.is_loading_collection = false;
+                if let Some(cur) = self.playback.current_track.clone() {
+                    self.bridge.send(UiCommand::LoadWaveform {
+                        track_uri: cur.uri,
+                        duration_ms: cur.duration_ms,
+                    });
+                    let needs_lyrics = match (&self.playback.current_track, &self.active_lyrics) {
+                        (Some(t), Some(ly)) => ly.track_uri != t.uri,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if needs_lyrics {
+                        self.request_lyrics_for_current(false, cx);
+                    }
                 }
             }
             NavSection::Playlist { id, name } => {
@@ -774,6 +795,37 @@ impl SpotiflowApp {
             self.nav_history.push(prev);
             self.select_section(NavSection::Lyrics, cx);
         }
+    }
+
+    pub fn toggle_waveform(&mut self, cx: &mut Context<Self>) {
+        if self.active_section == NavSection::Waveform {
+            if !self.navigate_back(cx) {
+                self.select_section(NavSection::Home, cx);
+            }
+        } else {
+            let prev = self.active_section.clone();
+            self.nav_history.push(prev);
+            self.select_section(NavSection::Waveform, cx);
+        }
+    }
+
+    pub fn set_waveform_recording(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.waveform_recording = enabled;
+        self.bridge
+            .send(UiCommand::SetWaveformRecording(enabled));
+        self.status_banner = Some((
+            if enabled {
+                "Waveform recording: ON (240 bins cached in SQLite)".to_string()
+            } else {
+                "Waveform recording: OFF".to_string()
+            },
+            false,
+        ));
+        cx.notify();
+    }
+
+    pub fn toggle_waveform_recording(&mut self, cx: &mut Context<Self>) {
+        self.set_waveform_recording(!self.waveform_recording, cx);
     }
 
     pub fn request_lyrics_for_current(&mut self, force_refresh: bool, cx: &mut Context<Self>) {

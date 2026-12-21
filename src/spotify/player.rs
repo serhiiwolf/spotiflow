@@ -188,6 +188,8 @@ impl NativePlayer {
         let state = Arc::new(Mutex::new(seed_snap));
         let state_clone = state.clone();
         let tx_clone = event_tx.clone();
+        let viz_tap_ev = viz_tap.clone();
+        viz_tap_ev.set_playback_volume(clamped_vol);
 
         // Forward librespot PlayerEvents to GPUI via async_channel
         let player_events_handle = tokio::spawn(async move {
@@ -222,6 +224,7 @@ impl NativePlayer {
                         snap.is_playing = true;
                         snap.is_loading = false;
                         snap.position_ms = position_ms;
+                        viz_tap_ev.update_waveform_position(position_ms, snap.duration_ms);
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::Paused { position_ms, .. } => {
@@ -229,6 +232,7 @@ impl NativePlayer {
                         snap.is_playing = false;
                         snap.is_loading = false;
                         snap.position_ms = position_ms;
+                        viz_tap_ev.update_waveform_position(position_ms, snap.duration_ms);
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::Stopped { .. } => {
@@ -246,6 +250,7 @@ impl NativePlayer {
                             snap.position_ms = position_ms;
                             snap.duration_ms
                         };
+                        viz_tap_ev.update_waveform_position(position_ms, duration_ms);
                         let _ = tx_clone
                             .send(CoreEvent::PositionTick {
                                 position_ms,
@@ -255,7 +260,9 @@ impl NativePlayer {
                     }
                     PlayerEvent::VolumeChanged { volume } => {
                         let mut snap = state_clone.lock().await;
-                        snap.volume = (volume as f32 / u16::MAX as f32).clamp(0.0, 1.0);
+                        let vol = (volume as f32 / u16::MAX as f32).clamp(0.0, 1.0);
+                        snap.volume = vol;
+                        viz_tap_ev.set_playback_volume(vol);
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::ShuffleChanged { shuffle } => {

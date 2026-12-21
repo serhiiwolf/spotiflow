@@ -102,6 +102,17 @@ impl SpotiflowApp {
                     if self.active_section == NavSection::Lyrics {
                         self.request_lyrics_for_current(false, cx);
                     }
+                    if let Some(ref cur) = self.playback.current_track {
+                        if self.active_waveform_uri.as_deref() != Some(cur.uri.as_str()) {
+                            self.active_waveform_uri = Some(cur.uri.clone());
+                            self.active_waveform_bins = [0; 240];
+                            self.waveform_scrubbing = None;
+                            self.bridge.send(UiCommand::LoadWaveform {
+                                track_uri: cur.uri.clone(),
+                                duration_ms: cur.duration_ms,
+                            });
+                        }
+                    }
                 }
             }
             CoreEvent::PositionTick {
@@ -114,6 +125,20 @@ impl SpotiflowApp {
                 }
                 if self.active_section == NavSection::Lyrics && self.lyrics_auto_scroll {
                     self.sync_lyrics_scroll_to_position(cx);
+                }
+                if self.active_section == NavSection::Waveform {
+                    if let Some((live_uri, live_bins)) = self.bridge.viz_tap().peek_waveform() {
+                        let matches_cur = self
+                            .playback
+                            .current_track
+                            .as_ref()
+                            .map(|t| t.uri == live_uri)
+                            .unwrap_or(false);
+                        if matches_cur {
+                            self.active_waveform_uri = Some(live_uri);
+                            self.active_waveform_bins = live_bins;
+                        }
+                    }
                 }
             }
             CoreEvent::LikedSongsLoaded { tracks, total } => {
@@ -457,6 +482,18 @@ impl SpotiflowApp {
                     if self.active_section == NavSection::Lyrics {
                         self.sync_lyrics_scroll_to_position(cx);
                     }
+                }
+            }
+            CoreEvent::WaveformUpdated { track_uri, bins } => {
+                let matches_current = self
+                    .playback
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.uri == track_uri)
+                    .unwrap_or(true);
+                if matches_current {
+                    self.active_waveform_uri = Some(track_uri);
+                    self.active_waveform_bins = bins;
                 }
             }
             CoreEvent::TrackLikeUpdated { uri, liked } => {

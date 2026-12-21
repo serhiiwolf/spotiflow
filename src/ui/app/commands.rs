@@ -185,6 +185,16 @@ impl SpotiflowApp {
             "top" | "toptracks" => self.select_section(NavSection::TopTracks, cx),
             "q" | "queue" => self.select_section(NavSection::Queue, cx),
             "lyrics" | "lyric" | "lyr" => self.toggle_lyrics(cx),
+            "wave" | "wf" => self.toggle_waveform(cx),
+            "waveform" => {
+                let arg = normalize_uk_command(&rest.to_lowercase());
+                match arg.as_str() {
+                    "on" | "1" | "true" | "enable" => self.set_waveform_recording(true, cx),
+                    "off" | "0" | "false" | "disable" => self.set_waveform_recording(false, cx),
+                    "toggle" => self.toggle_waveform_recording(cx),
+                    _ => self.toggle_waveform(cx),
+                }
+            }
             "pl-add" | "add" => {
                 if let Some(track) = self.selected_or_playing_track() {
                     self.open_add_to_playlist(track, cx);

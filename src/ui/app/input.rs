@@ -742,6 +742,10 @@ impl SpotiflowApp {
                     self.toggle_lyrics(cx);
                     return;
                 }
+                "w" | "W" | "ц" | "Ц" => {
+                    self.toggle_waveform(cx);
+                    return;
+                }
                 "[" | "х" if self.active_section == NavSection::Lyrics => {
                     self.adjust_lyrics_offset(-250, cx);
                     return;
@@ -889,7 +893,10 @@ impl SpotiflowApp {
             "backspace"
                 if matches!(
                     self.active_section,
-                    NavSection::Artist { .. } | NavSection::Album { .. } | NavSection::Lyrics
+                    NavSection::Artist { .. }
+                        | NavSection::Album { .. }
+                        | NavSection::Lyrics
+                        | NavSection::Waveform
                 ) =>
             {
                 if !self.navigate_back(cx) {

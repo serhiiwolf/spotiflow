@@ -694,6 +694,7 @@ pub enum NavSection {
     TopTracks,
     Queue,
     Lyrics,
+    Waveform,
     Settings,
     Playlist { id: String, name: String },
     Artist { id: String, name: String },
@@ -870,6 +871,11 @@ pub enum UiCommand {
         track: Track,
         force_refresh: bool,
     },
+    SetWaveformRecording(bool),
+    LoadWaveform {
+        track_uri: String,
+        duration_ms: u32,
+    },
     PrefetchCovers(Vec<String>),
     Shutdown,
 }
@@ -952,6 +958,10 @@ pub enum CoreEvent {
         playlist_id: String,
     },
     LyricsLoaded(TrackLyrics),
+    WaveformUpdated {
+        track_uri: String,
+        bins: [u8; 240],
+    },
     CoversCached(Vec<(String, PathBuf)>),
 }
 

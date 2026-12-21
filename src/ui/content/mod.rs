@@ -17,6 +17,7 @@ impl SpotiflowApp {
             NavSection::Home => self.render_home_screen(cx).into_any_element(),
             NavSection::Search => self.render_search_screen(cx).into_any_element(),
             NavSection::Lyrics => self.render_lyrics_view(cx).into_any_element(),
+            NavSection::Waveform => self.render_waveform_view(cx).into_any_element(),
             NavSection::Settings => self.render_settings_screen(cx).into_any_element(),
             NavSection::PlaylistsOverview => {
                 self.render_playlists_overview(cx).into_any_element()

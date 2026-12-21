@@ -14,6 +14,7 @@ const DEFAULT_SYNC_DELAY_MS: u32 = 480;
 
 pub const NUM_BANDS: usize = 48;
 pub const WAVEFORM_LEN: usize = 64;
+pub const WAVEFORM_BINS: usize = 240;
 pub const NUM_PARTICLES: usize = 56;
 pub const TRAIL_LEN: usize = 4;
 
@@ -312,19 +313,144 @@ impl PassiveProfiler {
 /// Compensates for `RodioSink`'s ~480ms pre-buffering queue using a 1.48s delay-line ring buffer
 /// so visual kicks land in exact lockstep with the sound exiting the speakers.
 /// Also feeds an ultra-lightweight (~8 Hz decimated) passive audio profiler for recommendations.
+/// Lightweight progressive waveform recorder storing 120 normalized RMS/peak bins per track.
+/// `0` strictly means unmeasured (never fake noise); `1..=255` is real captured amplitude.
+struct WaveformCollector {
+    track_uri: String,
+    duration_ms: u32,
+    position_ms: f64,
+    bins: [u8; WAVEFORM_BINS],
+    bin_hits: [u16; WAVEFORM_BINS],
+    dirty: bool,
+}
+
+impl WaveformCollector {
+    fn new() -> Self {
+        Self {
+            track_uri: String::new(),
+            duration_ms: 0,
+            position_ms: 0.0,
+            bins: [0; WAVEFORM_BINS],
+            bin_hits: [0; WAVEFORM_BINS],
+            dirty: false,
+        }
+    }
+
+    fn reset(&mut self, track_uri: &str, duration_ms: u32, cached: Option<[u8; WAVEFORM_BINS]>) {
+        self.track_uri.clear();
+        self.track_uri.push_str(track_uri);
+        self.duration_ms = duration_ms;
+        self.position_ms = 0.0;
+        self.bins = cached.unwrap_or([0; WAVEFORM_BINS]);
+        self.bin_hits = [0; WAVEFORM_BINS];
+        self.dirty = false;
+    }
+
+    fn update_position(&mut self, position_ms: u32, duration_ms: u32) {
+        self.position_ms = position_ms as f64;
+        if duration_ms > 0 {
+            self.duration_ms = duration_ms;
+        }
+    }
+
+    fn ingest_window(
+        &mut self,
+        interleaved: &[f64],
+        elapsed_frames: u32,
+        sync_delay_ms: u32,
+        volume_gain: f32,
+    ) {
+        if self.track_uri.is_empty() || self.duration_ms == 0 {
+            return;
+        }
+        // Advance sub-tick position smoothly using sample clock so no bins are skipped between 500ms ticks
+        let elapsed_ms = (elapsed_frames as f64) * (1000.0 / SAMPLE_RATE as f64);
+        self.position_ms = (self.position_ms + elapsed_ms).min(self.duration_ms as f64);
+
+        let mut e_sq = 0.0_f32;
+        let mut peak = 0.0_f32;
+        let mut n = 0_u32;
+        for frame in interleaved.chunks_exact(2).take(256) {
+            let x = ((frame[0] + frame[1]) * 0.5) as f32;
+            let ax = x.abs();
+            if ax > peak {
+                peak = ax;
+            }
+            e_sq += x * x;
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        let rms = (e_sq / n as f32).sqrt();
+        if rms < 0.00025 {
+            return;
+        }
+        // Compensate for librespot's soft-mixer volume scaling so waveform stays volume-independent
+        let inv_vol = 1.0 / volume_gain.clamp(0.08, 1.0);
+        let blended = (rms * 0.55 + peak * 0.45) * inv_vol;
+        let synced_ms = (self.position_ms - sync_delay_ms as f64).max(0.0);
+        let ratio = (synced_ms / self.duration_ms as f64).clamp(0.0, 0.9999);
+        let idx = ((ratio * WAVEFORM_BINS as f64) as usize).min(WAVEFORM_BINS - 1);
+        // High-resolution perceptual loudness mapped to 1..=255 (0 reserved for unmeasured)
+        let norm = (blended * 1.9).clamp(0.0, 1.0).powf(0.85);
+        let q = (1.0 + norm * 254.0).round().clamp(1.0, 255.0) as u8;
+        let prev = self.bins[idx];
+        let hits = self.bin_hits[idx];
+        let next = if prev == 0 || hits == 0 {
+            q
+        } else {
+            // Preserve crisp transient peaks while still reflecting sustained energy
+            let blended_bin = (prev as f32 * 0.45 + (q.max(prev)) as f32 * 0.55).round();
+            blended_bin.clamp(1.0, 255.0) as u8
+        };
+        self.bin_hits[idx] = hits.saturating_add(1);
+        if next != prev {
+            self.bins[idx] = next;
+            self.dirty = true;
+        }
+    }
+
+    fn finalize_tail(&mut self) {
+        if self.track_uri.is_empty() || self.duration_ms == 0 {
+            return;
+        }
+        // If >= 95% of bins are captured, close the final 1-4 tail bins lost to RodioSink delay
+        let captured = self.bins.iter().filter(|&&b| b > 0).count();
+        if captured < (WAVEFORM_BINS * 95) / 100 {
+            return;
+        }
+        if let Some(last_idx) = self.bins.iter().rposition(|&b| b > 0) {
+            let tail_val = self.bins[last_idx];
+            if last_idx + 1 < WAVEFORM_BINS {
+                for i in (last_idx + 1)..WAVEFORM_BINS {
+                    let decay = 1.0 - ((i - last_idx) as f32 / (WAVEFORM_BINS - last_idx + 1) as f32) * 0.45;
+                    self.bins[i] = ((tail_val as f32 * decay).round().clamp(1.0, 255.0)) as u8;
+                }
+                self.dirty = true;
+            }
+        }
+    }
+}
+
 pub struct AudioVizTap {
     enabled: AtomicBool,
+    waveform_recording: AtomicBool,
+    waveform_volume_bits: AtomicU32,
     sync_delay_ms: AtomicU32,
     write_seq: AtomicU64,
     passive_frames: AtomicU32,
     ring: Mutex<RingBuffer>,
     passive: Mutex<PassiveProfiler>,
+    waveform: Mutex<WaveformCollector>,
 }
 
 impl AudioVizTap {
     pub fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            waveform_recording: AtomicBool::new(true),
+            waveform_volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
             write_seq: AtomicU64::new(0),
             passive_frames: AtomicU32::new(0),
@@ -335,7 +461,58 @@ impl AudioVizTap {
                 last_write_at: None,
             }),
             passive: Mutex::new(PassiveProfiler::new()),
+            waveform: Mutex::new(WaveformCollector::new()),
         }
+    }
+
+    pub fn set_waveform_recording(&self, enabled: bool) {
+        self.waveform_recording.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_playback_volume(&self, volume: f32) {
+        self.waveform_volume_bits
+            .store(volume.clamp(0.05, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn finalize_waveform_tail(&self) {
+        if let Ok(mut wf) = self.waveform.try_lock() {
+            wf.finalize_tail();
+        }
+    }
+
+    pub fn reset_waveform(
+        &self,
+        track_uri: &str,
+        duration_ms: u32,
+        cached: Option<[u8; WAVEFORM_BINS]>,
+    ) {
+        if let Ok(mut wf) = self.waveform.lock() {
+            wf.reset(track_uri, duration_ms, cached);
+        }
+    }
+
+    pub fn update_waveform_position(&self, position_ms: u32, duration_ms: u32) {
+        if let Ok(mut wf) = self.waveform.try_lock() {
+            wf.update_position(position_ms, duration_ms);
+        }
+    }
+
+    /// Returns `(track_uri, duration_ms, bins)` and clears the dirty flag if modified since last flush.
+    pub fn take_dirty_waveform(&self) -> Option<(String, u32, [u8; WAVEFORM_BINS])> {
+        let mut wf = self.waveform.try_lock().ok()?;
+        if !wf.dirty || wf.track_uri.is_empty() || wf.duration_ms == 0 {
+            return None;
+        }
+        wf.dirty = false;
+        Some((wf.track_uri.clone(), wf.duration_ms, wf.bins))
+    }
+
+    pub fn peek_waveform(&self) -> Option<(String, [u8; WAVEFORM_BINS])> {
+        let wf = self.waveform.try_lock().ok()?;
+        if wf.track_uri.is_empty() {
+            return None;
+        }
+        Some((wf.track_uri.clone(), wf.bins))
     }
 
     pub fn reset_passive_profile(&self) {
@@ -405,6 +582,13 @@ impl AudioVizTap {
             self.passive_frames.store(0, Ordering::Relaxed);
             if let Ok(mut prof) = self.passive.try_lock() {
                 prof.ingest_window(interleaved, acc);
+            }
+            if self.waveform_recording.load(Ordering::Relaxed) {
+                let delay = self.sync_delay_ms.load(Ordering::Relaxed);
+                let vol = f32::from_bits(self.waveform_volume_bits.load(Ordering::Relaxed));
+                if let Ok(mut wf) = self.waveform.try_lock() {
+                    wf.ingest_window(interleaved, acc, delay, vol);
+                }
             }
         }
 
@@ -1212,5 +1396,41 @@ mod tests {
             viz.track_seed = i as u64;
             assert_eq!(viz.active_formula_label(), Some(*label));
         }
+    }
+
+    #[test]
+    fn waveform_collector_captures_peaks_and_leaves_unvisited_zero() {
+        let tap = AudioVizTap::new();
+        tap.set_waveform_recording(true);
+        tap.reset_waveform("spotify:track:wf1", 120_000, None);
+        // Position at 60s + 480ms sync delay => ~bin 60
+        tap.update_waveform_position(60_480, 120_000);
+        let samples: Vec<f64> = (0..3_528).map(|_| 0.25).collect();
+        tap.push_stereo_f64(&samples);
+
+        let (uri, dur, bins) = tap.take_dirty_waveform().expect("Expected dirty waveform");
+        assert_eq!(uri, "spotify:track:wf1");
+        assert_eq!(dur, 120_000);
+        assert!(bins[120] > 50, "Expected recorded peak at bin 120, got {}", bins[120]);
+        assert_eq!(bins[0], 0, "Unvisited bin must stay honest zero");
+        assert!(tap.take_dirty_waveform().is_none(), "Dirty flag should clear after take");
+
+        // Continuous playback for 5s fills consecutive bins smoothly without barcode gaps
+        tap.reset_waveform("spotify:track:wf2", 120_000, None);
+        tap.update_waveform_position(480, 120_000);
+        // 5 seconds at 44.1 kHz = 220,500 stereo frames = 125 chunks of 1,764 frames
+        for _ in 0..125 {
+            tap.push_stereo_f64(&samples);
+        }
+        let (_, _, dense) = tap.take_dirty_waveform().expect("Expected dense waveform");
+        for i in 0..10 {
+            assert!(dense[i] > 0, "Expected continuous bin {i} to be captured without gap");
+        }
+
+        // When recording is off, nothing is captured
+        tap.set_waveform_recording(false);
+        tap.update_waveform_position(10_480, 120_000);
+        tap.push_stereo_f64(&samples);
+        assert!(tap.take_dirty_waveform().is_none());
     }
 }

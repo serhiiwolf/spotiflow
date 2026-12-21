@@ -148,6 +148,12 @@ pub struct SpotiflowApp {
     pub lyrics_scroll: UniformListScrollHandle,
     pub last_lyrics_scrolled_idx: Option<usize>,
     pub(super) lyrics_anim_task: Option<Task<()>>,
+    pub active_waveform_uri: Option<String>,
+    pub active_waveform_bins: [u8; 240],
+    pub waveform_recording: bool,
+    pub waveform_hover_ratio: Option<f32>,
+    pub waveform_scrubbing: Option<f32>,
+    pub waveform_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub scrubbing_seek: Option<f32>,
     pub hover_seek_ratio: Option<f32>,
     pub dragging_volume: bool,
@@ -228,6 +234,8 @@ impl SpotiflowApp {
         bridge
             .viz_tap()
             .set_sync_delay_ms(saved_prefs.viz_sync_delay_ms);
+        let waveform_recording = saved_prefs.waveform_recording;
+        bridge.viz_tap().set_waveform_recording(waveform_recording);
         bridge.send(UiCommand::SetVolume(playback.volume));
         bridge.send(UiCommand::SetShuffle(playback.shuffle));
         bridge.send(UiCommand::SetRepeat(playback.repeat_mode));
@@ -356,6 +364,12 @@ impl SpotiflowApp {
             lyrics_scroll: UniformListScrollHandle::new(),
             last_lyrics_scrolled_idx: None,
             lyrics_anim_task: None,
+            active_waveform_uri: None,
+            active_waveform_bins: [0; 240],
+            waveform_recording,
+            waveform_hover_ratio: None,
+            waveform_scrubbing: None,
+            waveform_bounds: Rc::new(Cell::new(Bounds::default())),
             scrubbing_seek: None,
             hover_seek_ratio: None,
             dragging_volume: false,
@@ -426,6 +440,7 @@ impl SpotiflowApp {
             window_height: win_h,
             window_maximized: is_maximized,
             minimize_to_tray: self.minimize_to_tray,
+            waveform_recording: self.waveform_recording,
         };
 
         if next != self.last_saved_prefs {

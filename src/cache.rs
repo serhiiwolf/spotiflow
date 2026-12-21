@@ -95,6 +95,13 @@ impl MetadataCache {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS track_waveforms (
+                track_uri TEXT PRIMARY KEY,
+                duration_ms INTEGER NOT NULL,
+                bins BLOB NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS rec_candidates (
                 track_uri TEXT PRIMARY KEY,
                 track_id TEXT NOT NULL,
@@ -498,6 +505,49 @@ impl MetadataCache {
                 profile.sample_count,
                 profile.updated_at,
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_track_waveform(&self, track_uri: &str) -> Result<Option<[u8; 240]>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT bins FROM track_waveforms WHERE track_uri = ?1")?;
+        let mut rows = stmt.query(params![track_uri])?;
+        if let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            if blob.len() == 240 {
+                let mut arr = [0u8; 240];
+                arr.copy_from_slice(&blob);
+                return Ok(Some(arr));
+            } else if blob.len() == 120 {
+                // Backwards-compatible upsample of legacy 120-bin cached waveforms
+                let mut arr = [0u8; 240];
+                for i in 0..120 {
+                    arr[i * 2] = blob[i];
+                    arr[i * 2 + 1] = blob[i];
+                }
+                return Ok(Some(arr));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn upsert_track_waveform(
+        &mut self,
+        track_uri: &str,
+        duration_ms: u32,
+        bins: &[u8; 240],
+        updated_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO track_waveforms (track_uri, duration_ms, bins, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(track_uri) DO UPDATE SET
+                duration_ms = excluded.duration_ms,
+                bins = excluded.bins,
+                updated_at = excluded.updated_at",
+            params![track_uri, duration_ms, bins.as_slice(), updated_at],
         )?;
         Ok(())
     }
@@ -1005,6 +1055,17 @@ mod tests {
         let remaining_fb = cache.load_feedback().unwrap();
         assert_eq!(remaining_fb.len(), 1);
         assert_eq!(remaining_fb[0].target_uri, "artist:muted");
+
+        // Waveform BLOB round-trip (240 bytes)
+        let mut wf = [0u8; 240];
+        wf[10] = 180;
+        wf[120] = 240;
+        cache
+            .upsert_track_waveform("spotify:track:t1", 215_000, &wf, 1_700_000_950)
+            .unwrap();
+        let loaded_wf = cache.get_track_waveform("spotify:track:t1").unwrap().unwrap();
+        assert_eq!(loaded_wf, wf);
+        assert!(cache.get_track_waveform("spotify:track:missing").unwrap().is_none());
 
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
