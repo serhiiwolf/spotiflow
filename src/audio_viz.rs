@@ -358,7 +358,7 @@ impl WaveformCollector {
         interleaved: &[f64],
         elapsed_frames: u32,
         sync_delay_ms: u32,
-        volume_gain: f32,
+        mixer_attenuation: f32,
     ) {
         if self.track_uri.is_empty() || self.duration_ms == 0 {
             return;
@@ -366,6 +366,11 @@ impl WaveformCollector {
         // Advance sub-tick position smoothly using sample clock so no bins are skipped between 500ms ticks
         let elapsed_ms = (elapsed_frames as f64) * (1000.0 / SAMPLE_RATE as f64);
         self.position_ms = (self.position_ms + elapsed_ms).min(self.duration_ms as f64);
+
+        // Skip recording when muted / near-zero attenuation so we don't amplify noise or overwrite bins
+        if mixer_attenuation < 0.001 {
+            return;
+        }
 
         let mut e_sq = 0.0_f32;
         let mut peak = 0.0_f32;
@@ -382,18 +387,19 @@ impl WaveformCollector {
         if n == 0 {
             return;
         }
-        let rms = (e_sq / n as f32).sqrt();
-        if rms < 0.00025 {
+        // Undo librespot's exact soft-mixer attenuation factor (e.g. -60 dB log curve) FIRST
+        let inv_att = 1.0 / mixer_attenuation.clamp(0.001, 1.0);
+        let full_rms = (e_sq / n as f32).sqrt() * inv_att;
+        let full_peak = peak * inv_att;
+        if full_rms < 0.002 {
             return;
         }
-        // Compensate for librespot's soft-mixer volume scaling so waveform stays volume-independent
-        let inv_vol = 1.0 / volume_gain.clamp(0.08, 1.0);
-        let blended = (rms * 0.55 + peak * 0.45) * inv_vol;
+        let blended = (full_rms * 0.55 + full_peak * 0.45).clamp(0.0, 1.0);
         let synced_ms = (self.position_ms - sync_delay_ms as f64).max(0.0);
         let ratio = (synced_ms / self.duration_ms as f64).clamp(0.0, 0.9999);
         let idx = ((ratio * WAVEFORM_BINS as f64) as usize).min(WAVEFORM_BINS - 1);
         // High-resolution perceptual loudness mapped to 1..=255 (0 reserved for unmeasured)
-        let norm = (blended * 1.9).clamp(0.0, 1.0).powf(0.85);
+        let norm = (blended * 1.45).clamp(0.0, 1.0).powf(0.85);
         let q = (1.0 + norm * 254.0).round().clamp(1.0, 255.0) as u8;
         let prev = self.bins[idx];
         let hits = self.bin_hits[idx];
@@ -469,13 +475,13 @@ impl AudioVizTap {
         self.waveform_recording.store(enabled, Ordering::Relaxed);
     }
 
-    pub fn set_playback_volume(&self, volume: f32) {
+    pub fn set_mixer_attenuation(&self, factor: f32) {
         self.waveform_volume_bits
-            .store(volume.clamp(0.05, 1.0).to_bits(), Ordering::Relaxed);
+            .store(factor.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn finalize_waveform_tail(&self) {
-        if let Ok(mut wf) = self.waveform.try_lock() {
+        if let Ok(mut wf) = self.waveform.lock() {
             wf.finalize_tail();
         }
     }
@@ -499,7 +505,7 @@ impl AudioVizTap {
 
     /// Returns `(track_uri, duration_ms, bins)` and clears the dirty flag if modified since last flush.
     pub fn take_dirty_waveform(&self) -> Option<(String, u32, [u8; WAVEFORM_BINS])> {
-        let mut wf = self.waveform.try_lock().ok()?;
+        let mut wf = self.waveform.lock().ok()?;
         if !wf.dirty || wf.track_uri.is_empty() || wf.duration_ms == 0 {
             return None;
         }
@@ -1426,6 +1432,25 @@ mod tests {
         for i in 0..10 {
             assert!(dense[i] > 0, "Expected continuous bin {i} to be captured without gap");
         }
+
+        // Volume independence: 10% log attenuation (0.005) and 100% (1.0) produce identical bins
+        let loud: Vec<f64> = (0..3_528).map(|_| 0.30).collect();
+        let quiet: Vec<f64> = (0..3_528).map(|_| 0.30 * 0.005).collect();
+        tap.reset_waveform("spotify:track:vol1", 120_000, None);
+        tap.set_mixer_attenuation(1.0);
+        tap.update_waveform_position(30_480, 120_000);
+        tap.push_stereo_f64(&loud);
+        let (_, _, b_loud) = tap.take_dirty_waveform().unwrap();
+
+        tap.reset_waveform("spotify:track:vol2", 120_000, None);
+        tap.set_mixer_attenuation(0.005);
+        tap.update_waveform_position(30_480, 120_000);
+        tap.push_stereo_f64(&quiet);
+        let (_, _, b_quiet) = tap.take_dirty_waveform().unwrap();
+        assert_eq!(
+            b_loud[60], b_quiet[60],
+            "Exact SoftMixer attenuation compensation must produce identical bin values at any volume"
+        );
 
         // When recording is off, nothing is captured
         tap.set_waveform_recording(false);

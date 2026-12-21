@@ -228,6 +228,8 @@ impl SpotiflowApp {
             self.track_list_scroll = UniformListScrollHandle::new();
             self.selected_row = Some(0);
             self.confirm_delete_playlist_id = None;
+            self.dragging_queue_row = None;
+            self.drag_queue_target = None;
         }
 
         match &section {

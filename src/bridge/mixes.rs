@@ -92,7 +92,7 @@ pub(super) fn spawn_home_mixes_refresh(
         let (mut top_candidates, used_top_scope) = match api.top_tracks(40).await {
             Ok(list) if !list.is_empty() => (list, true),
             _ => match api.liked_songs_page(40, 0).await {
-                Ok((liked, _)) => (liked, false),
+                Ok((liked, _, _)) => (liked, false),
                 Err(_) => (Vec::new(), false),
             },
         };
@@ -847,6 +847,13 @@ pub(super) fn spawn_bpm_enrichment(
                         let _ = c.clear_rec_playlist_snapshots(Some(&mood.playlist_id()));
                     }
                 }
+            }
+        }
+
+        // Always release in-flight URIs when enrichment finishes so failed/uncapped tracks can retry later
+        if let Ok(mut inflight_guard) = in_flight.lock() {
+            for (t, _) in &pending {
+                inflight_guard.remove(&t.uri);
             }
         }
     });

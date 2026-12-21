@@ -57,6 +57,7 @@ impl SpotiflowApp {
                         this.search_query.push_str(flag);
                         this.search_query.push(' ');
                     }
+                    this.search_cursor = this.search_query.len();
                     this.input_mode = InputMode::Search;
                     cx.notify();
                 }))

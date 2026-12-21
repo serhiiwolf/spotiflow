@@ -35,13 +35,15 @@ impl SpotiflowApp {
                 }
             }
             CoreEvent::StatusMessage(msg) => {
-                self.status_banner = Some((msg, false));
+                let clean = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.status_banner = Some((clean, false));
             }
             CoreEvent::ErrorMessage(err) => {
                 self.is_loading_collection = false;
                 self.is_loading_home = false;
                 self.is_loading_devices = false;
-                self.status_banner = Some((err, true));
+                let clean = err.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.status_banner = Some((clean, true));
             }
             CoreEvent::PlaybackUpdated(mut snapshot) => {
                 // Preserve displayed track metadata across silent reconnects before Play is pressed
@@ -99,7 +101,7 @@ impl SpotiflowApp {
                     self.lyrics_cursor = None;
                     self.last_lyrics_scrolled_idx = None;
                     self.lyrics_anim_task = None;
-                    if self.active_section == NavSection::Lyrics {
+                    if matches!(self.active_section, NavSection::Lyrics | NavSection::Waveform) {
                         self.request_lyrics_for_current(false, cx);
                     }
                     if let Some(ref cur) = self.playback.current_track {
@@ -298,8 +300,29 @@ impl SpotiflowApp {
                 self.liked_songs.clear();
                 self.liked_uris.clear();
                 self.liked_total = 0;
+                self.recent_tracks.clear();
+                self.top_tracks.clear();
+                self.home_mixes.clear();
                 self.playlists.clear();
+                self.active_playlist_tracks.clear();
+                self.active_playlist_total = 0;
+                self.search_results.clear();
+                self.search_artists.clear();
+                self.devices.clear();
+                self.active_lyrics = None;
+                self.lyrics_loading = false;
+                self.active_waveform_uri = None;
+                self.active_waveform_bins = [0; 240];
+                self.waveform_scrubbing = None;
+                self.waveform_hover_ratio = None;
                 self.playback = PlaybackSnapshot::default();
+                self.viz.set_track(None);
+                if let Some(ref mut mc) = self.media_controls {
+                    mc.sync(&self.playback);
+                }
+                if let Some(ref tray) = self.system_tray {
+                    tray.update_tooltip("Spotiflow");
+                }
             }
             CoreEvent::ClientIdSaved => {
                 self.has_client_id = true;
@@ -462,7 +485,7 @@ impl SpotiflowApp {
                     .current_track
                     .as_ref()
                     .map(|t| t.uri == lyrics.track_uri)
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 if matches_current {
                     self.lyrics_loading = false;
                     self.lyrics_scroll = UniformListScrollHandle::new();
@@ -490,7 +513,7 @@ impl SpotiflowApp {
                     .current_track
                     .as_ref()
                     .map(|t| t.uri == track_uri)
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 if matches_current {
                     self.active_waveform_uri = Some(track_uri);
                     self.active_waveform_bins = bins;

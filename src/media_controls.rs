@@ -2,6 +2,8 @@ use crate::bridge::CoreBridge;
 use crate::models::{PlaybackSnapshot, UiCommand};
 use gpui::Window;
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -10,6 +12,7 @@ pub struct OsMediaControls {
     controls: MediaControls,
     last_track_uri: Option<String>,
     last_playing: Option<bool>,
+    playing_flag: Arc<AtomicBool>,
 }
 
 impl OsMediaControls {
@@ -55,8 +58,20 @@ impl OsMediaControls {
             }
         };
 
+        let playing_flag = Arc::new(AtomicBool::new(false));
+        let playing_for_cb = playing_flag.clone();
         if let Err(e) = controls.attach(move |event: MediaControlEvent| match event {
-            MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
+            MediaControlEvent::Play => {
+                if !playing_for_cb.load(Ordering::Relaxed) {
+                    bridge.send(UiCommand::TogglePlayPause);
+                }
+            }
+            MediaControlEvent::Pause => {
+                if playing_for_cb.load(Ordering::Relaxed) {
+                    bridge.send(UiCommand::TogglePlayPause);
+                }
+            }
+            MediaControlEvent::Toggle => {
                 bridge.send(UiCommand::TogglePlayPause);
             }
             MediaControlEvent::Next => {
@@ -82,10 +97,13 @@ impl OsMediaControls {
             controls,
             last_track_uri: None,
             last_playing: None,
+            playing_flag,
         })
     }
 
     pub fn sync(&mut self, snapshot: &PlaybackSnapshot) {
+        self.playing_flag
+            .store(snapshot.is_playing, Ordering::Relaxed);
         let cur_uri = snapshot.current_track.as_ref().map(|t| t.uri.clone());
         if cur_uri != self.last_track_uri {
             if let Some(ref track) = snapshot.current_track {

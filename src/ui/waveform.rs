@@ -189,7 +189,20 @@ impl SpotiflowApp {
             .unwrap_or(pb.position_ms);
         let remaining_ms = pb.duration_ms.saturating_sub(display_pos_ms);
         let hover_ratio = self.waveform_scrubbing.or(self.waveform_hover_ratio);
-        let peak_raw = bin_at_ratio(&bins, hover_ratio.unwrap_or(display_ratio));
+        let peak_ratio = hover_ratio.unwrap_or_else(|| {
+            if pb.duration_ms > 0 {
+                let sync_ms = self.bridge.viz_tap().sync_delay_ms();
+                let synced = display_pos_ms.saturating_sub(sync_ms);
+                (synced as f32 / pb.duration_ms as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        let peak_idx = ((peak_ratio.clamp(0.0, 0.9999)) * WAVEFORM_BINS as f32) as usize;
+        let peak_raw = (0..=2)
+            .filter_map(|back| bins.get(peak_idx.saturating_sub(back)).copied().filter(|&b| b > 0))
+            .next()
+            .unwrap_or_else(|| bin_at_ratio(&bins, peak_ratio));
         let peak_label = format_relative_peak_db(peak_raw, track_max);
 
         let (title, subtitle, cover) = match &pb.current_track {
@@ -433,37 +446,13 @@ impl SpotiflowApp {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
-                                    if let Some(prev_r) = this.waveform_scrubbing.take() {
-                                        let ratio = ratio_from_bounds(
-                                            this.waveform_bounds.get(),
-                                            ev.position.x,
-                                        )
-                                        .unwrap_or(prev_r);
-                                        let target_ms =
-                                            (this.playback.duration_ms as f32 * ratio).round()
-                                                as u32;
-                                        this.playback.position_ms = target_ms;
-                                        this.bridge.send(UiCommand::SeekMs(target_ms));
-                                        cx.notify();
-                                    }
+                                    this.finish_waveform_scrub(ev.position.x, false, cx);
                                 }),
                             )
                             .on_mouse_up_out(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseUpEvent, _window, cx| {
-                                    if let Some(prev_r) = this.waveform_scrubbing.take() {
-                                        let ratio = ratio_from_bounds(
-                                            this.waveform_bounds.get(),
-                                            ev.position.x,
-                                        )
-                                        .unwrap_or(prev_r);
-                                        let target_ms =
-                                            (this.playback.duration_ms as f32 * ratio).round()
-                                                as u32;
-                                        this.playback.position_ms = target_ms;
-                                        this.bridge.send(UiCommand::SeekMs(target_ms));
-                                        cx.notify();
-                                    }
+                                    this.finish_waveform_scrub(ev.position.x, true, cx);
                                 }),
                             )
                             .on_hover(cx.listener(|this, hovered, _window, cx| {

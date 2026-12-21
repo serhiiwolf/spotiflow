@@ -25,28 +25,6 @@ impl SpotiflowApp {
             window.remove_window();
             return;
         }
-        if ctrl && key.eq_ignore_ascii_case("k") {
-            self.open_search_focus(cx);
-            return;
-        }
-        if ctrl && key.eq_ignore_ascii_case("l") {
-            self.clear_search(cx);
-            return;
-        }
-        if ctrl && key.eq_ignore_ascii_case("r") {
-            self.refresh_playlists(cx);
-            return;
-        }
-        if ctrl && key.eq_ignore_ascii_case("p") {
-            self.toggle_local_player(cx);
-            return;
-        }
-        if ctrl && shift && key.eq_ignore_ascii_case("a") {
-            self.status_banner = Some(("Starting Spotify OAuth authorization...".to_string(), false));
-            self.bridge.send(UiCommand::ConnectWebApi);
-            cx.notify();
-            return;
-        }
         if key == "f11" {
             window.toggle_fullscreen();
             return;
@@ -60,17 +38,18 @@ impl SpotiflowApp {
                 return;
             }
             let list = self.owned_playlists_filtered(&self.playlist_modal_input);
+            let visible_len = list.len().min(8);
             if key == "down" {
-                if !list.is_empty() {
-                    self.overlay_cursor = (self.overlay_cursor + 1) % list.len();
+                if visible_len > 0 {
+                    self.overlay_cursor = (self.overlay_cursor + 1) % visible_len;
                     cx.notify();
                 }
                 return;
             }
             if key == "up" {
-                if !list.is_empty() {
+                if visible_len > 0 {
                     self.overlay_cursor = if self.overlay_cursor == 0 {
-                        list.len() - 1
+                        visible_len - 1
                     } else {
                         self.overlay_cursor - 1
                     };
@@ -668,7 +647,7 @@ impl SpotiflowApp {
                 window.toggle_fullscreen();
                 return;
             }
-            if self.active_section == NavSection::Lyrics {
+            if matches!(self.active_section, NavSection::Lyrics | NavSection::Waveform) {
                 if !self.navigate_back(cx) {
                     self.select_section(NavSection::Home, cx);
                 }
@@ -677,6 +656,28 @@ impl SpotiflowApp {
         }
 
         // 3. NORMAL TUI-hybrid mode (`SpotitUI` + Figma shortcuts, supporting both EN and UK keyboard layouts)
+        if ctrl && key.eq_ignore_ascii_case("k") {
+            self.open_search_focus(cx);
+            return;
+        }
+        if ctrl && key.eq_ignore_ascii_case("l") {
+            self.clear_search(cx);
+            return;
+        }
+        if ctrl && key.eq_ignore_ascii_case("r") {
+            self.refresh_playlists(cx);
+            return;
+        }
+        if ctrl && key.eq_ignore_ascii_case("p") {
+            self.toggle_local_player(cx);
+            return;
+        }
+        if ctrl && shift && key.eq_ignore_ascii_case("a") {
+            self.status_banner = Some(("Starting Spotify OAuth authorization...".to_string(), false));
+            self.bridge.send(UiCommand::ConnectWebApi);
+            cx.notify();
+            return;
+        }
         if let Some(ch) = &event.keystroke.key_char {
             match ch.as_str() {
                 ":" | "Ж" => {
@@ -1207,8 +1208,25 @@ impl SpotiflowApp {
 
     pub fn finish_seek_scrub(&mut self, x: Pixels, cx: &mut Context<Self>) {
         if let Some(prev_ratio) = self.scrubbing_seek.take() {
+            self.hover_seek_ratio = None;
             let final_ratio =
                 ratio_from_bounds(self.seek_bar_bounds.get(), x).unwrap_or(prev_ratio);
+            if self.playback.duration_ms > 0 {
+                let target = (self.playback.duration_ms as f32 * final_ratio).round() as u32;
+                self.playback.position_ms = target;
+                self.bridge.send(UiCommand::SeekMs(target));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn finish_waveform_scrub(&mut self, x: Pixels, clear_hover: bool, cx: &mut Context<Self>) {
+        if let Some(prev_ratio) = self.waveform_scrubbing.take() {
+            if clear_hover {
+                self.waveform_hover_ratio = None;
+            }
+            let final_ratio =
+                ratio_from_bounds(self.waveform_bounds.get(), x).unwrap_or(prev_ratio);
             if self.playback.duration_ms > 0 {
                 let target = (self.playback.duration_ms as f32 * final_ratio).round() as u32;
                 self.playback.position_ms = target;
@@ -1292,6 +1310,20 @@ impl SpotiflowApp {
                 cx.notify();
             }
         }
+        if self.waveform_scrubbing.is_some() {
+            if !left_pressed {
+                self.finish_waveform_scrub(event.position.x, true, cx);
+            } else if let Some(ratio) =
+                ratio_from_bounds(self.waveform_bounds.get(), event.position.x)
+            {
+                self.waveform_scrubbing = Some(ratio);
+                self.waveform_hover_ratio = Some(ratio);
+                cx.notify();
+            }
+        }
+        if self.dragging_queue_row.is_some() && !left_pressed {
+            self.finish_queue_drag(cx);
+        }
         if self.dragging_volume {
             if !left_pressed {
                 self.finish_volume_drag(event.position.x, cx);
@@ -1314,6 +1346,7 @@ impl SpotiflowApp {
         cx: &mut Context<Self>,
     ) {
         self.finish_seek_scrub(event.position.x, cx);
+        self.finish_waveform_scrub(event.position.x, true, cx);
         self.finish_volume_drag(event.position.x, cx);
         self.finish_queue_drag(cx);
     }

@@ -173,7 +173,7 @@ pub(super) fn spawn_liked_pagination(
     let my_gen = liked_gen.fetch_add(1, Ordering::Relaxed) + 1;
 
     tokio::spawn(async move {
-        let (first_batch, total) = match api.liked_songs_page(50, 0).await {
+        let (first_batch, mut total, first_raw_count) = match api.liked_songs_page(50, 0).await {
             Ok(res) => res,
             Err(e) => {
                 let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
@@ -195,20 +195,23 @@ pub(super) fn spawn_liked_pagination(
             })
             .await;
 
-        let mut offset = all_tracks.len();
-        while offset < total {
+        let mut offset = first_raw_count;
+        while offset < total && first_raw_count > 0 {
             if liked_gen.load(Ordering::Relaxed) != my_gen {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(35)).await;
 
             match api.liked_songs_page(50, offset).await {
-                Ok((batch, new_total)) => {
-                    if batch.is_empty() {
+                Ok((batch, new_total, raw_count)) => {
+                    if raw_count == 0 {
                         break;
                     }
-                    offset += batch.len();
-                    all_tracks.extend(batch.clone());
+                    offset += raw_count;
+                    total = new_total;
+                    if !batch.is_empty() {
+                        all_tracks.extend(batch.clone());
+                    }
                     if liked_gen.load(Ordering::Relaxed) != my_gen {
                         return;
                     }
@@ -249,7 +252,8 @@ pub(super) fn spawn_playlist_tracks_pagination(
             match api.playlist_items_page(&playlist_id, 100, 0).await {
                 Ok(PlaylistPageOutcome::Page {
                     tracks: first_batch,
-                    total,
+                    mut total,
+                    raw_count: first_raw_count,
                 }) => {
                     if playlist_gen.load(Ordering::Relaxed) != my_gen {
                         return;
@@ -265,8 +269,8 @@ pub(super) fn spawn_playlist_tracks_pagination(
                         })
                         .await;
 
-                    let mut offset = all_tracks.len();
-                    while offset < total {
+                    let mut offset = first_raw_count;
+                    while offset < total && first_raw_count > 0 {
                         if playlist_gen.load(Ordering::Relaxed) != my_gen {
                             return;
                         }
@@ -276,12 +280,16 @@ pub(super) fn spawn_playlist_tracks_pagination(
                             Ok(PlaylistPageOutcome::Page {
                                 tracks: batch,
                                 total: new_total,
+                                raw_count,
                             }) => {
-                                if batch.is_empty() {
+                                if raw_count == 0 {
                                     break;
                                 }
-                                offset += batch.len();
-                                all_tracks.extend(batch.clone());
+                                offset += raw_count;
+                                total = new_total;
+                                if !batch.is_empty() {
+                                    all_tracks.extend(batch.clone());
+                                }
                                 if playlist_gen.load(Ordering::Relaxed) != my_gen {
                                     return;
                                 }

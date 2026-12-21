@@ -382,6 +382,11 @@ mod imp {
             let hwnd_raw = self.tray_hwnd.swap(0, Ordering::Relaxed);
             if hwnd_raw != 0 {
                 unsafe {
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd_raw as HWND;
+                    nid.uID = TRAY_ICON_UID;
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
                     PostMessageW(hwnd_raw as HWND, WM_DESTROY, 0, 0);
                 }
             }

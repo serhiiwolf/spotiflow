@@ -144,6 +144,7 @@ impl NativePlayer {
         let session = Session::new(session_config, Some(cache));
         let tap_for_sink = viz_tap.clone();
         let output_for_sink = audio_output.clone();
+        let soft_vol_for_sink = Arc::new(std::sync::Mutex::new(mixer.get_soft_volume()));
         let player = Player::new(
             player_config,
             session.clone(),
@@ -152,6 +153,7 @@ impl NativePlayer {
                 Box::new(DynamicRodioSink::new(
                     output_for_sink.clone(),
                     tap_for_sink.clone(),
+                    soft_vol_for_sink.clone(),
                     audio_format,
                 ))
             },
@@ -189,7 +191,6 @@ impl NativePlayer {
         let state_clone = state.clone();
         let tx_clone = event_tx.clone();
         let viz_tap_ev = viz_tap.clone();
-        viz_tap_ev.set_playback_volume(clamped_vol);
 
         // Forward librespot PlayerEvents to GPUI via async_channel
         let player_events_handle = tokio::spawn(async move {
@@ -260,9 +261,7 @@ impl NativePlayer {
                     }
                     PlayerEvent::VolumeChanged { volume } => {
                         let mut snap = state_clone.lock().await;
-                        let vol = (volume as f32 / u16::MAX as f32).clamp(0.0, 1.0);
-                        snap.volume = vol;
-                        viz_tap_ev.set_playback_volume(vol);
+                        snap.volume = (volume as f32 / u16::MAX as f32).clamp(0.0, 1.0);
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::ShuffleChanged { shuffle } => {

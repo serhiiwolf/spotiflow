@@ -1126,7 +1126,7 @@ impl SpotiflowApp {
                                         .text_color(if is_playing_this || is_selected {
                                             theme.text_on_accent
                                         } else {
-                                            theme.text_bright
+                                            gpui::rgb(0xF6F5F1)
                                         }),
                                 ),
                         ),

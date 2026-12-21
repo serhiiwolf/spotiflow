@@ -6,6 +6,7 @@ use librespot::playback::{
     config::AudioFormat,
     convert::Converter,
     decoder::AudioPacket,
+    mixer::VolumeGetter,
     NUM_CHANNELS, SAMPLE_RATE,
 };
 use std::collections::HashSet;
@@ -135,6 +136,7 @@ pub fn list_output_devices() -> Vec<AudioOutputDevice> {
 pub struct DynamicRodioSink {
     control: Arc<AudioOutputControl>,
     tap: Arc<AudioVizTap>,
+    soft_volume: Arc<Mutex<Box<dyn VolumeGetter + Send>>>,
     format: AudioFormat,
     rodio_sink: Option<rodio::Sink>,
     _stream: Option<rodio::OutputStream>,
@@ -150,12 +152,14 @@ impl DynamicRodioSink {
     pub fn new(
         control: Arc<AudioOutputControl>,
         tap: Arc<AudioVizTap>,
+        soft_volume: Arc<Mutex<Box<dyn VolumeGetter + Send>>>,
         format: AudioFormat,
     ) -> Self {
         let now = Instant::now();
         let mut sink = Self {
             control,
             tap,
+            soft_volume,
             format,
             rodio_sink: None,
             _stream: None,
@@ -364,6 +368,9 @@ impl Sink for DynamicRodioSink {
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         if let AudioPacket::Samples(ref samples) = packet {
+            if let Ok(vg) = self.soft_volume.try_lock() {
+                self.tap.set_mixer_attenuation(vg.attenuation_factor() as f32);
+            }
             self.tap.push_stereo_f64(samples);
         }
 

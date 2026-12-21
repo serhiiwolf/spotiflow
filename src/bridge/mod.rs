@@ -915,7 +915,9 @@ async fn run_core_loop(
                 context_uri,
                 shuffle,
             } => {
-                resume.record_play_tracks(&tracks, start_index, context_uri.clone(), shuffle);
+                queue_reordered = false;
+                user_queued.clear();
+                staged_autoplay.clear();
                 ensure_player_ready(
                     &config,
                     &event_tx,
@@ -929,6 +931,7 @@ async fn run_core_loop(
                     user_stopped,
                 )
                 .await;
+                resume.record_play_tracks(&tracks, start_index, context_uri.clone(), shuffle);
                 if let Some(ref p) = player {
                     let res = p
                         .play_tracks(tracks.clone(), start_index, context_uri.clone(), shuffle)
@@ -982,6 +985,9 @@ async fn run_core_loop(
             }
 
             UiCommand::PlayUri(uri) => {
+                queue_reordered = false;
+                user_queued.clear();
+                staged_autoplay.clear();
                 if uri.starts_with("rec:") {
                     let now_s = unix_now();
                     let cur_track = if let Some(ref p) = player {
@@ -1347,7 +1353,6 @@ async fn run_core_loop(
             }
 
             UiCommand::SeekMs(ms) => {
-                resume.position_ms = ms;
                 ensure_player_ready(
                     &config,
                     &event_tx,
@@ -1361,6 +1366,7 @@ async fn run_core_loop(
                     user_stopped,
                 )
                 .await;
+                resume.position_ms = ms;
                 if let Some(ref p) = player {
                     if resume.needs_reload_on_play && resume.has_playable_state() {
                         if let Err(e) = resume.resume_on(p, true).await {
@@ -1399,7 +1405,6 @@ async fn run_core_loop(
             }
 
             UiCommand::SetVolume(vol) => {
-                resume.volume = vol.clamp(0.0, 1.0);
                 ensure_player_ready(
                     &config,
                     &event_tx,
@@ -1413,6 +1418,7 @@ async fn run_core_loop(
                     user_stopped,
                 )
                 .await;
+                resume.volume = vol.clamp(0.0, 1.0);
                 if let Some(ref p) = player {
                     if let Err(e) = p.set_volume(vol).await {
                         if is_recoverable_player_error(&e) {
@@ -1442,7 +1448,6 @@ async fn run_core_loop(
             }
 
             UiCommand::SetShuffle(shuffle) => {
-                resume.shuffle = shuffle;
                 ensure_player_ready(
                     &config,
                     &event_tx,
@@ -1456,6 +1461,7 @@ async fn run_core_loop(
                     user_stopped,
                 )
                 .await;
+                resume.shuffle = shuffle;
                 if let Some(ref p) = player {
                     if let Err(e) = p.set_shuffle(shuffle).await {
                         if is_recoverable_player_error(&e) {
@@ -1485,7 +1491,6 @@ async fn run_core_loop(
             }
 
             UiCommand::SetRepeat(mode) => {
-                resume.repeat_mode = mode;
                 ensure_player_ready(
                     &config,
                     &event_tx,
@@ -1499,6 +1504,7 @@ async fn run_core_loop(
                     user_stopped,
                 )
                 .await;
+                resume.repeat_mode = mode;
                 if let Some(ref p) = player {
                     if let Err(e) = p.set_repeat(mode).await {
                         if is_recoverable_player_error(&e) {
@@ -1757,6 +1763,9 @@ async fn run_core_loop(
                     )
                     .await;
                     if let Some(ref p) = player {
+                        queue_reordered = false;
+                        user_queued.clear();
+                        staged_autoplay.clear();
                         resume.record_play_tracks(&tracks, 0, None, false);
                         if let Err(e) = p.play_tracks(tracks, 0, None, false).await {
                             let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
@@ -1774,11 +1783,12 @@ async fn run_core_loop(
 
             UiCommand::LoadTasteSummary => {
                 let now_s = unix_now();
-                if let Ok(guard) = cache.lock() {
-                    if let Some(ref c) = *guard {
-                        let summary = load_rec_data_from_cache(c).summarize(now_s);
-                        let _ = event_tx.send(CoreEvent::TasteSummaryLoaded(summary)).await;
-                    }
+                let summary_opt = cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| load_rec_data_from_cache(c).summarize(now_s)));
+                if let Some(summary) = summary_opt {
+                    let _ = event_tx.send(CoreEvent::TasteSummaryLoaded(summary)).await;
                 }
             }
 
@@ -2885,6 +2895,13 @@ async fn run_core_loop(
             UiCommand::Logout => {
                 user_stopped = true;
                 pending_reconnect_at = None;
+                liked_gen.fetch_add(1, Ordering::Relaxed);
+                playlist_gen.fetch_add(1, Ordering::Relaxed);
+                home_gen.fetch_add(1, Ordering::Relaxed);
+                queue_reordered = false;
+                active_track_started = None;
+                last_completed_seeds.clear();
+                resume = PlaybackResumeState::default();
                 user_queued.clear();
                 staged_autoplay.clear();
                 if let Some(p) = player.take() {
@@ -3092,6 +3109,29 @@ async fn run_core_loop(
             }
 
             UiCommand::Shutdown => {
+                if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
+                    if let Ok(mut guard) = cache.lock() {
+                        if let Some(ref mut c) = *guard {
+                            let _ = c.upsert_track_waveform(&wf_uri, wf_dur, &wf_bins, unix_now());
+                        }
+                    }
+                }
+                if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
+                    finalize_played_track(
+                        prev_track,
+                        started_at,
+                        started_inst,
+                        false,
+                        false,
+                        &resume.context_uri,
+                        &mut last_completed_seeds,
+                        &viz_tap,
+                        &cache,
+                        &event_tx,
+                        unix_now(),
+                    )
+                    .await;
+                }
                 liked_gen.fetch_add(1, Ordering::Relaxed);
                 playlist_gen.fetch_add(1, Ordering::Relaxed);
                 home_gen.fetch_add(1, Ordering::Relaxed);

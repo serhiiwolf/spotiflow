@@ -5,8 +5,21 @@ use serde::Deserialize;
 
 const API_BASE: &str = "https://api.spotify.com/v1";
 
+fn compact_error_body(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect()
+}
+
 pub enum PlaylistPageOutcome {
-    Page { tracks: Vec<Track>, total: usize },
+    Page {
+        tracks: Vec<Track>,
+        total: usize,
+        raw_count: usize,
+    },
     /// Spotify 2026 Development Mode returns 403/404 on `/playlists/{id}/items`
     /// for playlists not owned/collaborated on by the user.
     Restricted,
@@ -223,6 +236,7 @@ impl SpotifyWebApi {
         let mut resp = self
             .http
             .delete(format!("{API_BASE}/playlists/{playlist_id}/followers"))
+            .header(reqwest::header::CONTENT_LENGTH, 0)
             .bearer_auth(&self.access_token)
             .send()
             .await
@@ -230,7 +244,10 @@ impl SpotifyWebApi {
 
         if matches!(
             resp.status(),
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::LENGTH_REQUIRED
         ) {
             let encoded_uri = url::form_urlencoded::byte_serialize(
                 format!("spotify:playlist:{playlist_id}").as_bytes(),
@@ -239,6 +256,7 @@ impl SpotifyWebApi {
             resp = self
                 .http
                 .delete(format!("{API_BASE}/me/library?uris={encoded_uri}"))
+                .header(reqwest::header::CONTENT_LENGTH, 0)
                 .bearer_auth(&self.access_token)
                 .send()
                 .await
@@ -253,28 +271,39 @@ impl SpotifyWebApi {
                     "Deleting playlists requires re-auth (:auth) to grant playlist-modify scopes"
                 ));
             }
-            return Err(anyhow!("Delete playlist forbidden (HTTP 403): {body}"));
+            return Err(anyhow!(
+                "Delete playlist forbidden (HTTP 403): {}",
+                compact_error_body(&body)
+            ));
         }
         if !status.is_success() {
-            return Err(anyhow!("Delete playlist failed (HTTP {status}): {body}"));
+            return Err(anyhow!(
+                "Delete playlist failed (HTTP {status}): {}",
+                compact_error_body(&body)
+            ));
         }
         Ok(())
     }
 
-    /// Fetch a single page of Liked Songs (`/me/tracks`), returning `(tracks, total)`.
+    /// Fetch a single page of Liked Songs (`/me/tracks`), returning `(tracks, total, raw_count)`.
     /// Supports both 2026 `"item"` and legacy `"track"` wrapper keys.
-    pub async fn liked_songs_page(&self, limit: usize, offset: usize) -> Result<(Vec<Track>, usize)> {
+    pub async fn liked_songs_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Track>, usize, usize)> {
         let page_size = limit.clamp(1, 50);
         let path = format!("/me/tracks?limit={page_size}&offset={offset}");
         let page: Paging<WrappedTrackItem> = self.get_json(&path).await?;
-        let mut tracks = Vec::with_capacity(page.items.len());
+        let raw_count = page.items.len();
+        let mut tracks = Vec::with_capacity(raw_count);
         for wrapper in page.items {
             if let Some(t) = wrapper.into_track() {
                 tracks.push(t);
             }
         }
-        let total = page.total.unwrap_or(offset + tracks.len());
-        Ok((tracks, total))
+        let total = page.total.unwrap_or(offset + raw_count);
+        Ok((tracks, total, raw_count))
     }
 
     /// Fetch ALL user playlists across all pages, supporting both 2026 `items.total` and legacy `tracks.total`.
@@ -458,20 +487,28 @@ impl SpotifyWebApi {
             return Ok(PlaylistPageOutcome::Restricted);
         }
         if !status.is_success() {
-            return Err(anyhow!("Spotify API HTTP {status}: {body}"));
+            return Err(anyhow!(
+                "Spotify API HTTP {status}: {}",
+                compact_error_body(&body)
+            ));
         }
 
         let page: Paging<WrappedTrackItem> = serde_json::from_str(&body)
             .with_context(|| format!("Failed to parse playlist items for {playlist_id}"))?;
 
-        let mut tracks = Vec::with_capacity(page.items.len());
+        let raw_count = page.items.len();
+        let mut tracks = Vec::with_capacity(raw_count);
         for wrapper in page.items {
             if let Some(t) = wrapper.into_track() {
                 tracks.push(t);
             }
         }
-        let total = page.total.unwrap_or(offset + tracks.len());
-        Ok(PlaylistPageOutcome::Page { tracks, total })
+        let total = page.total.unwrap_or(offset + raw_count);
+        Ok(PlaylistPageOutcome::Page {
+            tracks,
+            total,
+            raw_count,
+        })
     }
 
     /// Fallback for third-party playlists when Web API is in Dev Mode (403) and librespot is disconnected.
@@ -597,7 +634,7 @@ impl SpotifyWebApi {
         start_offset: usize,
     ) -> Result<(Vec<Track>, bool)> {
         let parsed = parse_search_modifiers(raw_query);
-        if parsed.spotify_query.trim().is_empty() || parsed.artist_mode {
+        if parsed.spotify_query.trim().is_empty() || parsed.artist_mode || parsed.playlist_mode {
             return Ok((Vec::new(), false));
         }
 

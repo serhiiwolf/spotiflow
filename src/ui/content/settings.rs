@@ -257,7 +257,7 @@ impl SpotiflowApp {
                                             .px(px(10.0))
                                             .py(px(7.0))
                                             .rounded(px(6.0))
-                                            .bg(theme.surface_chrome)
+                                            .bg(theme.surface_canvas)
                                             .border_1()
                                             .border_color(if editing_cid {
                                                 theme.accent_primary

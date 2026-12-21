@@ -276,6 +276,7 @@ impl SpotiflowApp {
                     self.input_mode = InputMode::Search;
                 } else {
                     self.search_query = rest;
+                    self.search_cursor = self.search_query.len();
                     self.input_mode = InputMode::Normal;
                     self.submit_search(cx);
                 }

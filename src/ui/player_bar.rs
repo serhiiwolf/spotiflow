@@ -816,12 +816,14 @@ impl SpotiflowApp {
                     .items_center()
                     .h(px(28.0))
                     .w_full()
+                    .overflow_hidden()
                     .pl(px(14.0))
                     .pr(px(16.0))
                     .gap(px(10.0))
                     .bg(theme.surface_chrome)
                     .child(
                         div()
+                            .flex_none()
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
@@ -837,6 +839,9 @@ impl SpotiflowApp {
                         div()
                             .id("statusbar-cmd-trigger")
                             .occlude()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .px(px(4.0))
                             .py(px(2.0))
                             .flex()
@@ -850,6 +855,7 @@ impl SpotiflowApp {
                             }))
                             .child(
                                 div()
+                                    .flex_none()
                                     .font_family(MONO_FONT)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(px(13.0))
@@ -858,6 +864,8 @@ impl SpotiflowApp {
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .font_family(MONO_FONT)
                                     .text_size(px(12.0))
                                     .text_color(status_left_text.1)
@@ -866,7 +874,6 @@ impl SpotiflowApp {
                                     .child(status_left_text.0),
                             ),
                     )
-                    .child(div().flex_1().min_w(px(8.0)))
                     .child(
                         div()
                             .flex()

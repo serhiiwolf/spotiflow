@@ -148,7 +148,7 @@ impl MetadataCache {
         tx.execute("DELETE FROM playlists", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO playlists (id, name, owner, track_count, cover_url, sort_order)
+                "INSERT OR REPLACE INTO playlists (id, name, owner, track_count, cover_url, sort_order)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for (idx, p) in playlists.iter().enumerate() {

@@ -4,11 +4,12 @@ use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
 use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
 
-pub const COMMAND_HINTS: [(&str, &str, &str); 28] = [
+pub const COMMAND_HINTS: [(&str, &str, &str); 29] = [
     (":pl new <name>", "Create a new private Spotify playlist", "pl new "),
     (":pl delete", "Delete the currently open owned playlist", "pl delete"),
     (":pl-add", "Add selected or playing track to a playlist (P)", "pl-add"),
     (":lyrics", "Toggle synced lyrics for the current track (L)", "lyrics"),
+    (":waveform [on|off]", "Open Waveform view (W) or toggle auto-recording", "waveform "),
     (":queue-add", "Add selected track to playback queue (Q)", "queue-add"),
     (":queue-clear", "Clear upcoming tracks from playback queue", "queue-clear"),
     (":logout", "Sign out and clear saved Spotify tokens", "logout"),
@@ -1002,7 +1003,7 @@ impl SpotiflowApp {
             ("+ / - · Wheel", "Volume ±5% · Drag or scroll over volume (:v)"),
             ("m", "Mute / Unmute audio (:mute / :unmute)"),
             ("f · x", "Like (:like) / Dislike track (:dislike)"),
-            ("L", "Toggle Synced Lyrics (:lyrics · [ / ] offset · g sync)"),
+            ("L · W", "Synced Lyrics (:lyrics) · Waveform view (:wave)"),
             ("a", "Toggle endless Smart Queue (:autoplay)"),
             ("s · r", "Shuffle / Repeat (in Lyrics: r refetches LRCLIB)"),
             ("d", "Spotify Connect Devices (j/k+Enter, :devices)"),
@@ -1037,8 +1038,9 @@ impl SpotiflowApp {
             ("Ctrl+Q", "Quit Spotiflow (:quit) · Ctrl+Shift+A Auth"),
         ];
 
-        const CMD_KEYS: [(&str, &str); 14] = [
+        const CMD_KEYS: [(&str, &str); 15] = [
             (":lyrics", "Toggle synced LRCLIB lyrics for active track (L)"),
+            (":waveform [on|off]", "Open Waveform view (W) or toggle SQLite recording"),
             (":queue-add", "Add selected track to playback queue (Q)"),
             (":queue-clear", "Clear upcoming tracks from playback queue"),
             (":man", "Open Keybindings & Command Manual (?)"),
