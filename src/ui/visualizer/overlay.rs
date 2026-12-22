@@ -32,12 +32,12 @@ impl SpotiflowApp {
             waveform: viz.waveform,
             particles: viz.particles,
             fluid: if viz.mode == VizMode::Fluid {
-                Some(viz.fluid.snapshot())
+                Some(std::sync::Arc::new(viz.fluid.snapshot()))
             } else {
                 None
             },
             reaction: if viz.mode == VizMode::Reaction {
-                Some(viz.reaction.snapshot())
+                Some(std::sync::Arc::new(viz.reaction.snapshot()))
             } else {
                 None
             },

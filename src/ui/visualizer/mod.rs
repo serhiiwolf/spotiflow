@@ -19,8 +19,8 @@ pub(super) struct VizRenderSnapshot {
     pub(super) peaks: [f32; NUM_BANDS],
     pub(super) waveform: [f32; WAVEFORM_LEN],
     pub(super) particles: [VizParticle; NUM_PARTICLES],
-    pub(super) fluid: Option<FluidSnapshot>,
-    pub(super) reaction: Option<ReactionSnapshot>,
+    pub(super) fluid: Option<std::sync::Arc<FluidSnapshot>>,
+    pub(super) reaction: Option<std::sync::Arc<ReactionSnapshot>>,
     pub(super) bass: f32,
     pub(super) mid: f32,
     pub(super) treble: f32,
@@ -111,7 +111,7 @@ pub(super) fn fast_log2(x: f32) -> f32 {
     let exp = ((bits >> 23) & 0xFF) as i32 - 127;
     let mant = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
     let m = mant - 1.0;
-    exp as f32 + m * (1.442_695 - 0.442_695 * m)
+    exp as f32 + m * (std::f32::consts::LOG2_E - (std::f32::consts::LOG2_E - 1.0) * m)
 }
 
 

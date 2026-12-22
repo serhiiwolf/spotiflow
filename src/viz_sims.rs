@@ -729,8 +729,8 @@ impl FluidSim {
             let row = y * w;
             for x in 1..(w - 1) {
                 let i = row + x;
-                self.vx[i] -= 0.5 * (self.p[i + 1] - self.p[i - 1]);
-                self.vy[i] -= 0.5 * (self.p[i + w] - self.p[i - w]);
+                self.vx[i] = (self.vx[i] - 0.5 * (self.p[i + 1] - self.p[i - 1])).clamp(-30.0, 30.0);
+                self.vy[i] = (self.vy[i] - 0.5 * (self.p[i + w] - self.p[i - w])).clamp(-30.0, 30.0);
             }
         }
 

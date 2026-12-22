@@ -313,7 +313,7 @@ impl PassiveProfiler {
 /// Compensates for `RodioSink`'s ~480ms pre-buffering queue using a 1.48s delay-line ring buffer
 /// so visual kicks land in exact lockstep with the sound exiting the speakers.
 /// Also feeds an ultra-lightweight (~8 Hz decimated) passive audio profiler for recommendations.
-/// Lightweight progressive waveform recorder storing 120 normalized RMS/peak bins per track.
+/// Lightweight progressive waveform recorder storing 240 normalized RMS/peak bins per track.
 /// `0` strictly means unmeasured (never fake noise); `1..=255` is real captured amplitude.
 struct WaveformCollector {
     track_uri: String,
@@ -585,16 +585,21 @@ impl AudioVizTap {
         let frames = (interleaved.len() / 2) as u32;
         let acc = self.passive_frames.fetch_add(frames, Ordering::Relaxed) + frames;
         if acc >= 1_764 {
-            self.passive_frames.store(0, Ordering::Relaxed);
+            let mut consumed = false;
             if let Ok(mut prof) = self.passive.try_lock() {
                 prof.ingest_window(interleaved, acc);
+                consumed = true;
             }
             if self.waveform_recording.load(Ordering::Relaxed) {
                 let delay = self.sync_delay_ms.load(Ordering::Relaxed);
                 let vol = f32::from_bits(self.waveform_volume_bits.load(Ordering::Relaxed));
                 if let Ok(mut wf) = self.waveform.try_lock() {
                     wf.ingest_window(interleaved, acc, delay, vol);
+                    consumed = true;
                 }
+            }
+            if consumed {
+                self.passive_frames.store(0, Ordering::Relaxed);
             }
         }
 
@@ -620,9 +625,9 @@ impl AudioVizTap {
     /// Copies the `FFT_SIZE` mono samples currently exiting the speakers (reading `sync_delay_ms`
     /// behind `write_pos`, smoothly interpolated by wall-clock time since the last write).
     pub fn snapshot(&self, out: &mut [f32; FFT_SIZE]) -> u64 {
-        let seq = self.write_seq.load(Ordering::Relaxed);
         let delay_ms = self.sync_delay_ms.load(Ordering::Relaxed);
         if let Ok(guard) = self.ring.lock() {
+            let seq = self.write_seq.load(Ordering::Relaxed);
             if guard.total_written < FFT_SIZE {
                 out.fill(0.0);
                 return seq;
@@ -647,8 +652,9 @@ impl AudioVizTap {
                 out[..first].copy_from_slice(&guard.samples[start_pos..]);
                 out[first..].copy_from_slice(&guard.samples[..FFT_SIZE - first]);
             }
+            return seq;
         }
-        seq
+        self.write_seq.load(Ordering::Relaxed)
     }
 }
 
@@ -888,12 +894,14 @@ impl VizState {
             self.treble *= decay;
             self.rms *= decay;
             self.beat_pulse *= (-dt * 8.0).exp();
-            self.plasma_wave_r += dt * 0.95;
             self.plasma_wave_strength *= (-dt * 3.5).exp();
             if self.stale_frames > 90 {
                 self.estimated_bpm = 0;
             }
-            self.step_active_sim(dt, false);
+            if is_playing {
+                self.plasma_wave_r += dt * 0.95;
+                self.step_active_sim(dt, false);
+            }
             return;
         }
 
@@ -936,8 +944,12 @@ impl VizState {
         }
         fft_radix2(&mut self.fft_re, &mut self.fft_im);
 
-        // Extract 48 log-spaced perceptual bands with aggressive attack & punchy dynamic contrast
-        let norm = 2.0 / FFT_SIZE as f32;
+        // Extract 48 log-spaced perceptual bands with Hann coherent-gain compensation (0.5x)
+        let norm = 4.0 / FFT_SIZE as f32;
+        let bin_hz = SAMPLE_RATE / FFT_SIZE as f32;
+        let min_hz = 32.0_f32;
+        let max_hz = 16_000.0_f32;
+        let max_bin = FFT_SIZE / 2 - 1;
         let attack = 1.0 - (-dt * 72.0).exp(); // instant snap on kicks & snares
         let release = 1.0 - (-dt * 20.0).exp(); // fast recovery so every beat punches cleanly
         let peak_fall = dt * 0.55;
@@ -953,14 +965,32 @@ impl VizState {
             let mut max_mag = 0.0_f32;
             let mut sum_mag = 0.0_f32;
             let count = (hi - lo).max(1) as f32;
-            for k in lo..hi {
-                let mag = (self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k])
+            if hi - lo <= 1 {
+                // Sub-bin linear interpolation so low bands (32-140 Hz) stay distinct
+                let f_mid = min_hz * (max_hz / min_hz).powf((b as f32 + 0.5) / NUM_BANDS as f32);
+                let exact = (f_mid / bin_hz).clamp(1.0, (max_bin - 1) as f32);
+                let k0 = exact.floor() as usize;
+                let frac = exact - k0 as f32;
+                let m0 = (self.fft_re[k0] * self.fft_re[k0] + self.fft_im[k0] * self.fft_im[k0])
                     .sqrt()
                     * norm;
-                if mag > max_mag {
-                    max_mag = mag;
+                let m1 = (self.fft_re[k0 + 1] * self.fft_re[k0 + 1]
+                    + self.fft_im[k0 + 1] * self.fft_im[k0 + 1])
+                    .sqrt()
+                    * norm;
+                let mag = m0 + (m1 - m0) * frac;
+                max_mag = mag;
+                sum_mag = mag;
+            } else {
+                for k in lo..hi {
+                    let mag = (self.fft_re[k] * self.fft_re[k] + self.fft_im[k] * self.fft_im[k])
+                        .sqrt()
+                        * norm;
+                    if mag > max_mag {
+                        max_mag = mag;
+                    }
+                    sum_mag += mag;
                 }
-                sum_mag += mag;
             }
             // Blend peak & mean + gentle high-frequency tilt + punchy contrast curve
             let avg_mag = sum_mag / count;

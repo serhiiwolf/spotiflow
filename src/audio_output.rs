@@ -367,13 +367,6 @@ impl Sink for DynamicRodioSink {
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
-        if let AudioPacket::Samples(ref samples) = packet {
-            if let Ok(vg) = self.soft_volume.try_lock() {
-                self.tap.set_mixer_attenuation(vg.attenuation_factor() as f32);
-            }
-            self.tap.push_stereo_f64(samples);
-        }
-
         self.ensure_output_ready(false);
 
         let Some(ref sink) = self.rodio_sink else {
@@ -381,6 +374,13 @@ impl Sink for DynamicRodioSink {
             thread::sleep(Duration::from_millis(20));
             return Ok(());
         };
+
+        if let AudioPacket::Samples(ref samples) = packet {
+            if let Ok(vg) = self.soft_volume.try_lock() {
+                self.tap.set_mixer_attenuation(vg.attenuation_factor() as f32);
+            }
+            self.tap.push_stereo_f64(samples);
+        }
 
         let samples = packet
             .samples()

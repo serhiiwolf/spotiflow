@@ -8,7 +8,7 @@ use std::f32::consts::PI;
 /// upper/lower lensing arches, asymmetric relativistic Doppler beaming, blazing photon ring,
 /// bipolar astrophysical jets, traveling beat gravitational shockwaves, and 5 song-adaptive
 /// regimes (`Gargantua`, `Quasar Jet`, `Kerr Spin`, `Tidal Surge`, `Void Corona`).
-/// Supports both `Normal` (`112×63`) and `Extra` (`160×90` + micro-filaments + 3×3 bloom).
+/// Supports both `Normal` (`128×72`) and `Extra` (`192×108` + micro-filaments + 3×3 bloom).
 pub(super) fn paint_black_hole(
     ox: f32,
     oy: f32,
