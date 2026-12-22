@@ -234,7 +234,7 @@ impl SpotiflowApp {
                                             .font_family(MONO_FONT)
                                             .text_size(px(12.0))
                                             .line_height(px(16.0))
-                                            .text_color(device_color)
+                                            .text_color(theme.chrome_secondary)
                                             .child(SharedString::from(device_text)),
                                     ),
                             )

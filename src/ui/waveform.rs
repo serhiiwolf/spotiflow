@@ -607,7 +607,7 @@ impl SpotiflowApp {
                             .font_family(MONO_FONT)
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child("[Space] Play / Pause   [h/l] Seek ±10s   [Drag / Scroll] Scrub   [L] Lyrics   [v] Visualizer   [W / Esc] Close"),
+                            .child("Space play/pause  ·  h/l seek ±10s  ·  Drag / Scroll scrub  ·  L lyrics  ·  v visualizer  ·  W / Esc close"),
                     ),
             )
     }
@@ -620,10 +620,11 @@ fn metric_cell(
     value_color: gpui::Rgba,
 ) -> impl IntoElement {
     div()
+        .flex_1()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .min_w(px(120.0))
         .child(
             div()
                 .text_size(px(11.0))

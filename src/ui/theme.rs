@@ -78,8 +78,8 @@ impl ThemeKind {
                 surface_track_bg: rgb(0x4A4440),
 
                 border_subtle: rgba(0xD4BE9814),
-                border_default: rgba(0xD4BE9820),
-                border_strong: rgba(0xD4BE9830),
+                border_default: rgba(0xD4BE9824),
+                border_strong: rgba(0xD4BE9824),
 
                 text_bright: rgb(0xEAE0CC),
                 text_primary: rgb(0xDFD4BE),
@@ -93,7 +93,7 @@ impl ThemeKind {
                 chrome_subtle: rgb(0x7C6F64),
                 chrome_surface: rgb(0x2B2928),
                 chrome_elevated: rgb(0x353230),
-                chrome_border: rgba(0xD4BE9818),
+                chrome_border: rgba(0xD4BE9814),
 
                 accent_primary: rgb(0xA9B665),
                 accent_secondary: rgb(0xD8A657),
@@ -114,8 +114,8 @@ impl ThemeKind {
                 surface_track_bg: rgb(0xD5C4A1),
 
                 border_subtle: rgba(0x4F382914),
-                border_default: rgba(0x4F382920),
-                border_strong: rgba(0x4F382930),
+                border_default: rgba(0x4F382924),
+                border_strong: rgba(0x4F382924),
 
                 text_bright: rgb(0x4F3829),
                 text_primary: rgb(0x654735),
@@ -129,7 +129,7 @@ impl ThemeKind {
                 chrome_subtle: rgb(0x7C6F64),
                 chrome_surface: rgb(0xF7ECC8),
                 chrome_elevated: rgb(0xE2D2A6),
-                chrome_border: rgba(0x4F38291E),
+                chrome_border: rgba(0x4F382914),
 
                 accent_primary: rgb(0x6C782E),
                 accent_secondary: rgb(0xB47109),
@@ -150,8 +150,8 @@ impl ThemeKind {
                 surface_track_bg: rgb(0xC8C3B6),
 
                 border_subtle: rgba(0x141B2D14),
-                border_default: rgba(0x141B2D20),
-                border_strong: rgba(0x141B2D30),
+                border_default: rgba(0x141B2D24),
+                border_strong: rgba(0x141B2D24),
 
                 text_bright: rgb(0x141B2D),
                 text_primary: rgb(0x1F293D),
@@ -166,7 +166,7 @@ impl ThemeKind {
                 chrome_subtle: rgb(0x8892A8),
                 chrome_surface: rgb(0x1D263E),
                 chrome_elevated: rgb(0x26314F),
-                chrome_border: rgba(0xF6F5F11A),
+                chrome_border: rgba(0xF6F5F114),
 
                 accent_primary: rgb(0xD81E28),
                 accent_secondary: rgb(0x8A5A00),

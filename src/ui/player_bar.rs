@@ -554,42 +554,6 @@ impl SpotiflowApp {
                             .gap(px(12.0))
                             .child(
                                 div()
-                                    .id("bar-lyrics-btn")
-                                    .occlude()
-                                    .h(px(22.0))
-                                    .px(px(6.0))
-                                    .rounded(px(4.0))
-                                    .bg(if self.active_section == NavSection::Lyrics {
-                                        theme.surface_panel
-                                    } else {
-                                        theme.surface_elevated
-                                    })
-                                    .border_1()
-                                    .border_color(if self.active_section == NavSection::Lyrics {
-                                        theme.accent_primary
-                                    } else {
-                                        theme.border_subtle
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.0))
-                                    .text_color(if self.active_section == NavSection::Lyrics {
-                                        theme.accent_primary
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(theme.accent_primary))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.focus_handle.focus(window);
-                                        this.toggle_lyrics(cx);
-                                    }))
-                                    .child("L"),
-                            )
-                            .child(
-                                div()
                                     .id("bar-waveform-btn")
                                     .occlude()
                                     .h(px(22.0))
@@ -626,32 +590,75 @@ impl SpotiflowApp {
                             )
                             .child(
                                 div()
-                                    .id("bar-viz-btn")
+                                    .id("bar-lyrics-btn")
                                     .occlude()
-                                    .size(px(28.0))
-                                    .rounded(px(6.0))
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if self.active_section == NavSection::Lyrics {
+                                        theme.surface_panel
+                                    } else {
+                                        theme.surface_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.active_section == NavSection::Lyrics {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.border_subtle
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
-                                    .when(self.overlay == OverlayKind::Visualizer, |d| {
-                                        d.bg(theme.surface_selected)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(if self.active_section == NavSection::Lyrics {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.text_secondary
                                     })
-                                    .hover(|s| s.bg(theme.surface_elevated))
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_handle.focus(window);
+                                        this.toggle_lyrics(cx);
+                                    }))
+                                    .child("L"),
+                            )
+                            .child(
+                                div()
+                                    .id("bar-viz-btn")
+                                    .occlude()
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if self.overlay == OverlayKind::Visualizer {
+                                        theme.surface_panel
+                                    } else {
+                                        theme.surface_elevated
+                                    })
+                                    .border_1()
+                                    .border_color(if self.overlay == OverlayKind::Visualizer {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(if self.overlay == OverlayKind::Visualizer {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(theme.accent_primary))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.focus_handle.focus(window);
                                         this.toggle_visualizer(cx);
                                     }))
-                                    .child(
-                                        svg()
-                                            .path("icons/visualizer.svg")
-                                            .size(px(16.0))
-                                            .text_color(if self.overlay == OverlayKind::Visualizer {
-                                                theme.accent_primary
-                                            } else {
-                                                theme.text_secondary
-                                            }),
-                                    ),
+                                    .child("v"),
                             )
                             .child(
                                 div()

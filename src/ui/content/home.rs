@@ -94,14 +94,14 @@ impl SpotiflowApp {
                 .px(px(10.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
-                .bg(theme.surface_selected)
+                .bg(theme.surface_panel)
                 .border_1()
-                .border_color(theme.accent_primary)
+                .border_color(theme.border_subtle)
                 .flex()
                 .items_center()
                 .gap(px(10.0))
                 .cursor_pointer()
-                .hover(|s| s.bg(theme.surface_elevated))
+                .hover(|s| s.bg(theme.surface_elevated).border_color(theme.border_default))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.focus_handle.focus(window);
                     this.play_instant_flow(cx);
@@ -111,14 +111,16 @@ impl SpotiflowApp {
                         .size(px(34.0))
                         .flex_none()
                         .rounded(px(6.0))
-                        .bg(theme.accent_primary)
+                        .bg(theme.surface_elevated)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.text_on_accent)
-                        .child("✦"),
+                        .child(
+                            svg()
+                                .path("icons/star.svg")
+                                .size(px(15.0))
+                                .text_color(theme.text_secondary),
+                        ),
                 )
                 .child(
                     div()
@@ -155,10 +157,12 @@ impl SpotiflowApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.text_on_accent)
-                        .child("▶"),
+                        .child(
+                            svg()
+                                .path("icons/play.svg")
+                                .size(px(10.0))
+                                .text_color(theme.text_on_accent),
+                        ),
                 )
                 .into_any_element(),
         );
@@ -190,13 +194,16 @@ impl SpotiflowApp {
                         .size(px(34.0))
                         .flex_none()
                         .rounded(px(6.0))
-                        .bg(theme.accent_liked)
+                        .bg(theme.surface_elevated)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(14.0))
-                        .text_color(theme.text_on_accent)
-                        .child("♥"),
+                        .child(
+                            svg()
+                                .path("icons/heart_filled.svg")
+                                .size(px(14.0))
+                                .text_color(theme.text_secondary),
+                        ),
                 )
                 .child(
                     div()
@@ -373,12 +380,12 @@ impl SpotiflowApp {
                                             .rounded(px(4.0))
                                             .bg(theme.surface_elevated)
                                             .border_1()
-                                            .border_color(theme.accent_primary)
+                                            .border_color(theme.border_default)
                                             .font_family(MONO_FONT)
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_size(px(10.0))
-                                            .text_color(theme.accent_primary)
-                                            .child("● FEATURED RADIO · TOP #1"),
+                                            .text_color(theme.text_secondary)
+                                            .child("● Top #1"),
                                     )
                                     .child(
                                         div()
@@ -437,7 +444,7 @@ impl SpotiflowApp {
                                                     cx.notify();
                                                 }
                                             }))
-                                            .child("▶  Play Now"),
+                                            .child("▶  Play now"),
                                     )
                                     .child(
                                         div()
@@ -522,7 +529,7 @@ impl SpotiflowApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
-                                                .child("+ Seed From Current")
+                                                .child("+ Seed from current")
                                                 .child(kbd_badge("g", &theme)),
                                         )
                                     }),
@@ -724,7 +731,7 @@ impl SpotiflowApp {
                             .child(filter_chip("home-chip-all", "All", HomeMixFilter::All, cx))
                             .child(filter_chip(
                                 "home-chip-foryou",
-                                "For You",
+                                "For you",
                                 HomeMixFilter::ForYou,
                                 cx,
                             ))
@@ -736,7 +743,7 @@ impl SpotiflowApp {
                             ))
                             .child(filter_chip(
                                 "home-chip-top",
-                                "Top Tracks",
+                                "Top tracks",
                                 HomeMixFilter::TopSeeds,
                                 cx,
                             ))
@@ -790,7 +797,7 @@ impl SpotiflowApp {
                                             .child(if self.is_loading_home {
                                                 "Shuffling..."
                                             } else {
-                                                "Shuffle Seeds"
+                                                "Shuffle"
                                             }),
                                     )
                                     .child(kbd_badge("R", &theme)),
@@ -852,13 +859,12 @@ impl SpotiflowApp {
 
             let title = SharedString::from(mix.title.clone());
             let sub = SharedString::from(mix.subtitle.clone());
-            let tag = if is_playing_this {
-                SharedString::from("● PLAYING")
-            } else {
-                SharedString::from(mix.tag_label.clone())
-            };
             let monogram = SharedString::from(mix.monogram.clone());
-            let badge = SharedString::from(mix.seed_badge.clone());
+            let badge_clean = mix
+                .seed_badge
+                .trim_start_matches(['✦', '⚡', '☾', '★', '●', ' '])
+                .to_string();
+            let badge = SharedString::from(badge_clean);
             let count_txt = SharedString::from(format!("{} tracks", mix.track_count));
 
             let card_base = div()
@@ -1052,27 +1058,25 @@ impl SpotiflowApp {
                         .relative()
                         .bg(rgb(bg_hex))
                         .child(cover_visual)
-                        // Top-left `MixTypePill` / live `● PLAYING` pill
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(8.0))
-                                .left(px(8.0))
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .bg(rgba(0x1B1B1BDC))
-                                .font_family(MONO_FONT)
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .text_color(if is_playing_this {
-                                    theme.accent_connected
-                                } else {
-                                    theme.accent_radio
-                                })
-                                .child(tag),
-                        )
+                        // Top-left live `● Playing` pill (only when active — keeps covers quiet)
+                        .when(is_playing_this, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(8.0))
+                                    .left(px(8.0))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0x1B1B1BDC))
+                                    .font_family(MONO_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .text_color(theme.accent_connected)
+                                    .child("● Playing"),
+                            )
+                        })
                         // Bottom-right always-visible `QuickPlayBadge` (`34×34` circle)
                         .child(
                             div()
