@@ -90,19 +90,23 @@ impl SpotiflowApp {
                 } else if arg_norm == "refresh" || arg_norm == "sync" {
                     self.refresh_playlists(cx);
                     return;
-                } else if let Some(new_name) = rest
-                    .strip_prefix("new ")
-                    .or_else(|| rest.strip_prefix("NEW "))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.bridge.send(UiCommand::CreatePlaylist {
-                        name: new_name.to_string(),
-                        is_public: false,
-                        initial_track: None,
-                    });
-                    self.status_banner =
-                        Some((format!("Creating playlist '{new_name}'..."), false));
+                } else if arg_norm.starts_with("new ") {
+                    let new_name = rest
+                        .split_once(' ')
+                        .map(|(_, name)| name.trim())
+                        .unwrap_or("");
+                    if !new_name.is_empty() {
+                        self.bridge.send(UiCommand::CreatePlaylist {
+                            name: new_name.to_string(),
+                            is_public: false,
+                            initial_track: None,
+                        });
+                        self.status_banner =
+                            Some((format!("Creating playlist '{new_name}'..."), false));
+                    } else {
+                        self.open_create_playlist(cx);
+                        return;
+                    }
                 } else if arg_norm == "new" {
                     self.open_create_playlist(cx);
                     return;
@@ -216,7 +220,10 @@ impl SpotiflowApp {
                 } else if let Some(dev) = self
                     .audio_outputs
                     .iter()
-                    .find(|d| d.name.to_lowercase().contains(&rest.to_lowercase()))
+                    .find(|d| {
+                        let q = normalize_uk_command(&rest.to_lowercase());
+                        d.name.to_lowercase().contains(&q)
+                    })
                     .cloned()
                 {
                     self.set_audio_output(Some(dev.name), cx);
@@ -251,7 +258,10 @@ impl SpotiflowApp {
                 } else if let Some(dev) = self
                     .devices
                     .iter()
-                    .find(|d| d.name.to_lowercase().contains(&rest.to_lowercase()))
+                    .find(|d| {
+                        let q = normalize_uk_command(&rest.to_lowercase());
+                        d.name.to_lowercase().contains(&q)
+                    })
                     .cloned()
                 {
                     self.status_banner = Some((format!("Transferring playback to '{}'...", dev.name), false));
@@ -271,7 +281,7 @@ impl SpotiflowApp {
                     self.clear_search(cx);
                     return;
                 }
-                self.active_section = NavSection::Search;
+                self.select_section(NavSection::Search, cx);
                 if rest.is_empty() {
                     self.input_mode = InputMode::Search;
                 } else {
@@ -313,7 +323,7 @@ impl SpotiflowApp {
                     self.bridge.send(UiCommand::PlayMoodMix(preset));
                     self.status_banner = Some((format!("Generating {}...", preset.label()), false));
                 } else {
-                    self.active_section = NavSection::Home;
+                    self.select_section(NavSection::Home, cx);
                     self.home_filter = HomeMixFilter::Moods;
                     self.selected_mix_index = 0;
                     self.status_banner = Some((
@@ -409,13 +419,21 @@ impl SpotiflowApp {
             "seek" => {
                 let arg = rest.trim();
                 if let Some(delta_str) = arg.strip_prefix('+') {
-                    if let Ok(sec) = delta_str.parse::<i64>() {
-                        self.seek_relative_ms(sec * 1000, cx);
+                    if let Some(delta_ms) = delta_str
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|sec| sec.checked_mul(1000))
+                    {
+                        self.seek_relative_ms(delta_ms, cx);
                         return;
                     }
                 } else if let Some(delta_str) = arg.strip_prefix('-') {
-                    if let Ok(sec) = delta_str.parse::<i64>() {
-                        self.seek_relative_ms(-sec * 1000, cx);
+                    if let Some(delta_ms) = delta_str
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|sec| sec.checked_mul(-1000))
+                    {
+                        self.seek_relative_ms(delta_ms, cx);
                         return;
                     }
                 } else if let Some(ms) = parse_seek_timestamp_ms(arg) {
@@ -485,19 +503,16 @@ impl SpotiflowApp {
             }
             "v" | "vol" | "volume" => {
                 if let Some(delta) = rest.strip_prefix('+') {
-                    if let Ok(d) = delta.parse::<f32>() {
-                        let next = (self.playback.volume + d / 100.0).clamp(0.0, 1.0);
+                    if let Some(next) = parse_volume_command(self.playback.volume, Some(1.0), delta) {
                         self.playback.volume = next;
                         self.bridge.send(UiCommand::SetVolume(next));
                     }
                 } else if let Some(delta) = rest.strip_prefix('-') {
-                    if let Ok(d) = delta.parse::<f32>() {
-                        let next = (self.playback.volume - d / 100.0).clamp(0.0, 1.0);
+                    if let Some(next) = parse_volume_command(self.playback.volume, Some(-1.0), delta) {
                         self.playback.volume = next;
                         self.bridge.send(UiCommand::SetVolume(next));
                     }
-                } else if let Ok(pct) = rest.parse::<f32>() {
-                    let next = (pct / 100.0).clamp(0.0, 1.0);
+                } else if let Some(next) = parse_volume_command(self.playback.volume, None, &rest) {
                     self.playback.volume = next;
                     self.bridge.send(UiCommand::SetVolume(next));
                 }
@@ -555,15 +570,28 @@ impl SpotiflowApp {
     }
 }
 
+/// Parses a volume command argument into a clamped finite `[0.0, 1.0]` ratio.
+pub(super) fn parse_volume_command(current: f32, sign: Option<f32>, raw: &str) -> Option<f32> {
+    let val = raw.trim().parse::<f32>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    let next = match sign {
+        Some(s) => current + s * (val / 100.0),
+        None => val / 100.0,
+    };
+    next.is_finite().then(|| next.clamp(0.0, 1.0))
+}
+
 /// Parses a seek position in seconds (`"90"`) or `mm:ss` (`"1:30"`) into milliseconds.
 pub(super) fn parse_seek_timestamp_ms(raw: &str) -> Option<u32> {
     if let Some((m, s)) = raw.split_once(':') {
         let mins = m.trim().parse::<u32>().ok()?;
         let secs = s.trim().parse::<u32>().ok()?;
-        Some((mins * 60 + secs) * 1000)
+        mins.checked_mul(60)?.checked_add(secs)?.checked_mul(1000)
     } else {
         let secs = raw.trim().parse::<u32>().ok()?;
-        Some(secs * 1000)
+        secs.checked_mul(1000)
     }
 }
 

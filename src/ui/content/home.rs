@@ -498,7 +498,7 @@ impl SpotiflowApp {
                                                     .text_color(theme.text_primary)
                                                     .child("ılı Visualizer"),
                                             )
-                                            .child(kbd_badge("V", &theme)),
+                                            .child(kbd_badge("v", &theme)),
                                     )
                                     .when_some(current_track_for_seed, |row, _track| {
                                         row.child(
@@ -622,7 +622,7 @@ impl SpotiflowApp {
                     self.render_mix_shelf(
                         "artists",
                         "Top artist radio",
-                        "Generated from your most-played artists · press r for fresh seeds",
+                        "Generated from your most-played artists · press R for fresh seeds",
                         &updated_hint,
                         theme.text_bright,
                         &sections.artists,

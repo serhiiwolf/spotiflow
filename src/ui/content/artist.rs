@@ -50,9 +50,7 @@ impl SpotiflowApp {
             .iter()
             .any(|m| m.eq_ignore_ascii_case(&artist.name));
 
-        let top_tracks = profile.top_tracks.clone();
-        let play_tracks_btn = top_tracks.clone();
-        let shuffle_tracks_btn = top_tracks.clone();
+        let top_tracks = &profile.top_tracks;
         let radio_artist = artist.to_top_artist();
         let mute_artist_name = artist.name.clone();
 
@@ -273,9 +271,14 @@ impl SpotiflowApp {
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.text_on_accent)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !play_tracks_btn.is_empty() {
+                                                let tracks = this
+                                                    .active_artist_profile
+                                                    .as_ref()
+                                                    .map(|p| p.top_tracks.clone())
+                                                    .unwrap_or_default();
+                                                if !tracks.is_empty() {
                                                     this.bridge.send(UiCommand::PlayTracks {
-                                                        tracks: play_tracks_btn.clone(),
+                                                        tracks,
                                                         start_index: 0,
                                                         context_uri: None,
                                                         shuffle: false,
@@ -303,9 +306,14 @@ impl SpotiflowApp {
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme.text_primary)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !shuffle_tracks_btn.is_empty() {
+                                                let tracks = this
+                                                    .active_artist_profile
+                                                    .as_ref()
+                                                    .map(|p| p.top_tracks.clone())
+                                                    .unwrap_or_default();
+                                                if !tracks.is_empty() {
                                                     this.bridge.send(UiCommand::PlayTracks {
-                                                        tracks: shuffle_tracks_btn.clone(),
+                                                        tracks,
                                                         start_index: 0,
                                                         context_uri: None,
                                                         shuffle: true,
@@ -472,7 +480,6 @@ impl SpotiflowApp {
                                     .get(&track.uri)
                                     .map(|b| format!("{b} BPM"));
                                 let like_uri = track.uri.clone();
-                                let row_tracks = top_tracks.clone();
 
                                 div()
                                     .id(SharedString::from(format!("artist-track-{ix}")))
@@ -493,12 +500,14 @@ impl SpotiflowApp {
                                     .gap(px(10.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_row = Some(ix);
-                                        this.bridge.send(UiCommand::PlayTracks {
-                                            tracks: row_tracks.clone(),
-                                            start_index: ix,
-                                            context_uri: None,
-                                            shuffle: false,
-                                        });
+                                        if let Some(ref prof) = this.active_artist_profile {
+                                            this.bridge.send(UiCommand::PlayTracks {
+                                                tracks: prof.top_tracks.clone(),
+                                                start_index: ix,
+                                                context_uri: None,
+                                                shuffle: false,
+                                            });
+                                        }
                                         cx.notify();
                                     }))
                                     .child(

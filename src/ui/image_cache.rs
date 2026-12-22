@@ -6,43 +6,54 @@ use gpui::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-enum CachedSlot {
+enum SlotState {
     Loading(Shared<Task<Result<Arc<RenderImage>, ImageCacheError>>>),
     Loaded(Result<Arc<RenderImage>, ImageCacheError>),
 }
 
+struct CachedSlot {
+    state: SlotState,
+    last_used: u64,
+    alive: Arc<AtomicBool>,
+}
+
 impl CachedSlot {
     fn poll_ready(&mut self) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        match self {
-            CachedSlot::Loading(task) => {
+        match &mut self.state {
+            SlotState::Loading(task) => {
                 let res = task.now_or_never()?;
-                *self = CachedSlot::Loaded(res.clone());
+                self.state = SlotState::Loaded(res.clone());
                 Some(res)
             }
-            CachedSlot::Loaded(res) => Some(res.clone()),
+            SlotState::Loaded(res) => Some(res.clone()),
         }
     }
 }
 
-/// Bounded LRU GPU texture cache so scrolling thousands of tracks never bloats RAM/VRAM.
-/// Evicts the least-recently-used GPU texture via `cx.drop_image` once `capacity` is exceeded.
+/// Bounded O(1) LRU GPU texture cache so scrolling thousands of tracks never bloats RAM/VRAM.
+/// Evicts the least-recently-used GPU texture via `cx.drop_image` once `capacity` is exceeded,
+/// including in-flight `Loading` slots that finish after eviction.
 pub struct BoundedLruImageCache {
     capacity: usize,
+    seq: u64,
     map: HashMap<u64, CachedSlot>,
-    order: VecDeque<u64>,
+    order: VecDeque<(u64, u64)>,
 }
 
 impl BoundedLruImageCache {
     pub fn new(capacity: usize, cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             capacity: capacity.max(16),
+            seq: 0,
             map: HashMap::new(),
             order: VecDeque::new(),
         });
         cx.observe_release(&entity, |cache, cx| {
             for (_, mut slot) in std::mem::take(&mut cache.map) {
+                slot.alive.store(false, Ordering::Relaxed);
                 if let Some(Ok(image)) = slot.poll_ready() {
                     cx.drop_image(image, None);
                 }
@@ -53,18 +64,33 @@ impl BoundedLruImageCache {
     }
 
     fn touch(&mut self, key: u64) {
-        if let Some(pos) = self.order.iter().position(|&k| k == key) {
-            self.order.remove(pos);
+        self.seq = self.seq.wrapping_add(1);
+        let stamp = self.seq;
+        if let Some(slot) = self.map.get_mut(&key) {
+            slot.last_used = stamp;
+            self.order.push_back((key, stamp));
         }
-        self.order.push_back(key);
+        if self.order.len() > self.capacity.saturating_mul(4) {
+            self.order
+                .retain(|(k, s)| self.map.get(k).map(|slot| slot.last_used == *s).unwrap_or(false));
+        }
     }
 
     fn evict_if_needed(&mut self, window: &mut Window, cx: &mut App) {
         while self.map.len() >= self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest_key, stamp)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(mut slot) = self.map.remove(&oldest) {
+            let is_current = self
+                .map
+                .get(&oldest_key)
+                .map(|slot| slot.last_used == stamp)
+                .unwrap_or(false);
+            if !is_current {
+                continue;
+            }
+            if let Some(mut slot) = self.map.remove(&oldest_key) {
+                slot.alive.store(false, Ordering::Relaxed);
                 if let Some(Ok(image)) = slot.poll_ready() {
                     cx.drop_image(image, Some(window));
                 }
@@ -89,15 +115,33 @@ impl ImageCache for BoundedLruImageCache {
 
         self.evict_if_needed(window, cx);
 
+        self.seq = self.seq.wrapping_add(1);
+        let stamp = self.seq;
+        let alive = Arc::new(AtomicBool::new(true));
         let fut = AssetLogger::<ImageAssetLoader>::load(resource.clone(), cx);
         let task = cx.background_executor().spawn(fut).shared();
-        self.map.insert(key, CachedSlot::Loading(task.clone()));
-        self.order.push_back(key);
+        self.map.insert(
+            key,
+            CachedSlot {
+                state: SlotState::Loading(task.clone()),
+                last_used: stamp,
+                alive: alive.clone(),
+            },
+        );
+        self.order.push_back((key, stamp));
 
         let entity = window.current_view();
         window
             .spawn(cx, async move |cx| {
-                let _ = task.await;
+                let res = task.await;
+                if !alive.load(Ordering::Relaxed) {
+                    if let Ok(image) = res {
+                        let _ = cx.update(|_, cx| {
+                            cx.drop_image(image, None);
+                        });
+                    }
+                    return;
+                }
                 cx.on_next_frame(move |_, cx| {
                     cx.notify(entity);
                 });

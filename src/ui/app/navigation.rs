@@ -219,6 +219,7 @@ impl SpotiflowApp {
     }
 
     pub fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        self.pending_artist_lookup = false;
         self.overlay = OverlayKind::None;
         self.input_mode = match section {
             NavSection::Search => InputMode::Search,
@@ -353,6 +354,7 @@ impl SpotiflowApp {
         artist_name: String,
         cx: &mut Context<Self>,
     ) {
+        self.pending_artist_lookup = false;
         let current = self.active_section.clone();
         push_nav_history(&mut self.nav_history, current);
         self.overlay = OverlayKind::None;
@@ -431,6 +433,7 @@ impl SpotiflowApp {
     }
 
     pub fn open_artist(&mut self, artist: ArtistSummary, cx: &mut Context<Self>) {
+        self.pending_artist_lookup = false;
         let current = self.active_section.clone();
         push_nav_history(&mut self.nav_history, current);
         self.overlay = OverlayKind::None;
@@ -794,7 +797,7 @@ impl SpotiflowApp {
             }
         } else {
             let prev = self.active_section.clone();
-            self.nav_history.push(prev);
+            push_nav_history(&mut self.nav_history, prev);
             self.select_section(NavSection::Lyrics, cx);
         }
     }
@@ -806,7 +809,7 @@ impl SpotiflowApp {
             }
         } else {
             let prev = self.active_section.clone();
-            self.nav_history.push(prev);
+            push_nav_history(&mut self.nav_history, prev);
             self.select_section(NavSection::Waveform, cx);
         }
     }

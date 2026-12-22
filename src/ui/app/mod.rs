@@ -17,7 +17,7 @@ use crate::tray::{SystemTray, TrayCommand};
 use crate::ui::components::UI_FONT;
 use crate::ui::image_cache::BoundedLruImageCache;
 use crate::ui::theme::{
-    load_ui_prefs, save_theme_pref, save_ui_prefs, SavedUiPrefs, ThemeKind, ThemePalette,
+    load_ui_prefs, save_ui_prefs, SavedUiPrefs, ThemeKind, ThemePalette,
 };
 use crate::viz_sims::VizQuality;
 use gpui::{
@@ -266,13 +266,12 @@ impl SpotiflowApp {
             let quit_flag = force_quit_flag.clone();
             let quit_bridge = bridge.clone();
             cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                while let Ok(cmd) = tray_rx.recv().await {
+                if let Ok(cmd) = tray_rx.recv().await {
                     match cmd {
                         TrayCommand::Quit => {
                             quit_flag.store(true, Ordering::Relaxed);
                             quit_bridge.send(UiCommand::Shutdown);
                             let _ = cx.update(|app| app.quit());
-                            break;
                         }
                     }
                 }
@@ -444,8 +443,12 @@ impl SpotiflowApp {
         };
 
         if next != self.last_saved_prefs {
-            save_ui_prefs(&self.ui_prefs_path, &next);
+            let path = self.ui_prefs_path.clone();
+            let to_save = next.clone();
             self.last_saved_prefs = next;
+            std::thread::spawn(move || {
+                save_ui_prefs(&path, &to_save);
+            });
         }
     }
 
@@ -455,7 +458,6 @@ impl SpotiflowApp {
 
     pub fn set_theme(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
         self.theme_kind = kind;
-        save_theme_pref(&self.ui_prefs_path, kind);
         self.last_command_hint = format!("theme {}", kind.slug());
         self.status_banner = None;
         cx.notify();
@@ -748,7 +750,20 @@ impl SpotiflowApp {
     pub fn dislike_track(&mut self, track: Track, cx: &mut Context<Self>) {
         self.disliked_uris.insert(track.uri.clone());
         self.autoplay_uris.remove(&track.uri);
+        let prev_len = self.active_playlist_tracks.len();
         self.active_playlist_tracks.retain(|t| t.uri != track.uri);
+        let removed = prev_len.saturating_sub(self.active_playlist_tracks.len());
+        if removed > 0 {
+            self.active_playlist_total = self.active_playlist_total.saturating_sub(removed);
+        }
+        let len = self.visible_tracks().len();
+        if let Some(ix) = self.selected_row {
+            self.selected_row = if len == 0 {
+                None
+            } else {
+                Some(ix.min(len - 1))
+            };
+        }
         self.bridge.send(UiCommand::DislikeTrack(track));
         cx.notify();
     }
@@ -1083,5 +1098,28 @@ mod tests {
         // Ctrl+U clears to start of line
         assert!(apply_text_edit_key(&mut buf, &mut cur, "u", None, true, false, true, None));
         assert_eq!(format_with_cursor(&buf, cur), "|привіт ");
+    }
+
+    #[test]
+    fn volume_command_rejects_nan_and_inf() {
+        use super::commands::parse_volume_command;
+        assert_eq!(parse_volume_command(0.5, None, "nan"), None);
+        assert_eq!(parse_volume_command(0.5, None, "NaN"), None);
+        assert_eq!(parse_volume_command(0.5, None, "inf"), None);
+        assert_eq!(parse_volume_command(0.5, Some(1.0), "nan"), None);
+        assert_eq!(parse_volume_command(0.5, Some(-1.0), "inf"), None);
+        assert_eq!(parse_volume_command(0.5, None, "80"), Some(0.8));
+        assert_eq!(parse_volume_command(0.9, Some(1.0), "50"), Some(1.0));
+        assert_eq!(parse_volume_command(0.1, Some(-1.0), "50"), Some(0.0));
+    }
+
+    #[test]
+    fn seek_timestamp_rejects_overflow() {
+        use super::commands::parse_seek_timestamp_ms;
+        assert_eq!(parse_seek_timestamp_ms("90"), Some(90_000));
+        assert_eq!(parse_seek_timestamp_ms("1:30"), Some(90_000));
+        assert_eq!(parse_seek_timestamp_ms("999999999999999999"), None);
+        assert_eq!(parse_seek_timestamp_ms("99999999:00"), None);
+        assert_eq!(parse_seek_timestamp_ms("0:99999999"), None);
     }
 }

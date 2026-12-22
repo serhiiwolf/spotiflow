@@ -1007,7 +1007,7 @@ impl SpotiflowApp {
             ("a", "Toggle endless Smart Queue (:autoplay)"),
             ("s · r", "Shuffle / Repeat (in Lyrics: r refetches LRCLIB)"),
             ("d", "Spotify Connect Devices (j/k+Enter, :devices)"),
-            ("F · g", "Instant Flow (:flow) / Seed Radio (:seed)"),
+            ("F · g", "Instant Flow (:flow) / Seed Radio (Lyrics: g sync)"),
             ("Ctrl+P", "Start / Stop built-in player (:player)"),
         ];
 
@@ -1018,18 +1018,18 @@ impl SpotiflowApp {
             ("P · RMB / ⋯", "Add to playlist (:pl-add) · Track context menu"),
             ("Q · Del", "Queue track (:queue-add) / Remove (Queue/Owned)"),
             ("Shift+J/K", "Reorder Queue (or drag ⋮⋮ handle with mouse)"),
-            ("Backspace", "Navigate back (Artist / Album / Lyrics)"),
+            ("Backspace", "Navigate back (Artist / Album / Lyrics / Wave)"),
             ("h/l · Tab", "Home grid move / Cycle Home filters"),
             ("Enter", "Open / Play track / Seek selected lyric line"),
             ("Shift+Enter", "Play selected Home mix immediately"),
             ("/  Ctrl+K", "Focus Search (←/→, Home/End, Ctrl+Bksp, Ctrl+L)"),
-            ("R · t/T · b", "Similar (:similar) · Themes · Brand menu"),
+            ("R · t/T · b", "Home refresh / Similar · Themes · Brand menu"),
         ];
 
         const VIZ_KEYS: [(&str, &str); 9] = [
             ("v", "Toggle fullscreen Audio Visualizer (:viz)"),
             ("1 – 9", "Switch visualizer mode (in Viz)"),
-            ("[ / ]  ←→", "Previous / Next visualizer mode"),
+            ("[ / ] h/l ←→", "Prev/Next viz mode · Shift+←/→ seek ±10s"),
             ("q · { / }", "Toggle Normal/Extra · Sync delay ±20ms"),
             ("F11", "Toggle native fullscreen (:fs)"),
             (": · Tab", "Command Palette · Autocomplete command"),
@@ -1875,9 +1875,15 @@ impl SpotiflowApp {
                 "f",
                 false,
                 Box::new(move |this, cx| {
+                    let save = !is_liked;
+                    if save {
+                        this.liked_uris.insert(t_like_uri.clone());
+                    } else {
+                        this.liked_uris.remove(&t_like_uri);
+                    }
                     this.bridge.send(UiCommand::ToggleLikeTrack {
                         uri: t_like_uri.clone(),
-                        save: !is_liked,
+                        save,
                     });
                     this.close_overlays(cx);
                 }),
@@ -1888,7 +1894,7 @@ impl SpotiflowApp {
                 "x",
                 false,
                 Box::new(move |this, cx| {
-                    this.bridge.send(UiCommand::DislikeTrack(t_dislike.clone()));
+                    this.dislike_track(t_dislike.clone(), cx);
                     this.close_overlays(cx);
                 }),
             ));

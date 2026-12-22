@@ -302,7 +302,8 @@ impl SpotiflowApp {
                 self.close_visualizer(cx);
                 return;
             }
-            if let Some(ch) = &event.keystroke.key_char {
+            if !ctrl && !event.keystroke.modifiers.alt {
+                if let Some(ch) = &event.keystroke.key_char {
                 match ch.as_str() {
                     "v" | "м" => {
                         self.close_visualizer(cx);
@@ -450,6 +451,7 @@ impl SpotiflowApp {
                         return;
                     }
                     _ => {}
+                }
                 }
             }
             match key {
@@ -678,7 +680,8 @@ impl SpotiflowApp {
             cx.notify();
             return;
         }
-        if let Some(ch) = &event.keystroke.key_char {
+        if !ctrl && !event.keystroke.modifiers.alt {
+            if let Some(ch) = &event.keystroke.key_char {
             match ch.as_str() {
                 ":" | "Ж" => {
                     self.open_command_palette(cx);
@@ -886,6 +889,7 @@ impl SpotiflowApp {
                     return;
                 }
                 _ => {}
+            }
             }
         }
 

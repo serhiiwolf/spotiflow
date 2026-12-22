@@ -213,7 +213,7 @@ impl SpotiflowApp {
                             total.max(self.active_playlist_tracks.len());
                         self.is_loading_collection =
                             self.active_playlist_tracks.len() < self.active_playlist_total;
-                        if self.selected_row.unwrap_or(0) == 0 {
+                        if self.selected_row.is_none() {
                             if let Some(ref cur) = self.playback.current_track {
                                 if let Some(rel) = self.active_playlist_tracks[prev_len..]
                                     .iter()
@@ -571,8 +571,16 @@ impl SpotiflowApp {
             CoreEvent::SeedRadioReady(mix) => {
                 let uri = mix.playlist_uri.clone();
                 let title = mix.title.clone();
+                let removed_idx = self
+                    .home_mixes
+                    .iter()
+                    .position(|m| m.playlist_id == mix.playlist_id);
                 self.home_mixes.retain(|m| m.playlist_id != mix.playlist_id);
                 self.home_mixes.insert(0, mix);
+                if removed_idx.map(|i| i > self.selected_mix_index).unwrap_or(true) {
+                    self.selected_mix_index =
+                        (self.selected_mix_index + 1).min(self.home_mixes.len().saturating_sub(1));
+                }
                 self.active_radio_uri = Some(uri.clone());
                 self.status_banner = Some((format!("Started Radio: '{title}'"), false));
                 self.bridge.send(UiCommand::PlayUri(uri));

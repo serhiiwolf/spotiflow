@@ -169,12 +169,12 @@ impl ThemeKind {
                 chrome_border: rgba(0xF6F5F11A),
 
                 accent_primary: rgb(0xD81E28),
-                accent_secondary: rgb(0xE8A900),
+                accent_secondary: rgb(0x8A5A00),
                 accent_command: rgb(0xD81E28),
                 accent_liked: rgb(0xD81E28),
                 accent_connected: rgb(0x38B29A),
                 accent_info: rgb(0x1E429F),
-                accent_radio: rgb(0xE8A900),
+                accent_radio: rgb(0x8A5A00),
             },
         }
     }
@@ -349,14 +349,8 @@ pub fn load_ui_prefs(path: &Path) -> SavedUiPrefs {
 
 pub fn save_ui_prefs(path: &Path, prefs: &SavedUiPrefs) {
     if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(path, json);
+        let _ = crate::config::atomic_write(path, json.as_bytes());
     }
-}
-
-pub fn save_theme_pref(path: &Path, theme: ThemeKind) {
-    let mut prefs = load_ui_prefs(path);
-    prefs.theme = theme;
-    save_ui_prefs(path, &prefs);
 }
 
 pub fn load_saved_audio_output(path: &Path) -> Option<String> {

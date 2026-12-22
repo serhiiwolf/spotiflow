@@ -16,12 +16,13 @@ impl SpotiflowApp {
                              label: &'static str,
                              accent: gpui::Rgba,
                              cx: &mut Context<Self>| {
-            let active = !flag.is_empty() && self.search_query.contains(flag);
+            let active = !flag.is_empty()
+                && self.search_query.split_whitespace().any(|tok| tok == flag);
             let is_all = flag.is_empty()
-                && !self.search_query.contains("-s")
-                && !self.search_query.contains("-a")
-                && !self.search_query.contains("-p")
-                && !self.search_query.contains("-b");
+                && !self
+                    .search_query
+                    .split_whitespace()
+                    .any(|tok| matches!(tok, "-s" | "-a" | "-p" | "-b"));
             let selected = active || is_all;
             div()
                 .id(id)
@@ -47,9 +48,12 @@ impl SpotiflowApp {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_handle.focus(window);
                     if flag.is_empty() {
-                        for f in ["-s ", "-a ", "-p ", "-b "] {
-                            this.search_query = this.search_query.replace(f, "");
-                        }
+                        this.search_query = this
+                            .search_query
+                            .split_whitespace()
+                            .filter(|tok| !matches!(*tok, "-s" | "-a" | "-p" | "-b"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
                     } else {
                         if !this.search_query.is_empty() && !this.search_query.ends_with(' ') {
                             this.search_query.push(' ');
@@ -346,12 +350,12 @@ impl SpotiflowApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let bare = this
                                                 .search_query
-                                                .replace("-a ", "")
-                                                .replace("-s ", "")
-                                                .replace("-p ", "")
-                                                .replace("-b ", "")
-                                                .trim()
-                                                .to_string();
+                                                .split_whitespace()
+                                                .filter(|tok| {
+                                                    !matches!(*tok, "-a" | "-s" | "-p" | "-b")
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
                                             this.search_query = format!("-a {bare}");
                                             this.submit_search(cx);
                                         }))
