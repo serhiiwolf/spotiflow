@@ -20,6 +20,7 @@ impl MetadataCache {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS playlists (
                 id TEXT PRIMARY KEY,
@@ -83,6 +84,8 @@ impl MetadataCache {
                 label TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_track_feedback_created_at
+                ON track_feedback (created_at DESC);
 
             CREATE TABLE IF NOT EXISTS track_audio_profile (
                 track_uri TEXT PRIMARY KEY,
@@ -380,8 +383,9 @@ impl MetadataCache {
     }
 
     pub fn pop_latest_feedback(&mut self) -> Result<Option<FeedbackEntry>> {
+        let tx = self.conn.transaction()?;
         let latest: Option<FeedbackEntry> = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT target_uri, target_type, kind, label, created_at
                  FROM track_feedback
                  ORDER BY created_at DESC
@@ -403,11 +407,12 @@ impl MetadataCache {
             }
         };
         if let Some(ref entry) = latest {
-            self.conn.execute(
+            tx.execute(
                 "DELETE FROM track_feedback WHERE target_uri = ?1",
                 params![entry.target_uri],
             )?;
         }
+        tx.commit()?;
         Ok(latest)
     }
 
@@ -492,7 +497,9 @@ impl MetadataCache {
                 sample_count = CASE
                     WHEN track_audio_profile.sample_count >= 10000
                         THEN track_audio_profile.sample_count
-                    ELSE track_audio_profile.sample_count + excluded.sample_count
+                    WHEN excluded.sample_count >= 10000
+                        THEN excluded.sample_count
+                    ELSE MIN(9999, track_audio_profile.sample_count + excluded.sample_count)
                 END,
                 updated_at = excluded.updated_at",
             params![
@@ -561,8 +568,9 @@ impl MetadataCache {
         energy: Option<f32>,
         updated_at: i64,
     ) -> Result<()> {
-        let energy_val = energy.unwrap_or(0.55).clamp(0.05, 1.0);
-        let has_energy = if energy.is_some() { 1 } else { 0 };
+        let finite_energy = energy.filter(|v| v.is_finite());
+        let energy_val = finite_energy.unwrap_or(0.55).clamp(0.05, 1.0);
+        let has_energy = if finite_energy.is_some() { 1 } else { 0 };
         self.conn.execute(
             "INSERT INTO track_audio_profile (track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at)
              VALUES (?1, ?2, ?3, 0.5, 0.5, 0.5, ?4, ?5)
@@ -598,8 +606,31 @@ impl MetadataCache {
         updated_at: i64,
     ) -> Result<()> {
         let key = format!("rec_snap:{playlist_id}");
-        self.save_tracks(&key, tracks)?;
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM collection_tracks WHERE collection_key = ?1",
+            params![key],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO collection_tracks (collection_key, position, id, uri, name, artists, album, duration_ms, cover_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for (pos, t) in tracks.iter().enumerate() {
+                stmt.execute(params![
+                    key,
+                    pos as i64,
+                    t.id,
+                    t.uri,
+                    t.name,
+                    t.artists,
+                    t.album,
+                    t.duration_ms as i64,
+                    t.cover_url,
+                ])?;
+            }
+        }
+        tx.execute(
             "INSERT INTO rec_playlist_meta (playlist_id, day_bucket, seed_uri, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(playlist_id) DO UPDATE SET
@@ -608,6 +639,7 @@ impl MetadataCache {
                 updated_at = excluded.updated_at",
             params![playlist_id, day_bucket, seed_uri, updated_at],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -639,26 +671,28 @@ impl MetadataCache {
     }
 
     pub fn clear_rec_playlist_snapshots(&mut self, playlist_id: Option<&str>) -> Result<()> {
+        let tx = self.conn.transaction()?;
         match playlist_id {
             Some(id) => {
                 let key = format!("rec_snap:{id}");
-                self.conn.execute(
+                tx.execute(
                     "DELETE FROM collection_tracks WHERE collection_key = ?1",
                     params![key],
                 )?;
-                self.conn.execute(
+                tx.execute(
                     "DELETE FROM rec_playlist_meta WHERE playlist_id = ?1",
                     params![id],
                 )?;
             }
             None => {
-                self.conn.execute(
+                tx.execute(
                     "DELETE FROM collection_tracks WHERE collection_key LIKE 'rec_snap:%'",
                     [],
                 )?;
-                self.conn.execute("DELETE FROM rec_playlist_meta", [])?;
+                tx.execute("DELETE FROM rec_playlist_meta", [])?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1067,6 +1101,72 @@ mod tests {
         assert_eq!(loaded_wf, wf);
         assert!(cache.get_track_waveform("spotify:track:missing").unwrap().is_none());
 
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_audio_profile_sample_count_never_crosses_api_threshold() {
+        use crate::models::TrackAudioProfile;
+        let dir = std::env::temp_dir().join(format!(
+            "spotiflow_profile_cap_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = MetadataCache::open(&dir.join("test.db")).unwrap();
+
+        let uri = "spotify:track:passive";
+        for _ in 0..10 {
+            cache
+                .upsert_audio_profile(&TrackAudioProfile {
+                    track_uri: uri.to_string(),
+                    bpm: 120.0,
+                    energy: 0.7,
+                    bass: 0.6,
+                    mid: 0.5,
+                    treble: 0.4,
+                    sample_count: 2_500,
+                    updated_at: 100,
+                })
+                .unwrap();
+        }
+        let prof = cache
+            .load_audio_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.track_uri == uri)
+            .unwrap();
+        assert!(
+            prof.sample_count < MetadataCache::API_PROFILE_SAMPLE_COUNT,
+            "passive sample_count {} must stay below {}",
+            prof.sample_count,
+            MetadataCache::API_PROFILE_SAMPLE_COUNT
+        );
+
+        // An authoritative API profile (>= 10_000) still upgrades and locks the BPM.
+        cache
+            .upsert_audio_profile(&TrackAudioProfile {
+                track_uri: uri.to_string(),
+                bpm: 128.0,
+                energy: 0.85,
+                bass: 0.7,
+                mid: 0.6,
+                treble: 0.5,
+                sample_count: MetadataCache::API_PROFILE_SAMPLE_COUNT,
+                updated_at: 200,
+            })
+            .unwrap();
+        let locked = cache
+            .load_audio_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.track_uri == uri)
+            .unwrap();
+        assert_eq!(locked.sample_count, MetadataCache::API_PROFILE_SAMPLE_COUNT);
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }

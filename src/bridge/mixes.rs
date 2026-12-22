@@ -326,6 +326,10 @@ pub(super) fn spawn_home_mixes_refresh(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
+        if home_gen.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+
         if let Ok(mut guard) = cache.lock() {
             if let Some(ref mut c) = *guard {
                 let _ = c.save_home_mixes(&mixes, updated_at);
@@ -400,6 +404,12 @@ pub(super) fn spawn_artist_genre_enrichment(
     max_artists: usize,
 ) {
     tokio::spawn(async move {
+        static IN_FLIGHT_GENRES: std::sync::OnceLock<Arc<StdMutex<HashSet<String>>>> =
+            std::sync::OnceLock::new();
+        let in_flight = IN_FLIGHT_GENRES
+            .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
+            .clone();
+
         let missing: Vec<(String, String)> = {
             let Ok(guard) = cache.lock() else {
                 return;
@@ -409,6 +419,9 @@ pub(super) fn spawn_artist_genre_enrichment(
             };
             let rec = load_rec_data_from_cache(c);
             let mut seen: HashSet<String> = rec.artist_genres.keys().cloned().collect();
+            let Ok(mut inflight_guard) = in_flight.lock() else {
+                return;
+            };
             let mut queue: Vec<(String, String)> = Vec::new();
 
             for t in rec
@@ -426,7 +439,7 @@ pub(super) fn spawn_artist_genre_enrichment(
                     .unwrap_or("")
                     .to_string();
                 let key = display.to_lowercase();
-                if key.len() >= 2 && seen.insert(key.clone()) {
+                if key.len() >= 2 && seen.insert(key.clone()) && inflight_guard.insert(key.clone()) {
                     queue.push((key, display));
                     if queue.len() >= max_artists {
                         break;
@@ -439,6 +452,24 @@ pub(super) fn spawn_artist_genre_enrichment(
         if missing.is_empty() {
             return;
         }
+
+        struct GenreInFlightGuard {
+            set: Arc<StdMutex<HashSet<String>>>,
+            keys: Vec<String>,
+        }
+        impl Drop for GenreInFlightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.set.lock() {
+                    for key in &self.keys {
+                        guard.remove(key);
+                    }
+                }
+            }
+        }
+        let _inflight_guard = GenreInFlightGuard {
+            set: in_flight,
+            keys: missing.iter().map(|(k, _)| k.clone()).collect(),
+        };
 
         let mut pending_batch: Vec<(String, Vec<String>)> = Vec::new();
         for (idx, (artist_key, display_name)) in missing.into_iter().enumerate() {
@@ -665,6 +696,24 @@ pub(super) fn spawn_bpm_enrichment(
             return;
         }
 
+        struct InFlightBatchGuard {
+            set: Arc<StdMutex<HashSet<String>>>,
+            uris: Vec<String>,
+        }
+        impl Drop for InFlightBatchGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.set.lock() {
+                    for uri in &self.uris {
+                        guard.remove(uri);
+                    }
+                }
+            }
+        }
+        let _inflight_guard = InFlightBatchGuard {
+            set: in_flight,
+            uris: pending.iter().map(|(t, _)| t.uri.clone()).collect(),
+        };
+
         let mut resolved_uris: HashSet<String> = HashSet::new();
 
         // 1. Batch lookup via ReccoBeats API (up to 40 Spotify track IDs per call)
@@ -810,6 +859,7 @@ pub(super) fn spawn_bpm_enrichment(
                                             c.upsert_api_audio_profile(&track.uri, bpm, None, now_s);
                                     }
                                 }
+                                resolved_uris.insert(track.uri.clone());
                                 dz_bpms.push((track.uri.clone(), bpm.round() as u16));
                                 if dz_bpms.len() >= 4 {
                                     let flush = std::mem::take(&mut dz_bpms);
@@ -847,13 +897,6 @@ pub(super) fn spawn_bpm_enrichment(
                         let _ = c.clear_rec_playlist_snapshots(Some(&mood.playlist_id()));
                     }
                 }
-            }
-        }
-
-        // Always release in-flight URIs when enrichment finishes so failed/uncapped tracks can retry later
-        if let Ok(mut inflight_guard) = in_flight.lock() {
-            for (t, _) in &pending {
-                inflight_guard.remove(&t.uri);
             }
         }
     });

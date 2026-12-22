@@ -160,8 +160,9 @@ impl RecEngineData {
             }
         }
 
-        // Compute per-artist average audio profiles for cold-start tracks
+        // Compute per-artist average audio profiles for cold-start tracks (deduped by track URI)
         let mut sums: HashMap<String, (f32, f32, f32, f32, f32, u32)> = HashMap::new();
+        let mut seen_audio_uris: HashSet<&str> = HashSet::new();
         for t in self
             .liked_tracks
             .iter()
@@ -169,7 +170,13 @@ impl RecEngineData {
             .chain(self.recent_tracks.iter())
             .chain(self.history.iter().map(|h| &h.track))
         {
+            if !seen_audio_uris.insert(t.uri.as_str()) {
+                continue;
+            }
             if let Some(ap) = self.audio_profiles.get(&t.uri) {
+                if ap.bpm <= 0.0 || !ap.bpm.is_finite() {
+                    continue;
+                }
                 let key = primary_artist_key(&t.artists);
                 if !key.is_empty() {
                     let e = sums.entry(key).or_insert((0.0, 0.0, 0.0, 0.0, 0.0, 0));
@@ -526,7 +533,12 @@ impl RecEngineData {
         let d_bass = ((bass - t_bass) / 0.40).powi(2);
         let d_treble = ((treble - t_treble) / 0.42).powi(2);
         let dist_sq = d_bpm * 0.35 + d_energy * 0.40 + d_bass * 0.15 + d_treble * 0.10;
-        (-dist_sq).exp().clamp(0.0, 1.0)
+        let fit = (-dist_sq).exp();
+        if fit.is_finite() {
+            fit.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     fn unified_pool(&self) -> Vec<Track> {
@@ -1007,7 +1019,11 @@ fn apply_diversity_ranking(
     count: usize,
     max_per_artist: usize,
 ) -> Vec<Track> {
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| {
+        let sa = if a.1.is_finite() { a.1 } else { f32::NEG_INFINITY };
+        let sb = if b.1.is_finite() { b.1 } else { f32::NEG_INFINITY };
+        sb.total_cmp(&sa)
+    });
 
     let mut out: Vec<Track> = Vec::with_capacity(count);
     let mut artist_counts: HashMap<String, usize> = HashMap::new();

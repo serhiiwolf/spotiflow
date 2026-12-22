@@ -36,7 +36,7 @@ impl SavedWebToken {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)
+        crate::config::atomic_write(path, json.as_bytes())
             .with_context(|| format!("Failed to write Web API token to {}", path.display()))
     }
 }
@@ -64,6 +64,20 @@ pub async fn get_or_refresh_token(
         return Ok(None);
     };
 
+    let refreshed = refresh_access_token(client_id, refresh_token).await?;
+    refreshed.save(token_path)?;
+    Ok(Some(refreshed.access_token))
+}
+
+/// Forces a token refresh even if the locally cached `expires_at` has not elapsed yet
+/// (used when Spotify returns `401 Unauthorized`).
+pub async fn force_refresh_token(client_id: &str, token_path: &Path) -> Result<Option<String>> {
+    let Some(saved) = SavedWebToken::load(token_path) else {
+        return Ok(None);
+    };
+    let Some(refresh_token) = saved.refresh_token.as_deref() else {
+        return Ok(None);
+    };
     let refreshed = refresh_access_token(client_id, refresh_token).await?;
     refreshed.save(token_path)?;
     Ok(Some(refreshed.access_token))
@@ -135,7 +149,12 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             continue;
         }
 
-        let dummy = Url::parse(&format!("http://127.0.0.1{path}"))?;
+        let Ok(dummy) = Url::parse(&format!("http://127.0.0.1{path}")) else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        };
         let mut code = None;
         let mut state = None;
         let mut error = None;
@@ -149,9 +168,17 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             }
         }
 
+        if error.is_none() && code.is_none() && state.is_none() {
+            let _ = socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        }
+
         if let Some(err) = error {
+            let escaped = escape_html(&err);
             let body = format!(
-                "<html><body style='background:#121212;color:#f87171;font-family:sans-serif;padding:40px'><h2>Spotify authorization failed</h2><p>{err}</p></body></html>"
+                "<html><body style='background:#121212;color:#f87171;font-family:sans-serif;padding:40px'><h2>Spotify authorization failed</h2><p>{escaped}</p></body></html>"
             );
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -188,7 +215,11 @@ async fn exchange_code(
     code: &str,
     verifier: &str,
 ) -> Result<SavedWebToken> {
-    let http = Client::new();
+    let http = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("Failed to build HTTP client")?;
     let resp = http
         .post(TOKEN_ENDPOINT)
         .form(&[
@@ -217,7 +248,11 @@ async fn exchange_code(
 }
 
 async fn refresh_access_token(client_id: &str, refresh_token: &str) -> Result<SavedWebToken> {
-    let http = Client::new();
+    let http = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("Failed to build HTTP client")?;
     let resp = http
         .post(TOKEN_ENDPOINT)
         .form(&[
@@ -256,9 +291,37 @@ fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_html_neutralizes_script_injection() {
+        assert_eq!(
+            escape_html("<script>alert(\"x\" & 'y')</script>"),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
+        );
+    }
 }

@@ -47,14 +47,17 @@ pub fn clean_track_title(title: &str) -> String {
     let mut cleaned = title.trim().to_string();
 
     // Strip trailing ` - Remaster...` / ` - Live...` / ` - Radio Edit...`
-    if let Some(idx) = cleaned.find(" - ") {
+    if let Some(idx) = cleaned.rfind(" - ") {
         let tail = cleaned[idx + 3..].to_ascii_lowercase();
+        let has_live_word = tail
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "live");
         if tail.contains("remaster")
             || tail.contains("radio edit")
             || tail.contains("single version")
             || tail.contains("album version")
             || tail.contains("bonus track")
-            || tail.contains("live")
+            || has_live_word
         {
             cleaned.truncate(idx);
         }
@@ -82,11 +85,11 @@ pub fn clean_track_title(title: &str) -> String {
     cleaned.trim().to_string()
 }
 
-/// Parses an LRC timestamp body (`mm:ss`, `mm:ss.xx`, `mm:ss.xxx`) into milliseconds.
+/// Parses an LRC timestamp body (`mm:ss`, `mm:ss.xx`, `mm:ss.xxx`, `mm:ss:xx`) into milliseconds.
 fn parse_lrc_timestamp(tag: &str) -> Option<u32> {
     let (mins_str, rest) = tag.split_once(':')?;
     let mins: u32 = mins_str.trim().parse().ok()?;
-    let (secs_str, frac_ms) = match rest.split_once('.') {
+    let (secs_str, frac_ms) = match rest.split_once('.').or_else(|| rest.split_once(':')) {
         Some((s, f)) => {
             let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).collect();
             let ms = match digits.len() {
@@ -100,14 +103,19 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u32> {
         None => (rest, 0),
     };
     let secs: u32 = secs_str.trim().parse().ok()?;
-    Some(mins.saturating_mul(60_000) + secs.saturating_mul(1_000) + frac_ms)
+    Some(
+        mins.saturating_mul(60_000)
+            .saturating_add(secs.saturating_mul(1_000))
+            .saturating_add(frac_ms),
+    )
 }
 
 /// Parses LRC-formatted synced lyrics into sorted `LyricLine` entries.
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let mut lines: Vec<LyricLine> = Vec::new();
+    let mut offset_ms: i64 = 0;
 
-    for raw_line in raw.lines() {
+    for raw_line in raw.strip_prefix('\u{feff}').unwrap_or(raw).lines() {
         let mut cursor = raw_line.trim();
         if cursor.is_empty() {
             continue;
@@ -117,6 +125,13 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         while cursor.starts_with('[') {
             if let Some(end) = cursor.find(']') {
                 let tag = &cursor[1..end];
+                if let Some(off) = tag.strip_prefix("offset:") {
+                    if let Ok(parsed) = off.trim().parse::<i64>() {
+                        offset_ms = parsed;
+                    }
+                    cursor = &cursor[end + 1..];
+                    continue;
+                }
                 if let Some(ms) = parse_lrc_timestamp(tag) {
                     timestamps.push(ms);
                     cursor = &cursor[end + 1..];
@@ -136,8 +151,9 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
 
         for time_ms in timestamps {
+            let shifted = (time_ms as i64 - offset_ms).clamp(0, u32::MAX as i64) as u32;
             lines.push(LyricLine {
-                time_ms,
+                time_ms: shifted,
                 text: text.clone(),
             });
         }
@@ -198,16 +214,28 @@ fn record_to_kind(rec: &LrclibRecord) -> Option<LyricsKind> {
     None
 }
 
-/// Fetches synced or plain lyrics for `track` from `lrclib.net` (no Spotify Dev Mode limits).
-pub async fn fetch_lyrics(track: &Track) -> Result<TrackLyrics> {
-    let client = Client::builder()
+fn lrclib_client() -> Result<&'static Client> {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(10))
         .user_agent(LRCLIB_USER_AGENT)
         .build()
         .context("Failed to build HTTP client for LRCLIB")?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().expect("LRCLIB client initialized"))
+}
+
+/// Fetches synced or plain lyrics for `track` from `lrclib.net` (no Spotify Dev Mode limits).
+pub async fn fetch_lyrics(track: &Track) -> Result<TrackLyrics> {
+    let client = lrclib_client()?;
 
     let artist = primary_artist(&track.artists);
     let duration_secs = (track.duration_ms / 1000).to_string();
+    let mut last_err: Option<anyhow::Error> = None;
 
     // 1. Exact lookup via /api/get
     let mut exact_params: Vec<(&str, String)> = vec![
@@ -221,25 +249,33 @@ pub async fn fetch_lyrics(track: &Track) -> Result<TrackLyrics> {
         exact_params.push(("duration", duration_secs));
     }
 
-    if let Ok(resp) = client
+    match client
         .get("https://lrclib.net/api/get")
         .query(&exact_params)
         .send()
         .await
     {
-        if resp.status().is_success() {
-            if let Ok(rec) = resp.json::<LrclibRecord>().await {
-                if let Some(kind) = record_to_kind(&rec) {
-                    return Ok(TrackLyrics {
-                        track_uri: track.uri.clone(),
-                        track_name: track.name.clone(),
-                        artist_name: artist,
-                        kind,
-                        from_cache: false,
-                        fetched_at: now_unix_secs(),
-                    });
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                if let Ok(rec) = resp.json::<LrclibRecord>().await {
+                    if let Some(kind) = record_to_kind(&rec) {
+                        return Ok(TrackLyrics {
+                            track_uri: track.uri.clone(),
+                            track_name: track.name.clone(),
+                            artist_name: artist,
+                            kind,
+                            from_cache: false,
+                            fetched_at: now_unix_secs(),
+                        });
+                    }
                 }
+            } else if status != reqwest::StatusCode::NOT_FOUND {
+                last_err = Some(anyhow::anyhow!("LRCLIB /api/get returned HTTP {status}"));
             }
+        }
+        Err(e) => {
+            last_err = Some(anyhow::anyhow!("LRCLIB /api/get request failed: {e}"));
         }
     }
 
@@ -256,55 +292,72 @@ pub async fn fetch_lyrics(track: &Track) -> Result<TrackLyrics> {
         ("artist_name", artist.as_str()),
     ];
 
-    if let Ok(resp) = client
+    match client
         .get("https://lrclib.net/api/search")
         .query(&search_params)
         .send()
         .await
     {
-        if resp.status().is_success() {
-            if let Ok(records) = resp.json::<Vec<LrclibRecord>>().await {
-                let target_secs = track.duration_ms as f64 / 1000.0;
-                // Prefer synced lyrics whose duration is closest to the Spotify track
-                let mut best: Option<(i32, LyricsKind)> = None;
-                for rec in &records {
-                    let Some(kind) = record_to_kind(rec) else {
-                        continue;
-                    };
-                    let mut score = match &kind {
-                        LyricsKind::Synced(_) => 100,
-                        LyricsKind::Plain(_) => 50,
-                        LyricsKind::Instrumental => 20,
-                        LyricsKind::NotFound => 0,
-                    };
-                    if let Some(d) = rec.duration {
-                        if target_secs > 0.0 {
-                            let diff = (d - target_secs).abs();
-                            if diff <= 3.0 {
-                                score += 40;
-                            } else if diff <= 8.0 {
-                                score += 20;
-                            } else if diff > 20.0 {
-                                score -= 30;
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                match resp.json::<Vec<LrclibRecord>>().await {
+                    Ok(records) => {
+                        let target_secs = track.duration_ms as f64 / 1000.0;
+                        // Prefer synced lyrics whose duration is closest to the Spotify track
+                        let mut best: Option<(i32, LyricsKind)> = None;
+                        for rec in &records {
+                            let Some(kind) = record_to_kind(rec) else {
+                                continue;
+                            };
+                            let mut score = match &kind {
+                                LyricsKind::Synced(_) => 100,
+                                LyricsKind::Plain(_) => 50,
+                                LyricsKind::Instrumental => 20,
+                                LyricsKind::NotFound => 0,
+                            };
+                            if let Some(d) = rec.duration {
+                                if target_secs > 0.0 {
+                                    let diff = (d - target_secs).abs();
+                                    if diff <= 3.0 {
+                                        score += 40;
+                                    } else if diff <= 8.0 {
+                                        score += 20;
+                                    } else if diff > 20.0 {
+                                        score -= 30;
+                                    }
+                                }
+                            }
+                            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                                best = Some((score, kind));
                             }
                         }
+                        if let Some((_, kind)) = best {
+                            return Ok(TrackLyrics {
+                                track_uri: track.uri.clone(),
+                                track_name: track.name.clone(),
+                                artist_name: artist,
+                                kind,
+                                from_cache: false,
+                                fetched_at: now_unix_secs(),
+                            });
+                        }
                     }
-                    if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-                        best = Some((score, kind));
+                    Err(e) => {
+                        last_err = Some(anyhow::anyhow!("LRCLIB /api/search decode failed: {e}"));
                     }
                 }
-                if let Some((_, kind)) = best {
-                    return Ok(TrackLyrics {
-                        track_uri: track.uri.clone(),
-                        track_name: track.name.clone(),
-                        artist_name: artist,
-                        kind,
-                        from_cache: false,
-                        fetched_at: now_unix_secs(),
-                    });
-                }
+            } else if status != reqwest::StatusCode::NOT_FOUND {
+                last_err = Some(anyhow::anyhow!("LRCLIB /api/search returned HTTP {status}"));
             }
         }
+        Err(e) => {
+            last_err = Some(anyhow::anyhow!("LRCLIB /api/search request failed: {e}"));
+        }
+    }
+
+    if let Some(err) = last_err {
+        return Err(err);
     }
 
     Ok(TrackLyrics {

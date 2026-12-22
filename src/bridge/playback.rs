@@ -12,9 +12,12 @@ use tracing::{info, warn};
 
 pub(super) async fn ensure_fresh_token(
     config: &AppConfig,
-    api: &mut SpotifyWebApi,
+    web_api: &mut Option<SpotifyWebApi>,
     event_tx: &EventSender<CoreEvent>,
-) {
+) -> bool {
+    let Some(api) = web_api.as_mut() else {
+        return false;
+    };
     if let Some(ref client_id) = config.client_id {
         match auth::get_or_refresh_token(client_id, &config.web_api_token_path()).await {
             Ok(Some(token)) => {
@@ -24,11 +27,13 @@ pub(super) async fn ensure_fresh_token(
             }
             Ok(None) => {
                 warn!("Web API token missing or expired without refresh token");
+                *web_api = None;
                 let _ = event_tx
                     .send(CoreEvent::WebApiAuthRequired {
                         has_client_id: true,
                     })
                     .await;
+                return false;
             }
             Err(e) => {
                 warn!("Web API token refresh failed: {e}");
@@ -40,6 +45,7 @@ pub(super) async fn ensure_fresh_token(
             }
         }
     }
+    true
 }
 
 pub(super) struct PlaybackResumeState {
@@ -93,6 +99,7 @@ impl PlaybackResumeState {
         self.shuffle = shuffle;
         self.position_ms = 0;
         self.was_playing = true;
+        self.needs_reload_on_play = false;
     }
 
     pub(super) fn record_play_uri(&mut self, uri: &str) {
@@ -102,6 +109,7 @@ impl PlaybackResumeState {
         self.last_uri = Some(uri.to_string());
         self.position_ms = 0;
         self.was_playing = true;
+        self.needs_reload_on_play = false;
     }
 
     pub(super) async fn sync_from_player(&mut self, p: &NativePlayer) {
@@ -155,9 +163,12 @@ pub(super) async fn reconnect_player(
     resume: &mut PlaybackResumeState,
     conn_id: u64,
     disconnected_tx: &UnboundedSender<PlayerInternalEvent>,
+    sync_before_reconnect: bool,
 ) -> anyhow::Result<()> {
     if let Some(old) = player.take() {
-        resume.sync_from_player(&old).await;
+        if sync_before_reconnect {
+            resume.sync_from_player(&old).await;
+        }
         old.shutdown();
     }
     let new_p = NativePlayer::connect(
@@ -218,6 +229,7 @@ pub(super) async fn ensure_player_ready(
         resume,
         *conn_seq,
         disconnected_tx,
+        true,
     )
     .await
     {
@@ -227,5 +239,32 @@ pub(super) async fn ensure_player_ready(
         Err(e) => {
             warn!("On-demand librespot reconnect failed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_play_tracks_and_uri_reset_needs_reload_on_play() {
+        let mut resume = PlaybackResumeState {
+            needs_reload_on_play: true,
+            ..Default::default()
+        };
+        let track = Track {
+            id: "test".to_string(),
+            uri: "spotify:track:test".to_string(),
+            name: "Test".to_string(),
+            artists: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 180_000,
+            cover_url: None,
+        };
+        resume.record_play_tracks(&[track], 0, None, false);
+        assert!(!resume.needs_reload_on_play);
+        resume.needs_reload_on_play = true;
+        resume.record_play_uri("spotify:track:other");
+        assert!(!resume.needs_reload_on_play);
     }
 }

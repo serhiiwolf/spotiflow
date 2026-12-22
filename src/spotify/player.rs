@@ -55,8 +55,9 @@ pub fn is_recoverable_player_error(err: &anyhow::Error) -> bool {
 
 pub enum PlayerInternalEvent {
     Disconnected(u64),
-    TrackChanged(Track),
-    EndOfTrack,
+    TrackChanged(u64, Track),
+    EndOfTrack(u64),
+    PlaybackStateChanged(u64, bool),
 }
 
 pub struct NativePlayer {
@@ -208,11 +209,11 @@ impl NativePlayer {
                         }
                         snap.current_track = Some(track.clone());
                         snap.is_loading = false;
-                        let _ = internal_tx.send(PlayerInternalEvent::TrackChanged(track));
+                        let _ = internal_tx.send(PlayerInternalEvent::TrackChanged(conn_id, track));
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::EndOfTrack { .. } => {
-                        let _ = internal_tx.send(PlayerInternalEvent::EndOfTrack);
+                        let _ = internal_tx.send(PlayerInternalEvent::EndOfTrack(conn_id));
                     }
                     PlayerEvent::Loading { position_ms, .. } => {
                         let mut snap = state_clone.lock().await;
@@ -226,6 +227,7 @@ impl NativePlayer {
                         snap.is_loading = false;
                         snap.position_ms = position_ms;
                         viz_tap_ev.update_waveform_position(position_ms, snap.duration_ms);
+                        let _ = internal_tx.send(PlayerInternalEvent::PlaybackStateChanged(conn_id, true));
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::Paused { position_ms, .. } => {
@@ -234,6 +236,7 @@ impl NativePlayer {
                         snap.is_loading = false;
                         snap.position_ms = position_ms;
                         viz_tap_ev.update_waveform_position(position_ms, snap.duration_ms);
+                        let _ = internal_tx.send(PlayerInternalEvent::PlaybackStateChanged(conn_id, false));
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::Stopped { .. } => {
@@ -241,6 +244,7 @@ impl NativePlayer {
                         snap.is_playing = false;
                         snap.is_loading = false;
                         snap.position_ms = 0;
+                        let _ = internal_tx.send(PlayerInternalEvent::PlaybackStateChanged(conn_id, false));
                         let _ = tx_clone.send(CoreEvent::PlaybackUpdated(snap.clone())).await;
                     }
                     PlayerEvent::PositionChanged { position_ms, .. }
@@ -359,13 +363,6 @@ impl NativePlayer {
             return self.play_uri_with_options(&selected_uri, seek_to_ms, start_playing);
         }
 
-        {
-            let mut snap = self.state.lock().await;
-            snap.queue = tracks.clone();
-            snap.queue_index = Some(idx);
-            snap.shuffle = shuffle;
-        }
-
         let _ = self.spirc.activate();
 
         // If playing inside a playlist context, load the native Spotify playlist context
@@ -394,6 +391,10 @@ impl NativePlayer {
             if start_playing {
                 let _ = self.spirc.play();
             }
+            let mut snap = self.state.lock().await;
+            snap.queue = tracks;
+            snap.queue_index = Some(idx);
+            snap.shuffle = shuffle;
             return Ok(());
         }
 
@@ -422,25 +423,24 @@ impl NativePlayer {
         if start_playing {
             let _ = self.spirc.play();
         }
+        let mut snap = self.state.lock().await;
+        snap.queue = tracks;
+        snap.queue_index = Some(idx);
+        snap.shuffle = shuffle;
         Ok(())
     }
 
     pub async fn set_shuffle(&self, shuffle: bool) -> Result<()> {
-        {
-            let mut snap = self.state.lock().await;
-            snap.shuffle = shuffle;
-        }
         self.spirc
             .shuffle(shuffle)
-            .map_err(|e| anyhow!("shuffle failed: {e}"))
+            .map_err(|e| anyhow!("shuffle failed: {e}"))?;
+        let mut snap = self.state.lock().await;
+        snap.shuffle = shuffle;
+        Ok(())
     }
 
     pub async fn set_repeat(&self, mode: RepeatMode) -> Result<()> {
-        {
-            let mut snap = self.state.lock().await;
-            snap.repeat_mode = mode;
-        }
-        match mode {
+        let res = match mode {
             RepeatMode::Off => {
                 let _ = self.spirc.repeat_track(false);
                 self.spirc
@@ -459,7 +459,11 @@ impl NativePlayer {
                     .repeat_track(true)
                     .map_err(|e| anyhow!("repeat_track failed: {e}"))
             }
-        }
+        };
+        res?;
+        let mut snap = self.state.lock().await;
+        snap.repeat_mode = mode;
+        Ok(())
     }
 
     pub fn play_uri(&self, raw: &str) -> Result<()> {
@@ -520,13 +524,12 @@ impl NativePlayer {
     pub async fn set_volume(&self, normalized: f32) -> Result<()> {
         let clamped = normalized.clamp(0.0, 1.0);
         let raw = (clamped * u16::MAX as f32).round() as u16;
-        {
-            let mut snap = self.state.lock().await;
-            snap.volume = clamped;
-        }
         self.spirc
             .set_volume(raw)
-            .map_err(|e| anyhow!("set_volume failed: {e}"))
+            .map_err(|e| anyhow!("set_volume failed: {e}"))?;
+        let mut snap = self.state.lock().await;
+        snap.volume = clamped;
+        Ok(())
     }
 
     pub async fn append_to_queue_state(&self, extra: Vec<Track>) -> PlaybackSnapshot {
@@ -1223,7 +1226,7 @@ pub async fn fetch_album_tracks_via_librespot(
         .or_else(|| image_url_from_librespot(&al.covers))
         .or(fallback_cover);
 
-    let track_uris: Vec<SpotifyUri> = al.tracks().cloned().take(80).collect();
+    let track_uris: Vec<SpotifyUri> = al.tracks().take(80).cloned().collect();
     let mut set = JoinSet::new();
     for (idx, uri) in track_uris.into_iter().enumerate() {
         let s = session.clone();
@@ -1366,19 +1369,31 @@ fn normalize_spotify_uri(input: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(anyhow!("Порожній Spotify URI або посилання"));
     }
-    if trimmed.starts_with("spotify:") {
-        return Ok(trimmed.to_string());
+    if let Some(rest) = trimmed.strip_prefix("spotify:") {
+        let mut parts = rest.split(':');
+        if let (Some(kind), Some(id), None) = (parts.next(), parts.next(), parts.next()) {
+            if matches!(kind, "track" | "album" | "playlist" | "artist" | "episode")
+                && id.len() == 22
+                && id.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Ok(trimmed.to_string());
+            }
+        }
     }
     if let Ok(parsed) = url::Url::parse(trimmed) {
+        let host_ok = parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("open.spotify.com"));
         let segments: Vec<&str> = parsed
             .path_segments()
             .map(|s| s.collect())
             .unwrap_or_default();
-        if segments.len() >= 2 {
+        if host_ok && segments.len() >= 2 {
             let kind = segments[segments.len() - 2];
             let id = segments[segments.len() - 1];
             if matches!(kind, "track" | "album" | "playlist" | "artist" | "episode")
-                && !id.is_empty()
+                && id.len() == 22
+                && id.chars().all(|c| c.is_ascii_alphanumeric())
             {
                 return Ok(format!("spotify:{kind}:{id}"));
             }

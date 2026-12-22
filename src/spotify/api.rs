@@ -5,6 +5,10 @@ use serde::Deserialize;
 
 const API_BASE: &str = "https://api.spotify.com/v1";
 
+fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok()
+}
+
 fn compact_error_body(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
@@ -26,9 +30,16 @@ pub enum PlaylistPageOutcome {
 }
 
 #[derive(Clone)]
+struct AuthRefreshCtx {
+    client_id: String,
+    token_path: std::path::PathBuf,
+}
+
+#[derive(Clone)]
 pub struct SpotifyWebApi {
     http: Client,
-    access_token: String,
+    access_token: std::sync::Arc<std::sync::RwLock<String>>,
+    refresh_ctx: Option<AuthRefreshCtx>,
 }
 
 pub struct SearchOutput {
@@ -39,21 +50,40 @@ pub struct SearchOutput {
 impl SpotifyWebApi {
     pub fn new(access_token: String) -> Self {
         let http = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
             .user_agent(concat!(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Spotiflow/",
                 env!("CARGO_PKG_VERSION")
             ))
             .build()
             .expect("Failed to build HTTP client");
-        Self { http, access_token }
+        Self {
+            http,
+            access_token: std::sync::Arc::new(std::sync::RwLock::new(access_token)),
+            refresh_ctx: None,
+        }
     }
 
-    pub fn token(&self) -> &str {
-        &self.access_token
+    pub fn with_auth_refresh(mut self, client_id: String, token_path: std::path::PathBuf) -> Self {
+        self.refresh_ctx = Some(AuthRefreshCtx {
+            client_id,
+            token_path,
+        });
+        self
+    }
+
+    pub fn token(&self) -> String {
+        self.access_token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_token(&mut self, token: String) {
-        self.access_token = token;
+        if let Ok(mut g) = self.access_token.write() {
+            *g = token;
+        }
     }
 
     async fn get_raw(&self, path: &str) -> Result<(StatusCode, String)> {
@@ -63,17 +93,49 @@ impl SpotifyWebApi {
             format!("{API_BASE}{path}")
         };
 
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.access_token)
-            .send()
-            .await
-            .with_context(|| format!("GET {url} failed"))?;
+        const MAX_429_RETRIES: usize = 2;
+        let mut retried_401 = false;
+        let mut retries_429 = 0;
+        loop {
+            let token = self.token();
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .with_context(|| format!("GET {url} failed"))?;
 
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        Ok((status, body))
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED && !retried_401 {
+                if let Some(ref ctx) = self.refresh_ctx {
+                    if let Ok(Some(new_token)) =
+                        crate::spotify::auth::force_refresh_token(&ctx.client_id, &ctx.token_path)
+                            .await
+                    {
+                        if let Ok(mut g) = self.access_token.write() {
+                            *g = new_token;
+                        }
+                        retried_401 = true;
+                        continue;
+                    }
+                }
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS && retries_429 < MAX_429_RETRIES {
+                retries_429 += 1;
+                let wait_secs = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_retry_after_secs)
+                    .unwrap_or(1)
+                    .min(10);
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Ok((status, body));
+        }
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
@@ -105,7 +167,7 @@ impl SpotifyWebApi {
         let mut resp = self
             .http
             .post(format!("{API_BASE}/me/playlists"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .json(&payload)
             .send()
             .await
@@ -120,7 +182,7 @@ impl SpotifyWebApi {
             resp = self
                 .http
                 .post(format!("{API_BASE}/users/{}/playlists", me.id))
-                .bearer_auth(&self.access_token)
+                .bearer_auth(self.token())
                 .json(&payload)
                 .send()
                 .await
@@ -160,7 +222,7 @@ impl SpotifyWebApi {
         let mut resp = self
             .http
             .post(format!("{API_BASE}/playlists/{playlist_id}/items"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .json(&payload)
             .send()
             .await
@@ -170,7 +232,7 @@ impl SpotifyWebApi {
             resp = self
                 .http
                 .post(format!("{API_BASE}/playlists/{playlist_id}/tracks"))
-                .bearer_auth(&self.access_token)
+                .bearer_auth(self.token())
                 .json(&payload)
                 .send()
                 .await
@@ -199,7 +261,7 @@ impl SpotifyWebApi {
         let mut resp = self
             .http
             .delete(format!("{API_BASE}/playlists/{playlist_id}/items"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .json(&items_payload)
             .send()
             .await
@@ -210,7 +272,7 @@ impl SpotifyWebApi {
             resp = self
                 .http
                 .delete(format!("{API_BASE}/playlists/{playlist_id}/tracks"))
-                .bearer_auth(&self.access_token)
+                .bearer_auth(self.token())
                 .json(&tracks_payload)
                 .send()
                 .await
@@ -237,7 +299,7 @@ impl SpotifyWebApi {
             .http
             .delete(format!("{API_BASE}/playlists/{playlist_id}/followers"))
             .header(reqwest::header::CONTENT_LENGTH, 0)
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .send()
             .await
             .context("DELETE /playlists/{id}/followers failed")?;
@@ -257,7 +319,7 @@ impl SpotifyWebApi {
                 .http
                 .delete(format!("{API_BASE}/me/library?uris={encoded_uri}"))
                 .header(reqwest::header::CONTENT_LENGTH, 0)
-                .bearer_auth(&self.access_token)
+                .bearer_auth(self.token())
                 .send()
                 .await
                 .context("DELETE /me/library failed")?;
@@ -380,7 +442,7 @@ impl SpotifyWebApi {
                 .delete(&url)
                 .header(reqwest::header::CONTENT_LENGTH, 0)
         };
-        let resp = req.bearer_auth(&self.access_token).send().await?;
+        let resp = req.bearer_auth(self.token()).send().await?;
         if resp.status() == StatusCode::FORBIDDEN {
             return Err(anyhow!(
                 "Saving tracks requires user-library-modify permission — click \"Re-authorize Spotify\" in Settings (⚙)."
@@ -822,7 +884,7 @@ impl SpotifyWebApi {
             .get(format!(
                 "{API_BASE}/me/top/artists?limit={clamped}&time_range={time_range}"
             ))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .send()
             .await
             .context("Failed to fetch top artists")?;
@@ -882,7 +944,7 @@ impl SpotifyWebApi {
         let resp = self
             .http
             .get(format!("{API_BASE}/me/player/devices"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .send()
             .await
             .context("Failed to fetch Spotify Connect devices")?;
@@ -933,7 +995,7 @@ impl SpotifyWebApi {
         let resp = self
             .http
             .put(format!("{API_BASE}/me/player"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.token())
             .json(&serde_json::json!({
                 "device_ids": [device_id],
                 "play": true

@@ -101,20 +101,32 @@ pub(super) fn spawn_cover_prefetch(
             let inflight_c = in_flight.clone();
             let tx_c = event_tx.clone();
             handles.push(tokio::spawn(async move {
+                struct InFlightGuard {
+                    set: Arc<StdMutex<HashSet<String>>>,
+                    key: String,
+                }
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.set.lock() {
+                            guard.remove(&self.key);
+                        }
+                    }
+                }
+                let _inflight_guard = InFlightGuard {
+                    set: inflight_c,
+                    key: url.clone(),
+                };
                 let _permit = sem_c.acquire().await.ok();
                 if let Ok(resp) = http_c.get(&url).send().await {
                     if resp.status().is_success() {
                         if let Ok(bytes) = resp.bytes().await {
-                            if std::fs::write(&path, &bytes).is_ok() {
+                            if crate::config::atomic_write(&path, &bytes).is_ok() {
                                 let _ = tx_c
-                                    .send(CoreEvent::CoversCached(vec![(url.clone(), path)]))
+                                    .send(CoreEvent::CoversCached(vec![(url, path)]))
                                     .await;
                             }
                         }
                     }
-                }
-                if let Ok(mut guard) = inflight_c.lock() {
-                    guard.remove(&url);
                 }
             }));
         }
@@ -196,6 +208,7 @@ pub(super) fn spawn_liked_pagination(
             .await;
 
         let mut offset = first_raw_count;
+        let mut complete = true;
         while offset < total && first_raw_count > 0 {
             if liked_gen.load(Ordering::Relaxed) != my_gen {
                 return;
@@ -205,6 +218,7 @@ pub(super) fn spawn_liked_pagination(
             match api.liked_songs_page(50, offset).await {
                 Ok((batch, new_total, raw_count)) => {
                     if raw_count == 0 {
+                        complete = false;
                         break;
                     }
                     offset += raw_count;
@@ -224,12 +238,13 @@ pub(super) fn spawn_liked_pagination(
                 }
                 Err(e) => {
                     warn!("Liked songs pagination stopped at offset {offset}: {e}");
+                    complete = false;
                     break;
                 }
             }
         }
 
-        if liked_gen.load(Ordering::Relaxed) == my_gen && !all_tracks.is_empty() {
+        if complete && liked_gen.load(Ordering::Relaxed) == my_gen && !all_tracks.is_empty() {
             save_cached_tracks(&cache, "liked", &all_tracks);
         }
     });
@@ -270,6 +285,7 @@ pub(super) fn spawn_playlist_tracks_pagination(
                         .await;
 
                     let mut offset = first_raw_count;
+                    let mut complete = true;
                     while offset < total && first_raw_count > 0 {
                         if playlist_gen.load(Ordering::Relaxed) != my_gen {
                             return;
@@ -283,6 +299,7 @@ pub(super) fn spawn_playlist_tracks_pagination(
                                 raw_count,
                             }) => {
                                 if raw_count == 0 {
+                                    complete = false;
                                     break;
                                 }
                                 offset += raw_count;
@@ -301,11 +318,17 @@ pub(super) fn spawn_playlist_tracks_pagination(
                                     })
                                     .await;
                             }
-                            _ => break,
+                            _ => {
+                                complete = false;
+                                break;
+                            }
                         }
                     }
 
-                    if playlist_gen.load(Ordering::Relaxed) == my_gen && !all_tracks.is_empty() {
+                    if complete
+                        && playlist_gen.load(Ordering::Relaxed) == my_gen
+                        && !all_tracks.is_empty()
+                    {
                         save_cached_tracks(&cache, &cache_key, &all_tracks);
                     }
                     return;

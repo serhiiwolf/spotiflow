@@ -5,7 +5,7 @@ mod playback;
 
 use history::{
     build_merged_recent_from_cache, feedback_event_from_entries, finalize_played_track,
-    load_rec_data_from_cache, spawn_autoplay_fetch,
+    load_rec_data_from_cache, spawn_autoplay_fetch, ActiveTrackTimer,
 };
 use library::{
     spawn_cover_prefetch, spawn_liked_pagination, spawn_playlist_tracks_pagination,
@@ -125,91 +125,112 @@ async fn run_core_loop(
         .unwrap_or(0);
     let mut home_cache_fresh = false;
 
-    if let Ok(guard) = cache.lock() {
-        if let Some(ref c) = *guard {
-            let rec_data = load_rec_data_from_cache(c);
-            let feedback_evt = feedback_event_from_entries(&rec_data.feedback);
-            let _ = event_tx.send(feedback_evt).await;
+    let startup_payload = cache.lock().ok().and_then(|guard| {
+        let c = guard.as_ref()?;
+        let rec_data = load_rec_data_from_cache(c);
+        let feedback_evt = feedback_event_from_entries(&rec_data.feedback);
+        let virtual_mixes = rec_data.build_virtual_mixes(now_unix, None, None);
 
-            let virtual_mixes = rec_data.build_virtual_mixes(now_unix, None, None);
-            if let Ok((cached_mixes, Some(updated_at))) = c.load_home_mixes() {
-                if !cached_mixes.is_empty() {
-                    home_cache_fresh = (now_unix - updated_at) < 14_400; // 4h TTL
-                    let mut mixes = virtual_mixes;
-                    mixes.extend(cached_mixes);
-                    let urls: Vec<String> =
-                        mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
-                    spawn_cover_prefetch(
-                        urls,
-                        config.covers_cache_dir(),
-                        cover_http.clone(),
-                        cover_sem.clone(),
-                        in_flight_covers.clone(),
-                        event_tx.clone(),
-                    );
-                    let _ = event_tx
-                        .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
-                        .await;
-                }
-            } else if !virtual_mixes.is_empty() {
-                let _ = event_tx
-                    .send(CoreEvent::HomeMixesLoaded {
-                        mixes: virtual_mixes,
-                        updated_at: now_unix,
-                    })
-                    .await;
+        let home_out = match c.load_home_mixes() {
+            Ok((cached_mixes, Some(updated_at))) if !cached_mixes.is_empty() => {
+                home_cache_fresh = (now_unix - updated_at) < 14_400; // 4h TTL
+                let mut mixes = virtual_mixes;
+                mixes.extend(cached_mixes);
+                let urls: Vec<String> = mixes.iter().filter_map(|m| m.cover_url.clone()).collect();
+                Some((mixes, updated_at, urls))
             }
-            if let Ok(playlists) = c.load_playlists() {
-                if !playlists.is_empty() {
-                    let urls: Vec<String> = playlists
-                        .iter()
-                        .filter_map(|p| p.cover_url.clone())
-                        .collect();
-                    spawn_cover_prefetch(
-                        urls,
-                        config.covers_cache_dir(),
-                        cover_http.clone(),
-                        cover_sem.clone(),
-                        in_flight_covers.clone(),
-                        event_tx.clone(),
-                    );
-                    let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
-                }
-            }
-            if let Ok(liked) = c.load_tracks("liked") {
-                if !liked.is_empty() {
-                    let total = liked.len();
-                    let _ = event_tx
-                        .send(CoreEvent::LikedSongsLoaded {
-                            tracks: liked,
-                            total,
-                        })
-                        .await;
-                }
-            }
-            let startup_recent = build_merged_recent_from_cache(c, None, 50);
-            if !startup_recent.is_empty() {
-                let _ = event_tx
-                    .send(CoreEvent::RecentTracksLoaded(startup_recent))
-                    .await;
-            }
-            // Push cached BPM profiles and resolved artist genre clusters to UI immediately
-            let rec_data = load_rec_data_from_cache(c);
-            let track_bpms: Vec<(String, u16)> = rec_data
-                .audio_profiles
+            _ if !virtual_mixes.is_empty() => Some((virtual_mixes, now_unix, Vec::new())),
+            _ => None,
+        };
+
+        let playlists_out = c.load_playlists().ok().filter(|p| !p.is_empty()).map(|playlists| {
+            let urls: Vec<String> = playlists
                 .iter()
-                .filter(|(_, p)| p.bpm >= 50.0)
-                .map(|(uri, p)| (uri.clone(), p.bpm.round() as u16))
+                .filter_map(|p| p.cover_url.clone())
                 .collect();
-            let artist_genres = rec_data.resolved_artist_clusters(unix_now());
-            if !track_bpms.is_empty() || !artist_genres.is_empty() {
-                let _ = event_tx
-                    .send(CoreEvent::TrackMetadataSynced {
-                        track_bpms,
-                        artist_genres,
-                    })
-                    .await;
+            (playlists, urls)
+        });
+
+        let liked_out = c.load_tracks("liked").ok().filter(|l| !l.is_empty());
+        let startup_recent = build_merged_recent_from_cache(c, None, 50);
+
+        let track_bpms: Vec<(String, u16)> = rec_data
+            .audio_profiles
+            .iter()
+            .filter(|(_, p)| p.bpm >= 50.0)
+            .map(|(uri, p)| (uri.clone(), p.bpm.round() as u16))
+            .collect();
+        let artist_genres = rec_data.resolved_artist_clusters(unix_now());
+
+        Some((
+            feedback_evt,
+            home_out,
+            playlists_out,
+            liked_out,
+            startup_recent,
+            track_bpms,
+            artist_genres,
+        ))
+    });
+
+    if let Some((
+        feedback_evt,
+        home_out,
+        playlists_out,
+        liked_out,
+        startup_recent,
+        track_bpms,
+        artist_genres,
+    )) = startup_payload
+    {
+        let _ = event_tx.send(feedback_evt).await;
+        if let Some((mixes, updated_at, urls)) = home_out {
+            if !urls.is_empty() {
+                spawn_cover_prefetch(
+                    urls,
+                    config.covers_cache_dir(),
+                    cover_http.clone(),
+                    cover_sem.clone(),
+                    in_flight_covers.clone(),
+                    event_tx.clone(),
+                );
             }
+            let _ = event_tx
+                .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
+                .await;
+        }
+        if let Some((playlists, urls)) = playlists_out {
+            spawn_cover_prefetch(
+                urls,
+                config.covers_cache_dir(),
+                cover_http.clone(),
+                cover_sem.clone(),
+                in_flight_covers.clone(),
+                event_tx.clone(),
+            );
+            let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
+        }
+        if let Some(liked) = liked_out {
+            let total = liked.len();
+            let _ = event_tx
+                .send(CoreEvent::LikedSongsLoaded {
+                    tracks: liked,
+                    total,
+                })
+                .await;
+        }
+        if !startup_recent.is_empty() {
+            let _ = event_tx
+                .send(CoreEvent::RecentTracksLoaded(startup_recent))
+                .await;
+        }
+        if !track_bpms.is_empty() || !artist_genres.is_empty() {
+            let _ = event_tx
+                .send(CoreEvent::TrackMetadataSynced {
+                    track_bpms,
+                    artist_genres,
+                })
+                .await;
         }
     }
 
@@ -261,6 +282,8 @@ async fn run_core_loop(
     let mut web_api: Option<SpotifyWebApi> = None;
     let mut resume = PlaybackResumeState::default();
     let mut conn_seq: u64 = 0;
+    let mut oauth_in_flight = false;
+    let (oauth_tx, mut oauth_rx) = mpsc::unbounded_channel::<anyhow::Result<(String, SpotifyWebApi)>>();
     let mut user_stopped = false;
     let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel::<PlayerInternalEvent>();
     let mut pending_reconnect_at: Option<tokio::time::Instant> = None;
@@ -269,11 +292,13 @@ async fn run_core_loop(
     // Recommendation & Autoplay runtime state
     let mut autoplay_enabled = true;
     let mut autoplay_in_flight = false;
+    let mut autoplay_gen: u64 = 0;
+    let mut autoplay_in_flight_gen: Option<u64> = None;
     let (autoplay_tx, mut autoplay_rx) = mpsc::unbounded_channel::<(String, Vec<Track>)>();
     let mut staged_autoplay: Vec<Track> = Vec::new();
     let mut user_queued: Vec<Track> = Vec::new();
     let mut queue_reordered: bool = false;
-    let mut active_track_started: Option<(Track, i64, std::time::Instant)> = None;
+    let mut active_track_started: Option<(Track, ActiveTrackTimer)> = None;
     let mut pending_user_skip = false;
     let mut last_completed_seeds: Vec<Track> = Vec::new();
     let mut vibe_tick = tokio::time::interval(Duration::from_secs(6));
@@ -339,7 +364,8 @@ async fn run_core_loop(
     if let Some(ref client_id) = config.client_id {
         match auth::get_or_refresh_token(client_id, &config.web_api_token_path()).await {
             Ok(Some(token)) => {
-                let api = SpotifyWebApi::new(token);
+                let api = SpotifyWebApi::new(token)
+                    .with_auth_refresh(client_id.clone(), config.web_api_token_path());
                 if let Ok(name) = api.current_user_name().await {
                     let _ = event_tx
                         .send(CoreEvent::WebApiConnected { display_name: name })
@@ -397,7 +423,7 @@ async fn run_core_loop(
     loop {
         let cmd = tokio::select! {
             _ = vibe_tick.tick() => {
-                if let Some((ref cur_track, _, _)) = active_track_started {
+                if let Some((ref cur_track, _)) = active_track_started {
                     if let Some(ref p) = player {
                         let snap = p.snapshot().await;
                         viz_tap.update_waveform_position(snap.position_ms, snap.duration_ms);
@@ -422,8 +448,8 @@ async fn run_core_loop(
                     if bpm > 0 {
                         // Persist passive PCM BPM mid-song once >= 10s have elapsed
                         // (upsert_audio_profile never overwrites an authoritative API BPM).
-                        if let Some((ref cur_track, _, started_inst)) = active_track_started {
-                            if bpm >= 50 && started_inst.elapsed() >= Duration::from_secs(10) {
+                        if let Some((ref cur_track, ref timer)) = active_track_started {
+                            if bpm >= 50 && timer.elapsed_ms() >= 10_000 {
                                 if let Some((pbpm, pe, pb, pm, pt, pcnt)) = viz_tap.peek_passive_profile() {
                                     if pbpm >= 50.0 {
                                         if let Ok(mut guard) = cache.lock() {
@@ -435,7 +461,7 @@ async fn run_core_loop(
                                                     bass: pb,
                                                     mid: pm,
                                                     treble: pt,
-                                                    sample_count: pcnt,
+                                                    sample_count: pcnt.min(MetadataCache::API_PROFILE_SAMPLE_COUNT - 1),
                                                     updated_at: unix_now(),
                                                 });
                                             }
@@ -469,18 +495,72 @@ async fn run_core_loop(
                 }
                 continue;
             }
+            maybe_oauth = oauth_rx.recv() => {
+                oauth_in_flight = false;
+                if let Some(res) = maybe_oauth {
+                    match res {
+                        Ok((name, api)) => {
+                            let _ = event_tx
+                                .send(CoreEvent::WebApiConnected {
+                                    display_name: name.clone(),
+                                })
+                                .await;
+                            let _ = event_tx
+                                .send(CoreEvent::StatusMessage(format!(
+                                    "Spotify OAuth connected ({name})"
+                                )))
+                                .await;
+                            spawn_playlists_refresh(
+                                api.clone(),
+                                cache.clone(),
+                                config.covers_cache_dir(),
+                                cover_http.clone(),
+                                cover_sem.clone(),
+                                in_flight_covers.clone(),
+                                event_tx.clone(),
+                            );
+                            spawn_liked_pagination(
+                                api.clone(),
+                                cache.clone(),
+                                event_tx.clone(),
+                                liked_gen.clone(),
+                            );
+                            spawn_home_mixes_refresh(
+                                api.clone(),
+                                player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
+                                cache.clone(),
+                                config.covers_cache_dir(),
+                                cover_http.clone(),
+                                cover_sem.clone(),
+                                in_flight_covers.clone(),
+                                event_tx.clone(),
+                                home_gen.clone(),
+                                false,
+                            );
+                            web_api = Some(api);
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    }
+                }
+                continue;
+            }
             maybe_auto = autoplay_rx.recv() => {
                 autoplay_in_flight = false;
-                if let Some((seed_name, tracks)) = maybe_auto {
-                    if !tracks.is_empty() && autoplay_enabled {
-                        staged_autoplay.extend(tracks.clone());
-                        if let Some(ref p) = player {
-                            let snap = p.append_to_queue_state(tracks.clone()).await;
-                            let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
+                let matches_gen = autoplay_in_flight_gen.take() == Some(autoplay_gen);
+                if matches_gen {
+                    if let Some((seed_name, tracks)) = maybe_auto {
+                        if !tracks.is_empty() && autoplay_enabled {
+                            staged_autoplay.extend(tracks.clone());
+                            if let Some(ref p) = player {
+                                let snap = p.append_to_queue_state(tracks.clone()).await;
+                                let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
+                            }
+                            let _ = event_tx
+                                .send(CoreEvent::AutoplayQueued { seed_name, tracks })
+                                .await;
                         }
-                        let _ = event_tx
-                            .send(CoreEvent::AutoplayQueued { seed_name, tracks })
-                            .await;
                     }
                 }
                 continue;
@@ -502,15 +582,25 @@ async fn run_core_loop(
                                 pending_reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                             }
                         }
-                        PlayerInternalEvent::TrackChanged(new_track) => {
+                        PlayerInternalEvent::PlaybackStateChanged(ev_conn_id, is_playing) => {
+                            if player.as_ref().map(|p| p.conn_id()) != Some(ev_conn_id) {
+                                continue;
+                            }
+                            if let Some((_, ref mut timer)) = active_track_started {
+                                timer.set_playing(is_playing);
+                            }
+                        }
+                        PlayerInternalEvent::TrackChanged(ev_conn_id, new_track) => {
+                            if player.as_ref().map(|p| p.conn_id()) != Some(ev_conn_id) {
+                                continue;
+                            }
                             let now_s = unix_now();
                             // 1. Finalize previous track history + passive audio profile + live Recent sync
-                            if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
+                            if let Some((prev_track, timer)) = active_track_started.take() {
                                 if prev_track.uri != new_track.uri {
                                     finalize_played_track(
                                         prev_track,
-                                        started_at,
-                                        started_inst,
+                                        timer,
                                         pending_user_skip,
                                         false,
                                         &resume.context_uri,
@@ -523,7 +613,7 @@ async fn run_core_loop(
                                     .await;
                                 } else {
                                     // Same track re-emitted (e.g. metadata refresh): keep original start timer
-                                    active_track_started = Some((prev_track, started_at, started_inst));
+                                    active_track_started = Some((prev_track, timer));
                                 }
                             } else {
                                 viz_tap.reset_passive_profile();
@@ -533,7 +623,7 @@ async fn run_core_loop(
                             user_queued.retain(|t| t.uri != new_track.uri);
                             staged_autoplay.retain(|t| t.uri != new_track.uri);
                             if active_track_started.is_none() {
-                                active_track_started = Some((new_track.clone(), now_s, std::time::Instant::now()));
+                                active_track_started = Some((new_track.clone(), ActiveTrackTimer::new(now_s)));
                             }
                             // Flush previous track's dirty waveform & load cached waveform for the new track
                             if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
@@ -574,6 +664,7 @@ async fn run_core_loop(
                                         .unwrap_or(0);
                                     if remaining <= 2 && staged_autoplay.len() < 4 {
                                         autoplay_in_flight = true;
+                                        autoplay_in_flight_gen = Some(autoplay_gen);
                                         let seed = last_completed_seeds
                                             .last()
                                             .cloned()
@@ -597,7 +688,10 @@ async fn run_core_loop(
                                 }
                             }
                         }
-                        PlayerInternalEvent::EndOfTrack => {
+                        PlayerInternalEvent::EndOfTrack(ev_conn_id) => {
+                            if player.as_ref().map(|p| p.conn_id()) != Some(ev_conn_id) {
+                                continue;
+                            }
                             viz_tap.finalize_waveform_tail();
                             if let Some((wf_uri, wf_dur, wf_bins)) = viz_tap.take_dirty_waveform() {
                                 if let Ok(mut guard) = cache.lock() {
@@ -613,11 +707,10 @@ async fn run_core_loop(
                                     .await;
                             }
                             // Record the completed track immediately into play_history & Recently Played
-                            if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
+                            if let Some((prev_track, timer)) = active_track_started.take() {
                                 finalize_played_track(
                                     prev_track,
-                                    started_at,
-                                    started_inst,
+                                    timer,
                                     false,
                                     true,
                                     &resume.context_uri,
@@ -720,6 +813,7 @@ async fn run_core_loop(
                     &mut resume,
                     conn_seq,
                     &disconnected_tx,
+                    true,
                 )
                 .await
                 {
@@ -773,6 +867,7 @@ async fn run_core_loop(
                     &mut resume,
                     conn_seq,
                     &disconnected_tx,
+                    true,
                 )
                 .await
                 {
@@ -786,8 +881,8 @@ async fn run_core_loop(
                                 )))
                                 .await;
                             let session_clone = p.session();
-                            if let Some(ref mut api) = web_api {
-                                ensure_fresh_token(&config, api, &event_tx).await;
+                        ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                        if let Some(ref api) = web_api {
                                 spawn_home_mixes_refresh(
                                     api.clone(),
                                     Some(session_clone),
@@ -841,6 +936,15 @@ async fn run_core_loop(
                         .await;
                     continue;
                 };
+                if oauth_in_flight {
+                    let _ = event_tx
+                        .send(CoreEvent::StatusMessage(
+                            "Spotify OAuth is already waiting in browser...".to_string(),
+                        ))
+                        .await;
+                    continue;
+                }
+                oauth_in_flight = true;
 
                 let _ = event_tx
                     .send(CoreEvent::StatusMessage(
@@ -848,65 +952,27 @@ async fn run_core_loop(
                     ))
                     .await;
 
-                match auth::authorize_pkce_interactive(
-                    client_id,
-                    &config.redirect_uri,
-                    &config.web_api_token_path(),
-                )
-                .await
-                {
-                    Ok(token) => {
-                        let api = SpotifyWebApi::new(token);
-                        match api.current_user_name().await {
-                            Ok(name) => {
-                                let _ = event_tx
-                                    .send(CoreEvent::WebApiConnected {
-                                        display_name: name.clone(),
-                                    })
-                                    .await;
-                                let _ = event_tx
-                                    .send(CoreEvent::StatusMessage(format!(
-                                        "Spotify OAuth connected ({name})"
-                                    )))
-                                    .await;
-                                spawn_playlists_refresh(
-                                    api.clone(),
-                                    cache.clone(),
-                                    config.covers_cache_dir(),
-                                    cover_http.clone(),
-                                    cover_sem.clone(),
-                                    in_flight_covers.clone(),
-                                    event_tx.clone(),
-                                );
-                                spawn_liked_pagination(
-                                    api.clone(),
-                                    cache.clone(),
-                                    event_tx.clone(),
-                                    liked_gen.clone(),
-                                );
-                                spawn_home_mixes_refresh(
-                                    api.clone(),
-                                    player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
-                                    cache.clone(),
-                                    config.covers_cache_dir(),
-                                    cover_http.clone(),
-                                    cover_sem.clone(),
-                                    in_flight_covers.clone(),
-                                    event_tx.clone(),
-                                    home_gen.clone(),
-                                    false,
-                                );
-                                web_api = Some(api);
-                            }
-                            Err(e) => {
-                                let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
-                            }
+                let client_id_owned = client_id.clone();
+                let redirect_uri = config.redirect_uri.clone();
+                let token_path = config.web_api_token_path();
+                let oauth_tx_c = oauth_tx.clone();
+                tokio::spawn(async move {
+                    let res = match auth::authorize_pkce_interactive(
+                        &client_id_owned,
+                        &redirect_uri,
+                        &token_path,
+                    )
+                    .await
+                    {
+                        Ok(token) => {
+                            let api = SpotifyWebApi::new(token)
+                                .with_auth_refresh(client_id_owned, token_path);
+                            api.current_user_name().await.map(|name| (name, api))
                         }
-                    }
-                    Err(e) => {
-                        let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
-                    }
-                }
+                        Err(e) => Err(e),
+                    };
+                    let _ = oauth_tx_c.send(res);
+                });
             }
 
             UiCommand::PlayTracks {
@@ -949,6 +1015,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                false,
                             )
                             .await
                             .is_ok()
@@ -1079,6 +1146,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                false,
                             )
                             .await
                             .is_ok()
@@ -1154,6 +1222,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                true,
                             )
                             .await
                             .is_ok()
@@ -1271,6 +1340,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                true,
                             )
                             .await
                             .is_ok()
@@ -1329,6 +1399,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                true,
                             )
                             .await
                             .is_ok()
@@ -1385,6 +1456,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                false,
                             )
                             .await
                             .is_ok()
@@ -1432,6 +1504,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                true,
                             )
                             .await
                             .is_ok()
@@ -1475,6 +1548,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                true,
                             )
                             .await
                             .is_ok()
@@ -1518,6 +1592,7 @@ async fn run_core_loop(
                                 &mut resume,
                                 conn_seq,
                                 &disconnected_tx,
+                                true,
                             )
                             .await
                             .is_ok()
@@ -1793,8 +1868,8 @@ async fn run_core_loop(
             }
 
             UiCommand::QueueSimilar { seed, count } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -1824,8 +1899,8 @@ async fn run_core_loop(
             }
 
             UiCommand::ToggleLikeTrack { uri, save } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -1856,8 +1931,8 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadLikedSongs => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     spawn_liked_pagination(
                         api.clone(),
                         cache.clone(),
@@ -1879,8 +1954,8 @@ async fn run_core_loop(
                         .send(CoreEvent::RecentTracksLoaded(local_recent))
                         .await;
                 }
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     let cache_c = cache.clone();
@@ -1909,8 +1984,8 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadTopTracks => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     let cache_c = cache.clone();
@@ -1933,8 +2008,8 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadPlaylists => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     spawn_playlists_refresh(
                         api.clone(),
                         cache.clone(),
@@ -1986,34 +2061,32 @@ async fn run_core_loop(
                 }
 
                 let cache_key = format!("playlist:{playlist_id}");
-                if let Ok(guard) = cache.lock() {
-                    if let Some(ref c) = *guard {
-                        if let Ok(cached_tracks) = c.load_tracks(&cache_key) {
-                            if !cached_tracks.is_empty() {
-                                spawn_bpm_enrichment(
-                                    cached_tracks.iter().take(40).cloned().collect(),
-                                    cache.clone(),
-                                    cover_http.clone(),
-                                    in_flight_bpm.clone(),
-                                    event_tx.clone(),
-                                    false,
-                                );
-                                let total = cached_tracks.len();
-                                let _ = event_tx
-                                    .send(CoreEvent::PlaylistTracksLoaded {
-                                        playlist_id: playlist_id.clone(),
-                                        tracks: cached_tracks,
-                                        total,
-                                    })
-                                    .await;
-                            }
-                        }
-                    }
+                let cached_tracks = cache.lock().ok().and_then(|guard| {
+                    let c = guard.as_ref()?;
+                    c.load_tracks(&cache_key).ok().filter(|t| !t.is_empty())
+                });
+                if let Some(cached_tracks) = cached_tracks {
+                    spawn_bpm_enrichment(
+                        cached_tracks.iter().take(40).cloned().collect(),
+                        cache.clone(),
+                        cover_http.clone(),
+                        in_flight_bpm.clone(),
+                        event_tx.clone(),
+                        false,
+                    );
+                    let total = cached_tracks.len();
+                    let _ = event_tx
+                        .send(CoreEvent::PlaylistTracksLoaded {
+                            playlist_id: playlist_id.clone(),
+                            tracks: cached_tracks,
+                            total,
+                        })
+                        .await;
                 }
 
                 let session_opt = player.as_ref().map(|p| p.session());
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     spawn_playlist_tracks_pagination(
                         playlist_id,
                         Some(api.clone()),
@@ -2042,25 +2115,32 @@ async fn run_core_loop(
                         }
                     }
                 } else {
-                    if let Ok(guard) = cache.lock() {
-                        if let Some(ref c) = *guard {
-                            if let Ok((cached_mixes, Some(updated_at))) = c.load_home_mixes() {
-                                if !cached_mixes.is_empty() {
-                                    let rec_data = load_rec_data_from_cache(c);
-                                    let mut mixes =
-                                        rec_data.build_virtual_mixes(unix_now(), None, viz_tap.current_passive_snapshot());
-                                    mixes.extend(cached_mixes);
-                                    let _ = event_tx
-                                        .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
-                                        .await;
-                                    continue;
-                                }
-                            }
+                    let cached_home = cache.lock().ok().and_then(|guard| {
+                        let c = guard.as_ref()?;
+                        let (cached_mixes, Some(updated_at)) = c.load_home_mixes().ok()? else {
+                            return None;
+                        };
+                        if cached_mixes.is_empty() {
+                            return None;
                         }
+                        let rec_data = load_rec_data_from_cache(c);
+                        let mut mixes = rec_data.build_virtual_mixes(
+                            unix_now(),
+                            None,
+                            viz_tap.current_passive_snapshot(),
+                        );
+                        mixes.extend(cached_mixes);
+                        Some((mixes, updated_at))
+                    });
+                    if let Some((mixes, updated_at)) = cached_home {
+                        let _ = event_tx
+                            .send(CoreEvent::HomeMixesLoaded { mixes, updated_at })
+                            .await;
+                        continue;
                     }
                 }
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     spawn_home_mixes_refresh(
                         api.clone(),
                         player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
@@ -2125,8 +2205,8 @@ async fn run_core_loop(
             }
 
             UiCommand::LoadDevices => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -2148,8 +2228,8 @@ async fn run_core_loop(
                 device_id,
                 device_name,
             } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -2224,8 +2304,8 @@ async fn run_core_loop(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     let covers_dir = config.covers_cache_dir();
@@ -2289,8 +2369,8 @@ async fn run_core_loop(
                         .await;
                     continue;
                 }
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     let covers_dir = config.covers_cache_dir();
@@ -2349,9 +2429,7 @@ async fn run_core_loop(
                     .as_ref()
                     .filter(|p| p.is_alive())
                     .map(|p| p.session());
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
-                }
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
                 let api_opt = web_api.clone();
                 let tx = event_tx.clone();
                 let covers_dir = config.covers_cache_dir();
@@ -2563,8 +2641,8 @@ async fn run_core_loop(
                 is_public,
                 initial_track,
             } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -2620,8 +2698,8 @@ async fn run_core_loop(
                 playlist_name,
                 track,
             } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -2656,8 +2734,8 @@ async fn run_core_loop(
                 track_uri,
                 track_name,
             } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -2691,8 +2769,8 @@ async fn run_core_loop(
                 playlist_id,
                 playlist_name,
             } => {
-                if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                if let Some(ref api) = web_api {
                     let api_clone = api.clone();
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
@@ -2743,12 +2821,8 @@ async fn run_core_loop(
                     .as_ref()
                     .filter(|p| p.is_alive())
                     .map(|p| p.session());
-                let api_opt = if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
-                    Some(api.clone())
-                } else {
-                    None
-                };
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                let api_opt = web_api.clone();
                 let tx = event_tx.clone();
                 let covers_dir = config.covers_cache_dir();
                 let http_c = cover_http.clone();
@@ -2809,12 +2883,8 @@ async fn run_core_loop(
                 if primary_name.is_empty() {
                     continue;
                 }
-                let api_opt = if let Some(ref mut api) = web_api {
-                    ensure_fresh_token(&config, api, &event_tx).await;
-                    Some(api.clone())
-                } else {
-                    None
-                };
+                ensure_fresh_token(&config, &mut web_api, &event_tx).await;
+                let api_opt = web_api.clone();
                 let sess_opt = player
                     .as_ref()
                     .filter(|p| p.is_alive())
@@ -2898,6 +2968,11 @@ async fn run_core_loop(
                 liked_gen.fetch_add(1, Ordering::Relaxed);
                 playlist_gen.fetch_add(1, Ordering::Relaxed);
                 home_gen.fetch_add(1, Ordering::Relaxed);
+                autoplay_gen = autoplay_gen.wrapping_add(1);
+                autoplay_in_flight = false;
+                autoplay_in_flight_gen = None;
+                viz_tap.reset_passive_profile();
+                viz_tap.reset();
                 queue_reordered = false;
                 active_track_started = None;
                 last_completed_seeds.clear();
@@ -3116,11 +3191,10 @@ async fn run_core_loop(
                         }
                     }
                 }
-                if let Some((prev_track, started_at, started_inst)) = active_track_started.take() {
+                if let Some((prev_track, timer)) = active_track_started.take() {
                     finalize_played_track(
                         prev_track,
-                        started_at,
-                        started_inst,
+                        timer,
                         false,
                         false,
                         &resume.context_uri,

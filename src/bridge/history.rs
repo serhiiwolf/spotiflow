@@ -54,11 +54,66 @@ pub(super) fn build_merged_recent_from_cache(
     merge_recent_tracks(&history, &fallback, limit)
 }
 
+/// Tracks actual playing duration of the active track, excluding time spent paused.
+pub(super) struct ActiveTrackTimer {
+    pub(super) started_at: i64,
+    accumulated: std::time::Duration,
+    playing_since: Option<std::time::Instant>,
+}
+
+impl ActiveTrackTimer {
+    pub(super) fn new(started_at: i64) -> Self {
+        Self {
+            started_at,
+            accumulated: std::time::Duration::ZERO,
+            playing_since: Some(std::time::Instant::now()),
+        }
+    }
+
+    pub(super) fn set_playing(&mut self, is_playing: bool) {
+        if is_playing {
+            if self.playing_since.is_none() {
+                self.playing_since = Some(std::time::Instant::now());
+            }
+        } else if let Some(since) = self.playing_since.take() {
+            self.accumulated = self.accumulated.saturating_add(since.elapsed());
+        }
+    }
+
+    pub(super) fn elapsed_ms(&self) -> u32 {
+        let extra = self
+            .playing_since
+            .map(|since| since.elapsed())
+            .unwrap_or(std::time::Duration::ZERO);
+        self.accumulated
+            .saturating_add(extra)
+            .as_millis()
+            .min(u32::MAX as u128) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_track_timer_excludes_paused_duration() {
+        let mut timer = ActiveTrackTimer::new(1_700_000_000);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        timer.set_playing(false);
+        let paused_at = timer.elapsed_ms();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(timer.elapsed_ms(), paused_at);
+        timer.set_playing(true);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(timer.elapsed_ms() > paused_at);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize_played_track(
     prev_track: Track,
-    started_at: i64,
-    started_inst: std::time::Instant,
+    timer: ActiveTrackTimer,
     pending_user_skip: bool,
     reached_end_of_track: bool,
     context_uri: &Option<String>,
@@ -68,10 +123,8 @@ pub(super) async fn finalize_played_track(
     event_tx: &EventSender<CoreEvent>,
     now_s: i64,
 ) {
-    let listened_ms = started_inst
-        .elapsed()
-        .as_millis()
-        .min(u32::MAX as u128) as u32;
+    let started_at = timer.started_at;
+    let listened_ms = timer.elapsed_ms();
     if listened_ms < 2_500 && !reached_end_of_track {
         viz_tap.reset_passive_profile();
         return;
