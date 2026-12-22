@@ -31,8 +31,8 @@ mod imp {
         DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW, LoadImageW,
         PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetMenuDefaultItem,
         ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
-        LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY,
+        LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
         WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
@@ -158,11 +158,11 @@ mod imp {
             // winres embeds the app icon with resource ID 1
             let icon = LoadImageW(
                 hinst,
-                1usize as *const u16,
+                std::ptr::without_provenance::<u16>(1),
                 IMAGE_ICON,
                 0,
                 0,
-                LR_DEFAULTSIZE,
+                LR_DEFAULTSIZE | LR_SHARED,
             ) as HICON;
             if !icon.is_null() {
                 icon
@@ -251,6 +251,10 @@ mod imp {
                         _ => {}
                     }
                 }
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
@@ -387,7 +391,7 @@ mod imp {
                     nid.hWnd = hwnd_raw as HWND;
                     nid.uID = TRAY_ICON_UID;
                     Shell_NotifyIconW(NIM_DELETE, &nid);
-                    PostMessageW(hwnd_raw as HWND, WM_DESTROY, 0, 0);
+                    PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
                 }
             }
         }

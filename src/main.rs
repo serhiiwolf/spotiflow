@@ -53,7 +53,7 @@ fn init_logging(log_path: &Path) {
     if let Some(panic_file) = log_file.clone() {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if let Ok(mut f) = panic_file.lock() {
+            if let Ok(mut f) = panic_file.try_lock() {
                 let _ = writeln!(f, "[PANIC] {info}");
                 let _ = f.flush();
             }
@@ -123,8 +123,16 @@ fn main() {
             .detach();
 
             let saved_prefs = crate::ui::theme::load_ui_prefs(&ui_prefs_path);
-            let win_w = saved_prefs.window_width.clamp(780.0, 3840.0);
-            let win_h = saved_prefs.window_height.clamp(500.0, 2160.0);
+            let win_w = if saved_prefs.window_width.is_finite() {
+                saved_prefs.window_width.clamp(780.0, 3840.0)
+            } else {
+                1280.0
+            };
+            let win_h = if saved_prefs.window_height.is_finite() {
+                saved_prefs.window_height.clamp(500.0, 2160.0)
+            } else {
+                800.0
+            };
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let window_bounds = if saved_prefs.window_maximized {
                 WindowBounds::Maximized(bounds)

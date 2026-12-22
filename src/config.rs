@@ -94,6 +94,33 @@ impl AppConfig {
     }
 }
 
+pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+        }
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("spotiflow")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to write temp file {}", tmp_path.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to rename {} to {}", tmp_path.display(), path.display()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +129,22 @@ mod tests {
     fn default_config_constants_match_env_example() {
         assert_eq!(DEFAULT_REDIRECT_URI, "http://127.0.0.1:8889/callback");
         assert_eq!(DEFAULT_DEVICE_NAME, "Spotiflow");
+    }
+
+    #[test]
+    fn atomic_write_creates_dirs_and_cleans_tmp() {
+        let base = std::env::temp_dir().join(format!(
+            "spotiflow_atomic_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let target = base.join("nested").join("file.json");
+        atomic_write(&target, b"{\"ok\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}");
+        assert!(!target.with_file_name("file.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
