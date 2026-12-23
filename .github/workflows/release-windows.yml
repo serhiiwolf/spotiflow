@@ -55,6 +55,8 @@ jobs:
           Copy-Item target/release/spotiflow.exe dist/pkg/spotiflow.exe
           Copy-Item .env.example dist/pkg/.env.example
           Copy-Item README.md dist/pkg/README.md
+          Copy-Item LICENSE dist/pkg/LICENSE
+          python scripts/gen_third_party_notices.py dist/pkg/THIRD_PARTY_NOTICES.txt
 
           $archive = "spotiflow-$($env:RELEASE_TAG)-windows-x86_64.zip"
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force

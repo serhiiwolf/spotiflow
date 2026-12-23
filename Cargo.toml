@@ -3,6 +3,7 @@ name = "spotiflow"
 version = "0.3.2"
 edition = "2021"
 description = "Lightweight native Spotify desktop client built with Rust and GPUI"
+license = "MIT"
 
 [dependencies]
 # Native GPU-accelerated UI (DirectX 11 + DirectWrite on Windows)

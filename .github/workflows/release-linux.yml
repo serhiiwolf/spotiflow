@@ -62,6 +62,8 @@ jobs:
           chmod +x dist/pkg/spotiflow
           cp .env.example dist/pkg/.env.example
           cp README.md dist/pkg/README.md
+          cp LICENSE dist/pkg/LICENSE
+          python3 scripts/gen_third_party_notices.py dist/pkg/THIRD_PARTY_NOTICES.txt
 
           ARCHIVE="spotiflow-${RELEASE_TAG}-linux-x86_64.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
