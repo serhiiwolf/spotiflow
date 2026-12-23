@@ -99,6 +99,7 @@ impl NativePlayer {
         connect_config.initial_volume = (clamped_vol * u16::MAX as f32).round() as u16;
 
         let cache_root = config.librespot_cache_dir();
+        let creds_path = crate::secrets::librespot_credentials_path(config);
         let audio_cache = cache_root.join("audio");
         let cache = Cache::new(
             Some(&cache_root),
@@ -108,7 +109,11 @@ impl NativePlayer {
         )
         .map_err(|e| anyhow!("Failed to initialize librespot cache: {e}"))?;
 
-        let credentials = match cache.credentials() {
+        let cached_credentials = crate::secrets::load_librespot_credentials(&creds_path)
+            .and_then(|json| serde_json::from_str::<Credentials>(&json).ok())
+            .or_else(|| cache.credentials());
+
+        let credentials = match cached_credentials {
             Some(cached) => cached,
             None => {
                 let _ = event_tx
@@ -173,6 +178,13 @@ impl NativePlayer {
         .map_err(|e| anyhow!("Failed to connect Spotify session: {e}"))?;
 
         let username = session.username();
+
+        // Move reusable credentials written by librespot into the OS keyring and remove the file.
+        if let Ok(creds_json) = std::fs::read_to_string(&creds_path) {
+            if let Err(e) = crate::secrets::save_librespot_credentials(&creds_json, &creds_path) {
+                tracing::warn!("Failed to persist librespot credentials in OS keyring: {e}");
+            }
+        }
 
         // Spawn Spotify Connect event loop and watch for unexpected termination (e.g. idle pause disconnect)
         let alive = Arc::new(AtomicBool::new(true));

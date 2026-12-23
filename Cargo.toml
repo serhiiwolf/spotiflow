@@ -37,6 +37,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 souvlaki = "0.8"
 raw-window-handle = "0.6"
 
+# OS keyring (Windows Credential Manager / Linux Secret Service / macOS Keychain)
+keyring = { version = "3.6", features = ["windows-native", "sync-secret-service", "crypto-rust", "apple-native"] }
+
 # Config, logging & error handling
 anyhow = "1"
 directories = "6"

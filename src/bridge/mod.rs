@@ -330,8 +330,7 @@ async fn run_core_loop(
     let home_gen = Arc::new(AtomicU64::new(0));
 
     // Auto-connect cached librespot credentials if already present
-    let creds_file = config.librespot_cache_dir().join("credentials.json");
-    if creds_file.exists() {
+    if crate::secrets::has_librespot_credentials(&config) {
         conn_seq += 1;
         match NativePlayer::connect(
             &config,
@@ -2983,8 +2982,7 @@ async fn run_core_loop(
                     p.shutdown();
                 }
                 web_api = None;
-                let _ = std::fs::remove_file(config.web_api_token_path());
-                let _ = std::fs::remove_file(config.librespot_cache_dir().join("credentials.json"));
+                crate::secrets::clear_all(&config);
                 let _ = event_tx
                     .send(CoreEvent::PlayerConnectionChanged(
                         ConnectionState::Disconnected,

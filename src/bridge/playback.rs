@@ -213,7 +213,7 @@ pub(super) async fn ensure_player_ready(
     }
     let needs_reconnect = match player.as_ref() {
         Some(p) => !p.is_alive(),
-        None => config.librespot_cache_dir().join("credentials.json").exists(),
+        None => crate::secrets::has_librespot_credentials(config),
     };
     if !needs_reconnect {
         return;

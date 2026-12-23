@@ -9,6 +9,7 @@ mod lyrics;
 mod media_controls;
 mod models;
 mod recommendations;
+mod secrets;
 mod spotify;
 mod tray;
 mod ui;

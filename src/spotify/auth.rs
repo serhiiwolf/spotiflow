@@ -30,14 +30,14 @@ impl SavedWebToken {
     }
 
     pub fn load(path: &Path) -> Option<Self> {
-        let data = std::fs::read_to_string(path).ok()?;
+        let data = crate::secrets::load_web_token(path)?;
         serde_json::from_str(&data).ok()
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        crate::config::atomic_write(path, json.as_bytes())
-            .with_context(|| format!("Failed to write Web API token to {}", path.display()))
+        crate::secrets::save_web_token(&json, path)
+            .with_context(|| format!("Failed to save Web API token (fallback: {})", path.display()))
     }
 }
 
