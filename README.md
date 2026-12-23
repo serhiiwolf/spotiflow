@@ -16,6 +16,27 @@ A lightweight, keyboard-first native Spotify desktop client (Windows & Linux) bu
 | :---: | :---: |
 | ![Visualizer Black Hole](assets/screenshots/visualizer-black-hole.png) | ![Visualizer Plasma](assets/screenshots/visualizer-plasma.png) |
 
+<details>
+<summary>More visualizer modes (1, 2, 3, 4, 7, 8, 9)</summary>
+
+| Spectrum (`1`) | Waveform (`2`) |
+| :---: | :---: |
+| ![Visualizer Spectrum](assets/screenshots/visualizer-spectrum.png) | ![Visualizer Waveform](assets/screenshots/visualizer-waveform.png) |
+
+| Radial (`3`) | Flow (`4`) |
+| :---: | :---: |
+| ![Visualizer Radial](assets/screenshots/visualizer-radial.png) | ![Visualizer Flow](assets/screenshots/visualizer-flow.png) |
+
+| Fractal (`7`) | Fluid (`8`) |
+| :---: | :---: |
+| ![Visualizer Fractal](assets/screenshots/visualizer-fractal.png) | ![Visualizer Fluid](assets/screenshots/visualizer-fluid.png) |
+
+| Reaction (`9`) | |
+| :---: | :---: |
+| ![Visualizer Reaction](assets/screenshots/visualizer-reaction.png) | |
+
+</details>
+
 ---
 
 ## Features
