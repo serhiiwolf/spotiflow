@@ -2,6 +2,20 @@
 
 A lightweight, keyboard-first native Spotify desktop client (Windows & Linux) built with **Rust + GPUI (`0.2.2`)** (DirectX 11 + DirectWrite on Windows) and **`librespot` (`0.8.0`)**. Designed as a fast TUI-hybrid GUI with a ~85–115 MB RAM footprint, Vim navigation, a Command Palette (`:`), a local recommendation engine, synced lyrics, waveform view, and a real-time fullscreen PCM/FFT audio visualizer.
 
+## Screenshots
+
+| Home | Synced Lyrics (`L`) |
+| :---: | :---: |
+| ![Home](assets/screenshots/home.png) | ![Synced Lyrics](assets/screenshots/lyrics.png) |
+
+| Waveform View (`W`) | Command Palette (`:`) |
+| :---: | :---: |
+| ![Waveform View](assets/screenshots/waveform.png) | ![Command Palette](assets/screenshots/command-palette.png) |
+
+| Visualizer — Black Hole (`6`) | Visualizer — Plasma (`5`) |
+| :---: | :---: |
+| ![Visualizer Black Hole](assets/screenshots/visualizer-black-hole.png) | ![Visualizer Plasma](assets/screenshots/visualizer-plasma.png) |
+
 ---
 
 ## Features
