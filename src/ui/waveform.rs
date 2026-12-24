@@ -466,11 +466,17 @@ impl SpotiflowApp {
                             }))
                             .on_scroll_wheel(cx.listener(
                                 |this, ev: &ScrollWheelEvent, _window, cx| {
+                                    if this.playback.duration_ms == 0 {
+                                        return;
+                                    }
                                     let delta_y: f32 =
                                         ev.delta.pixel_delta(px(20.0)).y.into();
-                                    let step: i32 = if delta_y > 0.0 { 5_000 } else { -5_000 };
-                                    let next = (this.playback.position_ms as i32 + step)
-                                        .clamp(0, this.playback.duration_ms as i32)
+                                    if delta_y.abs() < 0.01 {
+                                        return;
+                                    }
+                                    let step: i64 = if delta_y > 0.0 { 5_000 } else { -5_000 };
+                                    let next = (this.playback.position_ms as i64 + step)
+                                        .clamp(0, this.playback.duration_ms as i64)
                                         as u32;
                                     this.playback.position_ms = next;
                                     this.bridge.send(UiCommand::SeekMs(next));

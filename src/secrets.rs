@@ -135,7 +135,11 @@ fn save_with_fallback(
         }
         Err(reason) => {
             warn!("OS keyring save failed for '{key}', falling back to disk: {reason}");
-            atomic_write(legacy_path, secret.as_bytes())
+            let res = atomic_write(legacy_path, secret.as_bytes());
+            if res.is_ok() {
+                backend.delete(key);
+            }
+            res
         }
     }
 }
@@ -245,6 +249,27 @@ mod tests {
 
         save_with_fallback(&backend, KEY_WEB_API_TOKEN, "{\"ok\":true}", &path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn save_fallback_deletes_stale_keyring_entry() {
+        let path = temp_path("web_api_token.json");
+        let mut backend = MockKeyring::new();
+        backend
+            .data
+            .borrow_mut()
+            .insert(KEY_WEB_API_TOKEN.to_string(), "stale".to_string());
+        backend.fail_set = Some("too large".to_string());
+
+        save_with_fallback(&backend, KEY_WEB_API_TOKEN, "newer", &path).unwrap();
+        assert!(!backend.data.borrow().contains_key(KEY_WEB_API_TOKEN));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer");
+        assert_eq!(
+            load_with_migration(&backend, KEY_WEB_API_TOKEN, &path).as_deref(),
+            Some("newer")
+        );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

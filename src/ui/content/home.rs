@@ -926,65 +926,49 @@ impl SpotiflowApp {
                                 grade.a = 0.14;
                                 window.paint_quad(fill(bounds, grade));
 
-                                // Fine horizontal CRT scanlines (1px every 3px) to mask upscaling blur
-                                let scan_color = Rgba {
-                                    r: 0.04,
-                                    g: 0.04,
-                                    b: 0.05,
-                                    a: 0.22,
-                                };
-                                let mut y = 0.0f32;
-                                while y < h {
-                                    window.paint_quad(fill(
-                                        Bounds {
-                                            origin: point(px(x0), px(y0 + y)),
-                                            size: size(px(w), px(1.0)),
-                                        },
-                                        scan_color,
-                                    ));
-                                    y += 3.0;
-                                }
-
-                                // Smooth top vignette (under tag pill)
-                                let top_steps = 6usize;
+                                // Compact top vignette (under tag pill)
                                 let top_h = (h * 0.28).min(36.0);
-                                let top_step_h = top_h / top_steps as f32;
-                                for i in 0..top_steps {
-                                    let t = 1.0 - (i as f32 / top_steps as f32);
-                                    window.paint_quad(fill(
-                                        Bounds {
-                                            origin: point(px(x0), px(y0 + i as f32 * top_step_h)),
-                                            size: size(px(w), px(top_step_h + 0.5)),
-                                        },
-                                        Rgba {
-                                            r: 0.05,
-                                            g: 0.05,
-                                            b: 0.06,
-                                            a: 0.34 * t * t,
-                                        },
-                                    ));
-                                }
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: point(px(x0), px(y0)),
+                                        size: size(px(w), px(top_h)),
+                                    },
+                                    Rgba {
+                                        r: 0.05,
+                                        g: 0.05,
+                                        b: 0.06,
+                                        a: 0.24,
+                                    },
+                                ));
 
-                                // Smooth bottom vignette (melts cover into dark card body)
-                                let bot_steps = 10usize;
+                                // Two-band bottom vignette (melts cover into dark card body)
                                 let bot_h = (h * 0.48).min(60.0);
-                                let bot_step_h = bot_h / bot_steps as f32;
+                                let bot_mid = bot_h * 0.5;
                                 let bot_start = y0 + h - bot_h;
-                                for i in 0..bot_steps {
-                                    let t = (i as f32 + 1.0) / bot_steps as f32;
-                                    window.paint_quad(fill(
-                                        Bounds {
-                                            origin: point(px(x0), px(bot_start + i as f32 * bot_step_h)),
-                                            size: size(px(w), px(bot_step_h + 0.5)),
-                                        },
-                                        Rgba {
-                                            r: 0.07,
-                                            g: 0.07,
-                                            b: 0.08,
-                                            a: 0.62 * t * t,
-                                        },
-                                    ));
-                                }
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: point(px(x0), px(bot_start)),
+                                        size: size(px(w), px(bot_mid + 0.5)),
+                                    },
+                                    Rgba {
+                                        r: 0.07,
+                                        g: 0.07,
+                                        b: 0.08,
+                                        a: 0.22,
+                                    },
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: point(px(x0), px(bot_start + bot_mid)),
+                                        size: size(px(w), px(bot_mid)),
+                                    },
+                                    Rgba {
+                                        r: 0.07,
+                                        g: 0.07,
+                                        b: 0.08,
+                                        a: 0.56,
+                                    },
+                                ));
                             },
                         )
                         .absolute()

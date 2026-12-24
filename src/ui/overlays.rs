@@ -2,7 +2,9 @@ use crate::models::{ConnectionState, NavSection, UiCommand};
 use crate::ui::app::{format_with_cursor, OverlayKind, SpotiflowApp};
 use crate::ui::components::{kbd_badge, MONO_FONT};
 use crate::ui::theme::ThemeKind;
-use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, SharedString};
+use gpui::{
+    div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, Pixels, SharedString, Size,
+};
 
 pub const COMMAND_HINTS: [(&str, &str, &str); 29] = [
     (":pl new <name>", "Create a new private Spotify playlist", "pl new "),
@@ -54,6 +56,7 @@ impl SpotiflowApp {
     pub fn render_overlay(
         &self,
         is_fullscreen: bool,
+        window_size: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         match self.overlay {
@@ -71,9 +74,10 @@ impl SpotiflowApp {
             OverlayKind::CreatePlaylist => {
                 Some(self.render_create_playlist_overlay(cx).into_any_element())
             }
-            OverlayKind::TrackContextMenu => {
-                Some(self.render_track_context_menu_overlay(cx).into_any_element())
-            }
+            OverlayKind::TrackContextMenu => Some(
+                self.render_track_context_menu_overlay(window_size, cx)
+                    .into_any_element(),
+            ),
             OverlayKind::Visualizer => Some(
                 self.render_visualizer_overlay(is_fullscreen, cx)
                     .into_any_element(),
@@ -84,8 +88,8 @@ impl SpotiflowApp {
     /// Figma `Overlay — Spotiflow Title Menu` (`43:1147`, 256px width anchored top-left under `♬ spotiflow ▾`)
     fn render_brand_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let recent_active = self.active_section == NavSection::Recent || self.overlay_cursor == 0;
-        let top_active = self.active_section == NavSection::TopTracks || self.overlay_cursor == 1;
+        let recent_active = self.overlay_cursor == 0;
+        let top_active = self.overlay_cursor == 1;
 
         let menu_row = |id: &'static str,
                         icon_path: &'static str,
@@ -1688,7 +1692,11 @@ impl SpotiflowApp {
             )
     }
 
-    fn render_track_context_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_track_context_menu_overlay(
+        &self,
+        window_size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme();
         let Some(track) = self.target_track_for_menu.clone() else {
             return div().into_any_element();
@@ -1941,8 +1949,10 @@ impl SpotiflowApp {
             }));
 
         if let Some((mx, my)) = self.context_menu_pos {
-            let left_px = (mx - 240.0).max(16.0);
-            let top_px = (my - 20.0).clamp(56.0, 440.0);
+            let max_left = (f32::from(window_size.width) - 288.0).max(16.0);
+            let max_top = (f32::from(window_size.height) - 340.0).max(56.0);
+            let left_px = (mx - 240.0).clamp(16.0, max_left);
+            let top_px = (my - 20.0).clamp(56.0, max_top);
             backdrop
                 .child(div().absolute().left(px(left_px)).top(px(top_px)).child(card))
                 .into_any_element()

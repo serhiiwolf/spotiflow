@@ -306,6 +306,22 @@ impl SpotiflowApp {
                 self.playlists.clear();
                 self.active_playlist_tracks.clear();
                 self.active_playlist_total = 0;
+                self.active_artist_profile = None;
+                self.active_album_tracks.clear();
+                self.active_radio_uri = None;
+                self.autoplay_uris.clear();
+                self.disliked_uris.clear();
+                self.muted_artists.clear();
+                self.feedback_entries.clear();
+                self.can_undo_feedback = false;
+                self.taste_summary = None;
+                self.target_track_for_menu = None;
+                self.target_track_row_index = None;
+                self.confirm_delete_playlist_id = None;
+                self.nav_history.clear();
+                self.selected_row = None;
+                self.selected_mix_index = 0;
+                self.active_section = NavSection::Home;
                 self.search_results.clear();
                 self.search_artists.clear();
                 self.devices.clear();
@@ -327,6 +343,7 @@ impl SpotiflowApp {
             CoreEvent::ClientIdSaved => {
                 self.has_client_id = true;
                 self.client_id_input.clear();
+                self.client_id_cursor = 0;
                 self.input_mode = InputMode::Normal;
             }
             CoreEvent::SimilarTracksReady { seed_name, tracks } => {
@@ -453,10 +470,10 @@ impl SpotiflowApp {
                             self.active_playlist_tracks.remove(pos);
                             self.active_playlist_total =
                                 self.active_playlist_total.saturating_sub(1);
-                            if let Some(sel) = self.selected_row {
-                                if sel >= self.active_playlist_tracks.len()
-                                    && !self.active_playlist_tracks.is_empty()
-                                {
+                            if self.active_playlist_tracks.is_empty() {
+                                self.selected_row = None;
+                            } else if let Some(sel) = self.selected_row {
+                                if sel >= self.active_playlist_tracks.len() {
                                     self.selected_row = Some(self.active_playlist_tracks.len() - 1);
                                 }
                             }
@@ -537,7 +554,7 @@ impl SpotiflowApp {
                             });
                         if let Some(track) = found {
                             self.liked_songs.insert(0, track);
-                            self.liked_total = self.liked_total.max(self.liked_songs.len());
+                            self.liked_total = (self.liked_total + 1).max(self.liked_songs.len());
                         }
                     }
                 } else {
@@ -571,15 +588,26 @@ impl SpotiflowApp {
             CoreEvent::SeedRadioReady(mix) => {
                 let uri = mix.playlist_uri.clone();
                 let title = mix.title.clone();
+                let mix_id = mix.playlist_id.clone();
                 let removed_idx = self
-                    .home_mixes
+                    .filtered_home_mixes()
                     .iter()
-                    .position(|m| m.playlist_id == mix.playlist_id);
-                self.home_mixes.retain(|m| m.playlist_id != mix.playlist_id);
+                    .position(|m| m.playlist_id == mix_id);
+                self.home_mixes.retain(|m| m.playlist_id != mix_id);
                 self.home_mixes.insert(0, mix);
-                if removed_idx.map(|i| i > self.selected_mix_index).unwrap_or(true) {
+                let filtered = self.filtered_home_mixes();
+                let filtered_len = filtered.len();
+                let inserted_at_top = filtered
+                    .first()
+                    .map(|m| m.playlist_id == mix_id)
+                    .unwrap_or(false);
+                if inserted_at_top
+                    && removed_idx
+                        .map(|i| i > self.selected_mix_index)
+                        .unwrap_or(true)
+                {
                     self.selected_mix_index =
-                        (self.selected_mix_index + 1).min(self.home_mixes.len().saturating_sub(1));
+                        (self.selected_mix_index + 1).min(filtered_len.saturating_sub(1));
                 }
                 self.active_radio_uri = Some(uri.clone());
                 self.status_banner = Some((format!("Started Radio: '{title}'"), false));

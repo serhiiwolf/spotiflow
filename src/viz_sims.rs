@@ -113,6 +113,27 @@ pub struct FluidSnapshot {
     pub tracers: [FluidTracer; NUM_FLUID_TRACERS],
 }
 
+impl FluidSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            vis_w: 0,
+            vis_h: 0,
+            dye_r: Vec::new(),
+            dye_g: Vec::new(),
+            dye_b: Vec::new(),
+            tracers: [FluidTracer {
+                x: 0.5,
+                y: 0.5,
+                px: 0.5,
+                py: 0.5,
+                speed: 0.0,
+                life: 0.5,
+                tint: 0,
+            }; NUM_FLUID_TRACERS],
+        }
+    }
+}
+
 /// Stam Stable Fluids (2D incompressible Navier-Stokes + dye advection + vorticity confinement)
 /// in pure Rust. Uses an off-screen overscan sponge margin so jets flow smoothly past viewport
 /// edges without slamming into hard walls. Runs only when `VizMode::Fluid` is active.
@@ -208,27 +229,34 @@ impl FluidSim {
         sim
     }
 
-    /// Extracts only the visible `vis_w × vis_h` dye channels and tracer particles for rendering.
-    pub fn snapshot(&self) -> FluidSnapshot {
+    /// Extracts only the visible `vis_w × vis_h` dye channels and tracer particles into `dst`,
+    /// reusing existing `Vec` capacity across frames.
+    pub fn snapshot_into(&self, dst: &mut FluidSnapshot) {
         let vis_len = self.vis_w * self.vis_h;
-        let mut dye_r = Vec::with_capacity(vis_len);
-        let mut dye_g = Vec::with_capacity(vis_len);
-        let mut dye_b = Vec::with_capacity(vis_len);
+        dst.vis_w = self.vis_w;
+        dst.vis_h = self.vis_h;
+        dst.dye_r.clear();
+        dst.dye_g.clear();
+        dst.dye_b.clear();
+        dst.dye_r.reserve(vis_len.saturating_sub(dst.dye_r.capacity()));
+        dst.dye_g.reserve(vis_len.saturating_sub(dst.dye_g.capacity()));
+        dst.dye_b.reserve(vis_len.saturating_sub(dst.dye_b.capacity()));
         for y in 0..self.vis_h {
             let row_start = (y + self.pad_y) * self.w + self.pad_x;
             let row_end = row_start + self.vis_w;
-            dye_r.extend_from_slice(&self.dye_r[row_start..row_end]);
-            dye_g.extend_from_slice(&self.dye_g[row_start..row_end]);
-            dye_b.extend_from_slice(&self.dye_b[row_start..row_end]);
+            dst.dye_r.extend_from_slice(&self.dye_r[row_start..row_end]);
+            dst.dye_g.extend_from_slice(&self.dye_g[row_start..row_end]);
+            dst.dye_b.extend_from_slice(&self.dye_b[row_start..row_end]);
         }
-        FluidSnapshot {
-            vis_w: self.vis_w,
-            vis_h: self.vis_h,
-            dye_r,
-            dye_g,
-            dye_b,
-            tracers: self.tracers,
-        }
+        dst.tracers = self.tracers;
+    }
+
+    /// Extracts only the visible `vis_w × vis_h` dye channels and tracer particles for rendering.
+    #[cfg(test)]
+    pub fn snapshot(&self) -> FluidSnapshot {
+        let mut out = FluidSnapshot::empty();
+        self.snapshot_into(&mut out);
+        out
     }
 
     /// Seamlessly switches between `Normal` (96×54 visible, 120×70 sim) and `Extra` (128×72 visible, 160×92 sim)
@@ -729,8 +757,10 @@ impl FluidSim {
             let row = y * w;
             for x in 1..(w - 1) {
                 let i = row + x;
-                self.vx[i] = (self.vx[i] - 0.5 * (self.p[i + 1] - self.p[i - 1])).clamp(-30.0, 30.0);
-                self.vy[i] = (self.vy[i] - 0.5 * (self.p[i + w] - self.p[i - w])).clamp(-30.0, 30.0);
+                self.vx[i] =
+                    (self.vx[i] - 0.5 * (self.p[i + 1] - self.p[i - 1])).clamp(-max_v, max_v);
+                self.vy[i] =
+                    (self.vy[i] - 0.5 * (self.p[i + w] - self.p[i - w])).clamp(-max_v, max_v);
             }
         }
 
@@ -849,6 +879,20 @@ pub struct ReactionSnapshot {
     pub wave_strength: f32,
 }
 
+impl ReactionSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            quality: VizQuality::Normal,
+            u: Vec::new(),
+            v: Vec::new(),
+            wave_r: 1.5,
+            wave_strength: 0.0,
+        }
+    }
+}
+
 /// Gray-Scott Reaction-Diffusion chemical simulation (`U`, `V` fields) in pure Rust.
 /// Combines Turing-ridge `(feed, kill)` chemistry, coverage regulation, divergence-free
 /// curl drift (so edges never freeze statically), and full-screen traveling beat waves.
@@ -862,6 +906,12 @@ pub struct ReactionSim {
     pub v: Vec<f32>,
     u_next: Vec<f32>,
     v_next: Vec<f32>,
+    sin_x2_tbl: Vec<f32>,
+    cos_x2_tbl: Vec<f32>,
+    drift_y_tbl: Vec<f32>,
+    sin_x5_tbl: Vec<f32>,
+    cos_x5_tbl: Vec<f32>,
+    nx2_tbl: Vec<f32>,
     formula: usize,
     beat_cooldown: u8,
     beat_counter: u32,
@@ -884,6 +934,12 @@ impl ReactionSim {
             v: vec![0.0; len],
             u_next: vec![1.0; len],
             v_next: vec![0.0; len],
+            sin_x2_tbl: vec![0.0; w],
+            cos_x2_tbl: vec![0.0; w],
+            drift_y_tbl: vec![0.0; w],
+            sin_x5_tbl: vec![0.0; w],
+            cos_x5_tbl: vec![0.0; w],
+            nx2_tbl: vec![0.0; w],
             formula: 1, // Coral Labyrinth default
             beat_cooldown: 0,
             beat_counter: 0,
@@ -896,16 +952,16 @@ impl ReactionSim {
         sim
     }
 
-    pub fn snapshot(&self) -> ReactionSnapshot {
-        ReactionSnapshot {
-            w: self.w,
-            h: self.h,
-            quality: self.quality,
-            u: self.u.clone(),
-            v: self.v.clone(),
-            wave_r: self.wave_r,
-            wave_strength: self.wave_strength,
-        }
+    pub fn snapshot_into(&self, dst: &mut ReactionSnapshot) {
+        dst.w = self.w;
+        dst.h = self.h;
+        dst.quality = self.quality;
+        dst.u.clear();
+        dst.u.extend_from_slice(&self.u);
+        dst.v.clear();
+        dst.v.extend_from_slice(&self.v);
+        dst.wave_r = self.wave_r;
+        dst.wave_strength = self.wave_strength;
     }
 
     /// Switches Reaction simulation resolution (`Normal` 160×90 ↔ `Extra` 240×135)
@@ -960,6 +1016,12 @@ impl ReactionSim {
         self.v = new_v;
         self.u_next = vec![1.0; new_len];
         self.v_next = vec![0.0; new_len];
+        self.sin_x2_tbl.resize(new_w, 0.0);
+        self.cos_x2_tbl.resize(new_w, 0.0);
+        self.drift_y_tbl.resize(new_w, 0.0);
+        self.sin_x5_tbl.resize(new_w, 0.0);
+        self.cos_x5_tbl.resize(new_w, 0.0);
+        self.nx2_tbl.resize(new_w, 0.0);
     }
 
     pub fn apply_track_seed(&mut self, seed: u64) {
@@ -1102,11 +1164,18 @@ impl ReactionSim {
         let p2 = -self.flow_phase * 0.73;
 
         let is_extra = self.quality == VizQuality::Extra;
-        let mut sin_x2_tbl = [0.0_f32; REACT_EXTRA_W];
-        let mut cos_x2_tbl = [0.0_f32; REACT_EXTRA_W];
-        let mut drift_y_tbl = [0.0_f32; REACT_EXTRA_W];
-        let mut sin_x5_tbl = [0.0_f32; REACT_EXTRA_W];
-        let mut cos_x5_tbl = [0.0_f32; REACT_EXTRA_W];
+        let sin_x2_tbl = &mut self.sin_x2_tbl;
+        let cos_x2_tbl = &mut self.cos_x2_tbl;
+        let drift_y_tbl = &mut self.drift_y_tbl;
+        let sin_x5_tbl = &mut self.sin_x5_tbl;
+        let cos_x5_tbl = &mut self.cos_x5_tbl;
+        if sin_x2_tbl.len() < w {
+            sin_x2_tbl.resize(w, 0.0);
+            cos_x2_tbl.resize(w, 0.0);
+            drift_y_tbl.resize(w, 0.0);
+            sin_x5_tbl.resize(w, 0.0);
+            cos_x5_tbl.resize(w, 0.0);
+        }
         for x in 0..w {
             let fx = x as f32 * tau_x;
             let (s, c) = (fx * 2.0 + p1).sin_cos();
@@ -1335,7 +1404,10 @@ impl ReactionSim {
         let inv_hw = 2.0 / w as f32;
         let inv_hh = 2.0 / h as f32;
 
-        let mut nx2_tbl = [0.0_f32; REACT_EXTRA_W];
+        if self.nx2_tbl.len() < w {
+            self.nx2_tbl.resize(w, 0.0);
+        }
+        let nx2_tbl = &mut self.nx2_tbl;
         if wave_active {
             for x in 0..w {
                 let nx = (x as f32 + 0.5) * inv_hw - 1.0;

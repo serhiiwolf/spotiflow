@@ -208,7 +208,8 @@ impl SpotiflowApp {
             }
             "settings" | "config" => self.select_section(NavSection::Settings, cx),
             "audio" | "output" | "out" => {
-                let arg = normalize_uk_command(&rest.to_lowercase());
+                let raw_q = rest.to_lowercase();
+                let arg = normalize_uk_command(&raw_q);
                 if arg.is_empty() {
                     self.select_section(NavSection::Settings, cx);
                 } else if arg == "default" || arg == "auto" || arg == "system" {
@@ -220,10 +221,7 @@ impl SpotiflowApp {
                 } else if let Some(dev) = self
                     .audio_outputs
                     .iter()
-                    .find(|d| {
-                        let q = normalize_uk_command(&rest.to_lowercase());
-                        d.name.to_lowercase().contains(&q)
-                    })
+                    .find(|d| d.name.to_lowercase().contains(&raw_q))
                     .cloned()
                 {
                     self.set_audio_output(Some(dev.name), cx);
@@ -244,7 +242,8 @@ impl SpotiflowApp {
                 return;
             }
             "devices" | "device" | "dev" | "connect" => {
-                let arg = normalize_uk_command(&rest.to_lowercase());
+                let raw_q = rest.to_lowercase();
+                let arg = normalize_uk_command(&raw_q);
                 if arg.is_empty() {
                     self.toggle_devices_menu(cx);
                     return;
@@ -252,16 +251,13 @@ impl SpotiflowApp {
                     self.is_loading_devices = true;
                     self.bridge.send(UiCommand::LoadDevices);
                     self.status_banner = Some(("Scanning Spotify Connect devices...".to_string(), false));
-                } else if self.device_name.to_lowercase().contains(&arg) || arg == "local" || arg == "spotiflow" {
+                } else if self.device_name.to_lowercase().contains(&raw_q) || arg == "local" || arg == "spotiflow" {
                     self.bridge.send(UiCommand::ConnectPlayer);
                     self.status_banner = Some((format!("Connecting local player '{}'...", self.device_name), false));
                 } else if let Some(dev) = self
                     .devices
                     .iter()
-                    .find(|d| {
-                        let q = normalize_uk_command(&rest.to_lowercase());
-                        d.name.to_lowercase().contains(&q)
-                    })
+                    .find(|d| d.name.to_lowercase().contains(&raw_q))
                     .cloned()
                 {
                     self.status_banner = Some((format!("Transferring playback to '{}'...", dev.name), false));

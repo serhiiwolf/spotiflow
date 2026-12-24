@@ -344,9 +344,16 @@ pub(super) fn spawn_home_mixes_refresh(
             let radio_seeds: Vec<Track> = top_candidates.iter().take(3).cloned().collect();
             let sess_clone = sess.clone();
             let cache_clone = cache.clone();
+            let home_gen_c = home_gen.clone();
             tokio::spawn(async move {
                 for seed in radio_seeds {
+                    if home_gen_c.load(Ordering::Relaxed) != my_gen {
+                        break;
+                    }
                     let tracks = fetch_radio_tracks_via_librespot(&sess_clone, &seed, 18).await;
+                    if home_gen_c.load(Ordering::Relaxed) != my_gen {
+                        break;
+                    }
                     if !tracks.is_empty() {
                         if let Ok(mut guard) = cache_clone.lock() {
                             if let Some(ref mut c) = *guard {

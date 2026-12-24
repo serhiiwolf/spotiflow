@@ -133,7 +133,15 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
     loop {
         let (mut socket, _) = listener.accept().await?;
         let mut buf = [0u8; 4096];
-        let n = socket.read(&mut buf).await?;
+        let n = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            socket.read(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => continue,
+        };
         if n == 0 {
             continue;
         }
@@ -175,6 +183,13 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             continue;
         }
 
+        if state.as_deref() != Some(expected_state) {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\nInvalid state")
+                .await;
+            continue;
+        }
+
         if let Some(err) = error {
             let escaped = escape_html(&err);
             let body = format!(
@@ -189,13 +204,6 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             return Err(anyhow!("Spotify returned OAuth error: {err}"));
         }
 
-        if state.as_deref() != Some(expected_state) {
-            let _ = socket
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\nConnection: close\r\n\r\nInvalid state")
-                .await;
-            return Err(anyhow!("OAuth state mismatch"));
-        }
-
         if let Some(auth_code) = code {
             let body = "<html><body style='background:#0f0f12;color:#e4e4e7;font-family:sans-serif;padding:48px;text-align:center'><h2 style='color:#1db954'>Spotiflow authorized!</h2><p>You can close this browser tab and return to Spotiflow.</p></body></html>";
             let resp = format!(
@@ -206,6 +214,10 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             let _ = socket.write_all(resp.as_bytes()).await;
             return Ok(auth_code);
         }
+
+        let _ = socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 26\r\nConnection: close\r\n\r\nMissing authorization code")
+            .await;
     }
 }
 

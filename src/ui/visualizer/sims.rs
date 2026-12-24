@@ -1,5 +1,5 @@
 use super::{lerp_rgba, slot_color, with_alpha, VizRenderSnapshot};
-use crate::viz_sims::{VizQuality, REACT_EXTRA_W};
+use crate::viz_sims::VizQuality;
 use gpui::{fill, point, px, size, Bounds, PathBuilder, Rgba, Window};
 
 /// Stam Stable Fluids visualizer (`8 · Fluid`):
@@ -195,14 +195,6 @@ pub(super) fn paint_reaction(
     let inv_hw = 2.0 / react_w as f32;
     let inv_hh = 2.0 / react_h as f32;
 
-    let mut nx2_tbl = [0.0_f32; REACT_EXTRA_W];
-    if wave_active {
-        for x in 0..react_w {
-            let nx = (x as f32 + 0.5) * inv_hw - 1.0;
-            nx2_tbl[x] = nx * nx;
-        }
-    }
-
     let v_cutoff = if is_extra { 0.095_f32 } else { 0.075_f32 };
     let v_inv_span = 1.0 / 0.36_f32;
 
@@ -230,7 +222,8 @@ pub(super) fn paint_reaction(
 
             // Traveling radial beat wave highlight across the whole canvas (center -> corners)
             let wave_glow = if row_in_wave {
-                let dist2 = nx2_tbl[x] + ny2;
+                let nx = (x as f32 + 0.5) * inv_hw - 1.0;
+                let dist2 = nx * nx + ny2;
                 if dist2 >= wave_min_r2 && dist2 <= wave_max_r2 {
                     let ring = (1.0 - ((dist2.sqrt() - wave_r).abs() / 0.16)).clamp(0.0, 1.0);
                     ring * ring * wave_str

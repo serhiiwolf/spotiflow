@@ -1,10 +1,10 @@
 use crate::bridge::CoreBridge;
 use crate::models::{PlaybackSnapshot, UiCommand};
 use gpui::Window;
-use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 /// Bridges OS global media keys + Windows SMTC (and Linux MPRIS) with `CoreBridge`.
@@ -12,7 +12,8 @@ pub struct OsMediaControls {
     controls: MediaControls,
     last_track_uri: Option<String>,
     last_playing: Option<bool>,
-    playing_flag: Arc<AtomicBool>,
+    last_position_ms: u32,
+    last_sync_at: Instant,
 }
 
 impl OsMediaControls {
@@ -58,18 +59,12 @@ impl OsMediaControls {
             }
         };
 
-        let playing_flag = Arc::new(AtomicBool::new(false));
-        let playing_for_cb = playing_flag.clone();
         if let Err(e) = controls.attach(move |event: MediaControlEvent| match event {
             MediaControlEvent::Play => {
-                if !playing_for_cb.load(Ordering::Relaxed) {
-                    bridge.send(UiCommand::TogglePlayPause);
-                }
+                bridge.send(UiCommand::Play);
             }
             MediaControlEvent::Pause => {
-                if playing_for_cb.load(Ordering::Relaxed) {
-                    bridge.send(UiCommand::TogglePlayPause);
-                }
+                bridge.send(UiCommand::Pause);
             }
             MediaControlEvent::Toggle => {
                 bridge.send(UiCommand::TogglePlayPause);
@@ -97,15 +92,15 @@ impl OsMediaControls {
             controls,
             last_track_uri: None,
             last_playing: None,
-            playing_flag,
+            last_position_ms: 0,
+            last_sync_at: Instant::now(),
         })
     }
 
     pub fn sync(&mut self, snapshot: &PlaybackSnapshot) {
-        self.playing_flag
-            .store(snapshot.is_playing, Ordering::Relaxed);
         let cur_uri = snapshot.current_track.as_ref().map(|t| t.uri.clone());
-        if cur_uri != self.last_track_uri {
+        let track_changed = cur_uri != self.last_track_uri;
+        if track_changed {
             if let Some(ref track) = snapshot.current_track {
                 let duration = (track.duration_ms > 0)
                     .then(|| Duration::from_millis(track.duration_ms as u64));
@@ -116,12 +111,26 @@ impl OsMediaControls {
                     cover_url: track.cover_url.as_deref(),
                     duration,
                 });
+            } else {
+                let _ = self.controls.set_metadata(MediaMetadata::default());
             }
             self.last_track_uri = cur_uri;
         }
 
         let playing_state = snapshot.current_track.as_ref().map(|_| snapshot.is_playing);
-        if playing_state != self.last_playing {
+        let expected_ms = if self.last_playing == Some(true) {
+            self.last_position_ms.saturating_add(
+                self.last_sync_at.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            )
+        } else {
+            self.last_position_ms
+        };
+        let seeked = match playing_state {
+            Some(true) => snapshot.position_ms.abs_diff(expected_ms) > 1500,
+            Some(false) => snapshot.position_ms.abs_diff(self.last_position_ms) > 250,
+            None => false,
+        };
+        if playing_state != self.last_playing || track_changed || seeked {
             let playback = match playing_state {
                 Some(true) => MediaPlayback::Playing {
                     progress: Some(MediaPosition(Duration::from_millis(
@@ -137,6 +146,8 @@ impl OsMediaControls {
             };
             let _ = self.controls.set_playback(playback);
             self.last_playing = playing_state;
+            self.last_position_ms = snapshot.position_ms;
+            self.last_sync_at = Instant::now();
         }
     }
 }

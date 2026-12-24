@@ -1,6 +1,6 @@
 use crate::viz_sims::{FluidSim, ReactionSim, VizQuality};
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -114,10 +114,28 @@ impl VizMode {
 }
 
 struct RingBuffer {
-    samples: Vec<f32>,
-    write_pos: usize,
-    total_written: usize,
-    last_write_at: Option<Instant>,
+    samples: Vec<AtomicU32>,
+    write_pos: AtomicUsize,
+    total_written: AtomicUsize,
+    /// Microseconds since `origin` + 1 (`0` means no write yet).
+    last_write_us: AtomicU64,
+    origin: Instant,
+}
+
+impl RingBuffer {
+    fn new() -> Self {
+        let mut samples = Vec::with_capacity(RING_CAPACITY);
+        for _ in 0..RING_CAPACITY {
+            samples.push(AtomicU32::new(0));
+        }
+        Self {
+            samples,
+            write_pos: AtomicUsize::new(0),
+            total_written: AtomicUsize::new(0),
+            last_write_us: AtomicU64::new(0),
+            origin: Instant::now(),
+        }
+    }
 }
 
 /// Ultra-lightweight passive PCM profiler that runs at ~25 Hz (decimated by PCM sample count)
@@ -406,8 +424,8 @@ impl WaveformCollector {
         let next = if prev == 0 || hits == 0 {
             q
         } else {
-            // Preserve crisp transient peaks while still reflecting sustained energy
-            let blended_bin = (prev as f32 * 0.45 + (q.max(prev)) as f32 * 0.55).round();
+            // Smoothly blend sustained energy and transients without pinning to historical max
+            let blended_bin = (prev as f32 * 0.45 + q as f32 * 0.55).round();
             blended_bin.clamp(1.0, 255.0) as u8
         };
         self.bin_hits[idx] = hits.saturating_add(1);
@@ -446,7 +464,8 @@ pub struct AudioVizTap {
     sync_delay_ms: AtomicU32,
     write_seq: AtomicU64,
     passive_frames: AtomicU32,
-    ring: Mutex<RingBuffer>,
+    waveform_frames: AtomicU32,
+    ring: RingBuffer,
     passive: Mutex<PassiveProfiler>,
     waveform: Mutex<WaveformCollector>,
 }
@@ -460,12 +479,8 @@ impl AudioVizTap {
             sync_delay_ms: AtomicU32::new(DEFAULT_SYNC_DELAY_MS),
             write_seq: AtomicU64::new(0),
             passive_frames: AtomicU32::new(0),
-            ring: Mutex::new(RingBuffer {
-                samples: vec![0.0; RING_CAPACITY],
-                write_pos: 0,
-                total_written: 0,
-                last_write_at: None,
-            }),
+            waveform_frames: AtomicU32::new(0),
+            ring: RingBuffer::new(),
             passive: Mutex::new(PassiveProfiler::new()),
             waveform: Mutex::new(WaveformCollector::new()),
         }
@@ -473,6 +488,9 @@ impl AudioVizTap {
 
     pub fn set_waveform_recording(&self, enabled: bool) {
         self.waveform_recording.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.waveform_frames.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn set_mixer_attenuation(&self, factor: f32) {
@@ -492,6 +510,7 @@ impl AudioVizTap {
         duration_ms: u32,
         cached: Option<[u8; WAVEFORM_BINS]>,
     ) {
+        self.waveform_frames.store(0, Ordering::Relaxed);
         if let Ok(mut wf) = self.waveform.lock() {
             wf.reset(track_uri, duration_ms, cached);
         }
@@ -569,10 +588,8 @@ impl AudioVizTap {
     }
 
     pub fn reset(&self) {
-        if let Ok(mut guard) = self.ring.try_lock() {
-            guard.total_written = 0;
-            guard.last_write_at = None;
-        }
+        self.ring.total_written.store(0, Ordering::Release);
+        self.ring.last_write_us.store(0, Ordering::Relaxed);
     }
 
     /// Called from the `librespot` audio playback thread with interleaved stereo f64 PCM samples.
@@ -581,80 +598,82 @@ impl AudioVizTap {
         if interleaved.is_empty() {
             return;
         }
-        // Decimated passive profiler: ~25 Hz (~1764 stereo frames at 44.1 kHz)
+        // Decimated passive profiler & waveform collector (~25 Hz / ~1764 stereo frames at 44.1 kHz)
+        // with independent frame counters so lock contention on one never drops frames for the other.
         let frames = (interleaved.len() / 2) as u32;
-        let acc = self.passive_frames.fetch_add(frames, Ordering::Relaxed) + frames;
-        if acc >= 1_764 {
-            let mut consumed = false;
+        let p_acc = self.passive_frames.fetch_add(frames, Ordering::Relaxed) + frames;
+        if p_acc >= 1_764 {
             if let Ok(mut prof) = self.passive.try_lock() {
-                prof.ingest_window(interleaved, acc);
-                consumed = true;
+                prof.ingest_window(interleaved, p_acc);
+                self.passive_frames.store(0, Ordering::Relaxed);
             }
-            if self.waveform_recording.load(Ordering::Relaxed) {
+        }
+        if self.waveform_recording.load(Ordering::Relaxed) {
+            let w_acc = self.waveform_frames.fetch_add(frames, Ordering::Relaxed) + frames;
+            if w_acc >= 1_764 {
                 let delay = self.sync_delay_ms.load(Ordering::Relaxed);
                 let vol = f32::from_bits(self.waveform_volume_bits.load(Ordering::Relaxed));
                 if let Ok(mut wf) = self.waveform.try_lock() {
-                    wf.ingest_window(interleaved, acc, delay, vol);
-                    consumed = true;
+                    wf.ingest_window(interleaved, w_acc, delay, vol);
+                    self.waveform_frames.store(0, Ordering::Relaxed);
                 }
-            }
-            if consumed {
-                self.passive_frames.store(0, Ordering::Relaxed);
             }
         }
 
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
-        if let Ok(mut guard) = self.ring.try_lock() {
-            let mut pos = guard.write_pos;
-            let mut count = 0_usize;
-            for frame in interleaved.chunks_exact(2) {
-                let mono = ((frame[0] + frame[1]) * 0.5) as f32;
-                guard.samples[pos] = mono;
-                pos = (pos + 1) & RING_MASK;
-                count += 1;
-            }
-            guard.write_pos = pos;
-            guard.total_written = guard.total_written.saturating_add(count).min(RING_CAPACITY);
-            guard.last_write_at = Some(Instant::now());
-            self.write_seq.fetch_add(1, Ordering::Relaxed);
+        let mut pos = self.ring.write_pos.load(Ordering::Relaxed);
+        let mut count = 0_usize;
+        for frame in interleaved.chunks_exact(2) {
+            let mono = ((frame[0] + frame[1]) * 0.5) as f32;
+            self.ring.samples[pos].store(mono.to_bits(), Ordering::Relaxed);
+            pos = (pos + 1) & RING_MASK;
+            count += 1;
         }
+        let prev_total = self.ring.total_written.load(Ordering::Relaxed);
+        let next_total = prev_total.saturating_add(count).min(RING_CAPACITY);
+        let now_us = (self.ring.origin.elapsed().as_micros() as u64).saturating_add(1);
+        self.ring.write_pos.store(pos, Ordering::Release);
+        self.ring.total_written.store(next_total, Ordering::Release);
+        self.ring.last_write_us.store(now_us, Ordering::Relaxed);
+        self.write_seq.fetch_add(1, Ordering::Release);
     }
 
     /// Copies the `FFT_SIZE` mono samples currently exiting the speakers (reading `sync_delay_ms`
     /// behind `write_pos`, smoothly interpolated by wall-clock time since the last write).
+    /// Lock-free: never blocks the UI thread and never causes the audio thread to drop frames.
     pub fn snapshot(&self, out: &mut [f32; FFT_SIZE]) -> u64 {
         let delay_ms = self.sync_delay_ms.load(Ordering::Relaxed);
-        if let Ok(guard) = self.ring.lock() {
-            let seq = self.write_seq.load(Ordering::Relaxed);
-            if guard.total_written < FFT_SIZE {
-                out.fill(0.0);
-                return seq;
-            }
-            let target_delay_samples = ((delay_ms as f32 / 1000.0) * SAMPLE_RATE) as usize;
-            let elapsed_samples = guard
-                .last_write_at
-                .map(|t| (t.elapsed().as_secs_f32() * SAMPLE_RATE) as usize)
-                .unwrap_or(0)
-                .min(target_delay_samples);
-            let effective_delay = target_delay_samples
-                .saturating_sub(elapsed_samples)
-                .min(guard.total_written.saturating_sub(FFT_SIZE));
-
-            // Read window ends at `write_pos - effective_delay`
-            let end_pos = guard.write_pos.wrapping_sub(effective_delay) & RING_MASK;
-            let start_pos = end_pos.wrapping_sub(FFT_SIZE) & RING_MASK;
-            if start_pos + FFT_SIZE <= RING_CAPACITY {
-                out.copy_from_slice(&guard.samples[start_pos..start_pos + FFT_SIZE]);
-            } else {
-                let first = RING_CAPACITY - start_pos;
-                out[..first].copy_from_slice(&guard.samples[start_pos..]);
-                out[first..].copy_from_slice(&guard.samples[..FFT_SIZE - first]);
-            }
+        let seq = self.write_seq.load(Ordering::Acquire);
+        let total_written = self.ring.total_written.load(Ordering::Acquire);
+        let write_pos = self.ring.write_pos.load(Ordering::Acquire);
+        if total_written < FFT_SIZE {
+            out.fill(0.0);
             return seq;
         }
-        self.write_seq.load(Ordering::Relaxed)
+        let target_delay_samples = ((delay_ms as f32 / 1000.0) * SAMPLE_RATE) as usize;
+        let last_write_us = self.ring.last_write_us.load(Ordering::Relaxed);
+        let elapsed_samples = if last_write_us > 0 {
+            let now_us = (self.ring.origin.elapsed().as_micros() as u64).saturating_add(1);
+            let dt_us = now_us.saturating_sub(last_write_us);
+            ((dt_us as f32 * 1e-6) * SAMPLE_RATE) as usize
+        } else {
+            0
+        }
+        .min(target_delay_samples);
+        let effective_delay = target_delay_samples
+            .saturating_sub(elapsed_samples)
+            .min(total_written.saturating_sub(FFT_SIZE));
+
+        // Read window ends at `write_pos - effective_delay`
+        let end_pos = write_pos.wrapping_sub(effective_delay) & RING_MASK;
+        let start_pos = end_pos.wrapping_sub(FFT_SIZE) & RING_MASK;
+        for (i, dst) in out.iter_mut().enumerate() {
+            let idx = (start_pos + i) & RING_MASK;
+            *dst = f32::from_bits(self.ring.samples[idx].load(Ordering::Relaxed));
+        }
+        seq
     }
 }
 
@@ -897,10 +916,6 @@ impl VizState {
             self.plasma_wave_strength *= (-dt * 3.5).exp();
             if self.stale_frames > 90 {
                 self.estimated_bpm = 0;
-            }
-            if is_playing {
-                self.plasma_wave_r += dt * 0.95;
-                self.step_active_sim(dt, false);
             }
             return;
         }
@@ -1487,5 +1502,79 @@ mod tests {
         tap.update_waveform_position(10_480, 120_000);
         tap.push_stereo_f64(&samples);
         assert!(tap.take_dirty_waveform().is_none());
+    }
+
+    #[test]
+    fn waveform_collector_does_not_pin_peak_monotonically() {
+        let tap = AudioVizTap::new();
+        tap.set_waveform_recording(true);
+        tap.set_mixer_attenuation(1.0);
+        tap.reset_waveform("spotify:track:decay", 120_000, None);
+
+        let loud: Vec<f64> = (0..3_528).map(|_| 0.80).collect();
+        tap.update_waveform_position(30_480, 120_000);
+        tap.push_stereo_f64(&loud);
+        let (_, _, first) = tap.take_dirty_waveform().unwrap();
+
+        let quiet: Vec<f64> = (0..3_528).map(|_| 0.10).collect();
+        tap.update_waveform_position(30_480, 120_000);
+        tap.push_stereo_f64(&quiet);
+        let (_, _, second) = tap.take_dirty_waveform().unwrap();
+
+        assert!(
+            second[60] < first[60],
+            "Quieter revisit should decrease bin instead of pinning peak ({} -> {})",
+            first[60],
+            second[60]
+        );
+    }
+
+    #[test]
+    fn stale_frames_do_not_step_simulations() {
+        let tap = AudioVizTap::new();
+        tap.set_enabled(true);
+        let mut viz = VizState::new();
+        viz.mode = VizMode::Reaction;
+        // Advance until stale_frames reaches 18
+        for _ in 0..18 {
+            viz.update(&tap, true, 1.0 / 60.0);
+        }
+        assert_eq!(viz.stale_frames, 18);
+        let wave_r_at_stale = viz.reaction.wave_r;
+        for _ in 0..10 {
+            viz.update(&tap, true, 1.0 / 60.0);
+        }
+        assert!(viz.stale_frames >= 28);
+        assert_eq!(
+            viz.reaction.wave_r, wave_r_at_stale,
+            "ReactionSim must not step when stale_frames >= 18"
+        );
+    }
+
+    #[test]
+    fn passive_and_waveform_frame_counters_are_independent() {
+        let tap = AudioVizTap::new();
+        tap.set_waveform_recording(true);
+        tap.reset_waveform("spotify:track:indep", 120_000, None);
+        tap.update_waveform_position(30_480, 120_000);
+
+        // Hold passive mutex so passive.try_lock() fails
+        let _passive_guard = tap.passive.lock().unwrap();
+        let samples: Vec<f64> = (0..3_528).map(|_| 0.25).collect();
+        tap.push_stereo_f64(&samples);
+
+        assert!(
+            tap.passive_frames.load(Ordering::Relaxed) >= 1_764,
+            "passive_frames must remain accumulated while passive lock is contended"
+        );
+        assert_eq!(
+            tap.waveform_frames.load(Ordering::Relaxed),
+            0,
+            "waveform_frames must reset independently when waveform ingests"
+        );
+        assert!(
+            tap.take_dirty_waveform().is_some(),
+            "waveform must still capture even while passive lock is contended"
+        );
     }
 }

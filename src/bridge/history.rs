@@ -179,7 +179,7 @@ pub(super) async fn finalize_played_track(
                         bass,
                         mid,
                         treble,
-                        sample_count,
+                        sample_count: sample_count.min(MetadataCache::API_PROFILE_SAMPLE_COUNT - 1),
                         updated_at: now_s,
                     });
                     if bpm >= 50.0 {

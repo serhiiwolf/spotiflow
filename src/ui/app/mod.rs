@@ -19,17 +19,17 @@ use crate::ui::image_cache::BoundedLruImageCache;
 use crate::ui::theme::{
     load_ui_prefs, save_ui_prefs, SavedUiPrefs, ThemeKind, ThemePalette,
 };
-use crate::viz_sims::VizQuality;
+use crate::viz_sims::{FluidSnapshot, ReactionSnapshot, VizQuality};
 use gpui::{
     div, image_cache, prelude::*, px, AsyncApp, Bounds, Context, Entity, FocusHandle, MouseButton,
     Pixels, Render, Task, UniformListScrollHandle, WeakEntity, Window,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,11 +182,14 @@ pub struct SpotiflowApp {
     pub taste_summary: Option<TasteSummary>,
     pub overlay_cursor: usize,
     pub viz: VizState,
+    pub viz_fluid_snap: RefCell<Arc<FluidSnapshot>>,
+    pub viz_reaction_snap: RefCell<Arc<ReactionSnapshot>>,
     pub viz_last_mouse_move: Instant,
     pub viz_hud_visible: bool,
     viz_task: Option<Task<()>>,
     pre_mute_volume: f32,
     last_saved_prefs: SavedUiPrefs,
+    prefs_tx: mpsc::Sender<(PathBuf, SavedUiPrefs)>,
     media_controls: Option<OsMediaControls>,
     pub minimize_to_tray: bool,
     minimize_to_tray_flag: Arc<AtomicBool>,
@@ -278,6 +281,28 @@ impl SpotiflowApp {
             })
             .detach();
         }
+
+        let (prefs_tx, prefs_rx) = mpsc::channel::<(PathBuf, SavedUiPrefs)>();
+        let _ = std::thread::Builder::new()
+            .name("spotiflow-prefs-writer".to_string())
+            .spawn(move || {
+                const DEBOUNCE: Duration = Duration::from_millis(250);
+                while let Ok(mut pending) = prefs_rx.recv() {
+                    loop {
+                        match prefs_rx.recv_timeout(DEBOUNCE) {
+                            Ok(newer) => pending = newer,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                save_ui_prefs(&pending.0, &pending.1);
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                save_ui_prefs(&pending.0, &pending.1);
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
 
         let media_controls = OsMediaControls::attach(window, bridge.clone());
         let event_rx = bridge.events();
@@ -397,11 +422,14 @@ impl SpotiflowApp {
             taste_summary: None,
             overlay_cursor: 0,
             viz,
+            viz_fluid_snap: RefCell::new(Arc::new(FluidSnapshot::empty())),
+            viz_reaction_snap: RefCell::new(Arc::new(ReactionSnapshot::empty())),
             viz_last_mouse_move: Instant::now(),
             viz_hud_visible: true,
             viz_task: None,
             pre_mute_volume,
             last_saved_prefs: saved_prefs,
+            prefs_tx,
             media_controls,
             minimize_to_tray,
             minimize_to_tray_flag,
@@ -446,9 +474,7 @@ impl SpotiflowApp {
             let path = self.ui_prefs_path.clone();
             let to_save = next.clone();
             self.last_saved_prefs = next;
-            std::thread::spawn(move || {
-                save_ui_prefs(&path, &to_save);
-            });
+            let _ = self.prefs_tx.send((path, to_save));
         }
     }
 
@@ -954,7 +980,7 @@ impl Render for SpotiflowApp {
             );
         }
 
-        let overlay = self.render_overlay(is_fullscreen, cx);
+        let overlay = self.render_overlay(is_fullscreen, window.bounds().size, cx);
 
         image_cache(self.cover_image_cache.clone()).size_full().child(
             root.child(self.render_topbar(is_maximized, cx))

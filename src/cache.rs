@@ -311,6 +311,8 @@ impl MetadataCache {
         Ok((out, latest_ts))
     }
 
+    const MAX_PLAY_HISTORY_ROWS: i64 = 5_000;
+
     pub fn record_play(&mut self, entry: &PlayHistoryEntry) -> Result<()> {
         self.conn.execute(
             "INSERT INTO play_history
@@ -330,6 +332,15 @@ impl MetadataCache {
                 if entry.skipped_early { 1i64 } else { 0i64 },
                 entry.source_context,
             ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM play_history
+             WHERE id NOT IN (
+                 SELECT id FROM play_history
+                 ORDER BY started_at DESC, id DESC
+                 LIMIT ?1
+             )",
+            params![Self::MAX_PLAY_HISTORY_ROWS],
         )?;
         Ok(())
     }
@@ -479,7 +490,7 @@ impl MetadataCache {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(track_uri) DO UPDATE SET
                 bpm = CASE
-                    WHEN track_audio_profile.sample_count >= 10000 AND track_audio_profile.bpm >= 50.0
+                    WHEN track_audio_profile.sample_count >= 10000 AND track_audio_profile.bpm >= 40.0
                         THEN track_audio_profile.bpm
                     WHEN excluded.bpm > 0.0 AND track_audio_profile.bpm > 0.0
                         THEN (track_audio_profile.bpm * 0.65 + excluded.bpm * 0.35)

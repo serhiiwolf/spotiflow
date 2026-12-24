@@ -221,6 +221,9 @@ impl SpotiflowApp {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.focus_handle.focus(window);
                                             this.lyrics_offset_ms = 0;
+                                            if this.lyrics_auto_scroll {
+                                                this.sync_lyrics_scroll_to_position(cx);
+                                            }
                                             cx.notify();
                                         }))
                                         .child(SharedString::from(offset_label)),

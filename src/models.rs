@@ -778,6 +778,8 @@ pub enum UiCommand {
     },
     PlayUri(String),
     TogglePlayPause,
+    Play,
+    Pause,
     NextTrack,
     PrevTrack,
     SeekMs(u32),

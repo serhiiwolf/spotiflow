@@ -42,6 +42,7 @@ pub(super) async fn ensure_fresh_token(
                         "Spotify session refresh failed ({e}) — re-authorize in Settings (:auth)"
                     )))
                     .await;
+                return false;
             }
         }
     }

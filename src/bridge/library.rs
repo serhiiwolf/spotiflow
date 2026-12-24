@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 const MAX_CACHED_COVER_FILES: usize = 280;
+const MAX_INITIAL_TRACK_CAPACITY: usize = 10_000;
 
 pub(super) fn spawn_playlists_refresh(
     api: SpotifyWebApi,
@@ -24,10 +25,15 @@ pub(super) fn spawn_playlists_refresh(
     sem: Arc<Semaphore>,
     in_flight: Arc<StdMutex<HashSet<String>>>,
     event_tx: EventSender<CoreEvent>,
+    playlists_gen: Arc<AtomicU64>,
 ) {
+    let my_gen = playlists_gen.fetch_add(1, Ordering::Relaxed) + 1;
     tokio::spawn(async move {
         match api.playlists().await {
             Ok(playlists) => {
+                if playlists_gen.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
                 if let Ok(mut guard) = cache.lock() {
                     if let Some(ref mut c) = *guard {
                         let _ = c.save_playlists(&playlists);
@@ -48,6 +54,9 @@ pub(super) fn spawn_playlists_refresh(
                 let _ = event_tx.send(CoreEvent::PlaylistsLoaded(playlists)).await;
             }
             Err(e) => {
+                if playlists_gen.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
                 let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
             }
         }
@@ -197,7 +206,7 @@ pub(super) fn spawn_liked_pagination(
             return;
         }
 
-        let mut all_tracks = Vec::with_capacity(total);
+        let mut all_tracks = Vec::with_capacity(total.min(MAX_INITIAL_TRACK_CAPACITY));
         all_tracks.extend(first_batch.clone());
 
         let _ = event_tx
@@ -273,7 +282,7 @@ pub(super) fn spawn_playlist_tracks_pagination(
                     if playlist_gen.load(Ordering::Relaxed) != my_gen {
                         return;
                     }
-                    let mut all_tracks = Vec::with_capacity(total);
+                    let mut all_tracks = Vec::with_capacity(total.min(MAX_INITIAL_TRACK_CAPACITY));
                     all_tracks.extend(first_batch.clone());
 
                     let _ = event_tx

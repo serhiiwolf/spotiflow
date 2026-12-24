@@ -948,7 +948,7 @@ impl SpotiflowApp {
         self.lyrics_anim_task = Some(task);
     }
 
-    pub(super) fn sync_lyrics_scroll_to_position(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_lyrics_scroll_to_position(&mut self, cx: &mut Context<Self>) {
         let Some(ref ly) = self.active_lyrics else {
             return;
         };

@@ -13,8 +13,8 @@ mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use tracing::{info, warn};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -52,8 +52,8 @@ mod imp {
 
     struct TraySharedState {
         main_hwnd: AtomicIsize,
-        bridge: CoreBridge,
-        tray_tx: async_channel::Sender<TrayCommand>,
+        bridge: Mutex<CoreBridge>,
+        tray_tx: Mutex<async_channel::Sender<TrayCommand>>,
     }
 
     static TRAY_STATE: OnceLock<TraySharedState> = OnceLock::new();
@@ -242,11 +242,25 @@ mod imp {
                         IDM_SHOW => {
                             show_window_from_tray(st.main_hwnd.load(Ordering::Relaxed));
                         }
-                        IDM_PLAY_PAUSE => st.bridge.send(UiCommand::TogglePlayPause),
-                        IDM_NEXT => st.bridge.send(UiCommand::NextTrack),
-                        IDM_PREV => st.bridge.send(UiCommand::PrevTrack),
+                        IDM_PLAY_PAUSE => {
+                            if let Ok(bridge) = st.bridge.lock() {
+                                bridge.send(UiCommand::TogglePlayPause);
+                            }
+                        }
+                        IDM_NEXT => {
+                            if let Ok(bridge) = st.bridge.lock() {
+                                bridge.send(UiCommand::NextTrack);
+                            }
+                        }
+                        IDM_PREV => {
+                            if let Ok(bridge) = st.bridge.lock() {
+                                bridge.send(UiCommand::PrevTrack);
+                            }
+                        }
                         IDM_QUIT => {
-                            let _ = st.tray_tx.try_send(TrayCommand::Quit);
+                            if let Ok(tx) = st.tray_tx.lock() {
+                                let _ = tx.try_send(TrayCommand::Quit);
+                            }
                         }
                         _ => {}
                     }
@@ -272,6 +286,8 @@ mod imp {
 
     pub struct SystemTray {
         tray_hwnd: std::sync::Arc<AtomicIsize>,
+        closing: std::sync::Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl SystemTray {
@@ -283,18 +299,26 @@ mod imp {
             let main_hwnd = extract_hwnd(window)?;
             if let Some(existing) = TRAY_STATE.get() {
                 existing.main_hwnd.store(main_hwnd, Ordering::Relaxed);
+                if let Ok(mut b) = existing.bridge.lock() {
+                    *b = bridge;
+                }
+                if let Ok(mut tx) = existing.tray_tx.lock() {
+                    *tx = tray_tx;
+                }
             } else {
                 let _ = TRAY_STATE.set(TraySharedState {
                     main_hwnd: AtomicIsize::new(main_hwnd),
-                    bridge,
-                    tray_tx,
+                    bridge: Mutex::new(bridge),
+                    tray_tx: Mutex::new(tray_tx),
                 });
             }
 
             let tray_hwnd_arc = std::sync::Arc::new(AtomicIsize::new(0));
             let tray_hwnd_thread = tray_hwnd_arc.clone();
+            let closing_arc = std::sync::Arc::new(AtomicBool::new(false));
+            let closing_thread = closing_arc.clone();
 
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("spotiflow-tray".to_string())
                 .spawn(move || unsafe {
                     let hinst = GetModuleHandleW(null());
@@ -333,7 +357,7 @@ mod imp {
                         warn!("System tray: failed to create helper HWND");
                         return;
                     }
-                    tray_hwnd_thread.store(hwnd as isize, Ordering::Relaxed);
+                    tray_hwnd_thread.store(hwnd as isize, Ordering::Release);
 
                     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -346,6 +370,12 @@ mod imp {
 
                     if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                         warn!("System tray: Shell_NotifyIconW(NIM_ADD) failed");
+                        tray_hwnd_thread.store(0, Ordering::SeqCst);
+                        DestroyWindow(hwnd);
+                        return;
+                    }
+                    if closing_thread.load(Ordering::Acquire) {
+                        tray_hwnd_thread.store(0, Ordering::SeqCst);
                         DestroyWindow(hwnd);
                         return;
                     }
@@ -361,6 +391,8 @@ mod imp {
 
             Some(Self {
                 tray_hwnd: tray_hwnd_arc,
+                closing: closing_arc,
+                thread: Some(handle),
             })
         }
 
@@ -383,15 +415,14 @@ mod imp {
 
     impl Drop for SystemTray {
         fn drop(&mut self) {
-            let hwnd_raw = self.tray_hwnd.swap(0, Ordering::Relaxed);
+            self.closing.store(true, Ordering::Release);
+            let hwnd_raw = self.tray_hwnd.swap(0, Ordering::SeqCst);
             if hwnd_raw != 0 {
-                unsafe {
-                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                    nid.hWnd = hwnd_raw as HWND;
-                    nid.uID = TRAY_ICON_UID;
-                    Shell_NotifyIconW(NIM_DELETE, &nid);
-                    PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
+                let posted = unsafe { PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) != 0 };
+                if posted {
+                    if let Some(handle) = self.thread.take() {
+                        let _ = handle.join();
+                    }
                 }
             }
         }

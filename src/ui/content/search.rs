@@ -47,20 +47,19 @@ impl SpotiflowApp {
                 .hover(|s| s.border_color(accent))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_handle.focus(window);
-                    if flag.is_empty() {
-                        this.search_query = this
-                            .search_query
-                            .split_whitespace()
-                            .filter(|tok| !matches!(*tok, "-s" | "-a" | "-p" | "-b"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                    let bare = this
+                        .search_query
+                        .split_whitespace()
+                        .filter(|tok| !matches!(*tok, "-s" | "-a" | "-p" | "-b"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    this.search_query = if flag.is_empty() {
+                        bare
+                    } else if bare.is_empty() {
+                        format!("{flag} ")
                     } else {
-                        if !this.search_query.is_empty() && !this.search_query.ends_with(' ') {
-                            this.search_query.push(' ');
-                        }
-                        this.search_query.push_str(flag);
-                        this.search_query.push(' ');
-                    }
+                        format!("{flag} {bare}")
+                    };
                     this.search_cursor = this.search_query.len();
                     this.input_mode = InputMode::Search;
                     cx.notify();
@@ -357,6 +356,7 @@ impl SpotiflowApp {
                                                 .collect::<Vec<_>>()
                                                 .join(" ");
                                             this.search_query = format!("-a {bare}");
+                                            this.search_cursor = this.search_query.len();
                                             this.submit_search(cx);
                                         }))
                                         .child("VIEW ALL (-a) →"),

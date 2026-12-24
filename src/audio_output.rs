@@ -11,7 +11,7 @@ use librespot::playback::{
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -143,7 +143,9 @@ pub struct DynamicRodioSink {
     opened_device_name: Option<String>,
     applied_generation: u64,
     stream_broken: Arc<AtomicBool>,
-    last_default_check: Instant,
+    polled_default: Arc<Mutex<Option<String>>>,
+    poll_stop: Arc<(Mutex<bool>, Condvar)>,
+    poll_thread: Option<thread::JoinHandle<()>>,
     last_reopen_attempt: Instant,
     playing: bool,
 }
@@ -156,6 +158,40 @@ impl DynamicRodioSink {
         format: AudioFormat,
     ) -> Self {
         let now = Instant::now();
+        let polled_default = Arc::new(Mutex::new(None));
+        let poll_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let poll_thread = {
+            let polled = polled_default.clone();
+            let stop_pair = poll_stop.clone();
+            thread::Builder::new()
+                .name("spotiflow-audio-watch".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*stop_pair;
+                    loop {
+                        let live = default_output_device_name();
+                        if let Ok(mut guard) = polled.lock() {
+                            *guard = live;
+                        }
+                        let guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) = match cvar.wait_timeout(guard, DEFAULT_DEVICE_POLL_INTERVAL)
+                        {
+                            Ok(res) => res,
+                            Err(e) => e.into_inner(),
+                        };
+                        if *guard {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+        };
+
         let mut sink = Self {
             control,
             tap,
@@ -166,12 +202,23 @@ impl DynamicRodioSink {
             opened_device_name: None,
             applied_generation: 0,
             stream_broken: Arc::new(AtomicBool::new(false)),
-            last_default_check: now - DEFAULT_DEVICE_POLL_INTERVAL,
+            polled_default,
+            poll_stop,
+            poll_thread,
             last_reopen_attempt: now - REOPEN_RETRY_INTERVAL,
             playing: false,
         };
-        sink.ensure_output_ready(true);
+        sink.ensure_output_ready();
         sink
+    }
+
+    fn cached_default_changed(&self) -> Option<String> {
+        let live_default = self.polled_default.try_lock().ok()?.clone()?;
+        if Some(live_default.as_str()) != self.opened_device_name.as_deref() {
+            Some(live_default)
+        } else {
+            None
+        }
     }
 
     fn resolve_target_device(
@@ -207,14 +254,21 @@ impl DynamicRodioSink {
             .default_output_config()
             .map_err(|e| format!("default_output_config failed: {e}"))?;
 
+        let target_rate = cpal::SampleRate(SAMPLE_RATE);
         let config = device
             .supported_output_configs()
             .ok()
-            .and_then(|mut cfgs| {
-                cfgs.find(|c| c.channels() == NUM_CHANNELS as cpal::ChannelCount)
-                    .and_then(|c| {
-                        c.try_with_sample_rate(cpal::SampleRate(SAMPLE_RATE))
-                            .or_else(|| c.try_with_sample_rate(default_config.sample_rate()))
+            .and_then(|cfgs| {
+                let stereo: Vec<_> = cfgs
+                    .filter(|c| c.channels() == NUM_CHANNELS as cpal::ChannelCount)
+                    .collect();
+                stereo
+                    .iter()
+                    .find_map(|c| c.try_with_sample_rate(target_rate))
+                    .or_else(|| {
+                        stereo
+                            .iter()
+                            .find_map(|c| c.try_with_sample_rate(default_config.sample_rate()))
                     })
             })
             .unwrap_or(default_config);
@@ -265,7 +319,7 @@ impl DynamicRodioSink {
     }
 
     /// Checks whether the output stream needs to be opened or hot-swapped.
-    fn ensure_output_ready(&mut self, force_check: bool) {
+    fn ensure_output_ready(&mut self) {
         let current_gen = self.control.generation();
         let gen_changed = current_gen != self.applied_generation;
         let broken = self.stream_broken.load(Ordering::Acquire);
@@ -274,15 +328,8 @@ impl DynamicRodioSink {
         let desired = self.control.desired_device();
         let mut default_changed = false;
 
-        if !gen_changed
-            && !broken
-            && !no_sink
-            && desired.is_none()
-            && (force_check || self.last_default_check.elapsed() >= DEFAULT_DEVICE_POLL_INTERVAL)
-        {
-            self.last_default_check = Instant::now();
-            let live_default = default_output_device_name();
-            if live_default.is_some() && live_default != self.opened_device_name {
+        if !gen_changed && !broken && !no_sink && desired.is_none() {
+            if let Some(live_default) = self.cached_default_changed() {
                 info!(
                     "System default audio output changed: {:?} -> {:?}",
                     self.opened_device_name, live_default
@@ -304,7 +351,6 @@ impl DynamicRodioSink {
             return;
         }
         self.last_reopen_attempt = Instant::now();
-        self.last_default_check = Instant::now();
 
         self.drop_current_stream();
         self.applied_generation = current_gen;
@@ -344,11 +390,24 @@ impl DynamicRodioSink {
     }
 }
 
+impl Drop for DynamicRodioSink {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.poll_stop;
+        if let Ok(mut stop) = lock.lock() {
+            *stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.poll_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl Sink for DynamicRodioSink {
     fn start(&mut self) -> SinkResult<()> {
         self.playing = true;
         self.tap.reset();
-        self.ensure_output_ready(true);
+        self.ensure_output_ready();
         if let Some(ref sink) = self.rodio_sink {
             sink.play();
         }
@@ -367,7 +426,7 @@ impl Sink for DynamicRodioSink {
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
-        self.ensure_output_ready(false);
+        self.ensure_output_ready();
 
         let Some(ref sink) = self.rodio_sink else {
             // No audio output device available yet — pace slightly and wait for reconnection
@@ -398,19 +457,15 @@ impl Sink for DynamicRodioSink {
         let mut last_len = sink.len();
         let mut last_progress = Instant::now();
 
-        while sink.len() > 26 {
+        while self.playing && sink.len() > 26 {
             if self.control.generation() != self.applied_generation
                 || self.stream_broken.load(Ordering::Acquire)
             {
                 break;
             }
 
-            if self.last_default_check.elapsed() >= DEFAULT_DEVICE_POLL_INTERVAL
-                && self.control.desired_device().is_none()
-            {
-                self.last_default_check = Instant::now();
-                let live_default = default_output_device_name();
-                if live_default.is_some() && live_default != self.opened_device_name {
+            if self.control.desired_device().is_none() {
+                if let Some(live_default) = self.cached_default_changed() {
                     info!(
                         "Default audio output changed during playback: {:?} -> {:?}",
                         self.opened_device_name, live_default
@@ -424,7 +479,7 @@ impl Sink for DynamicRodioSink {
             if cur_len < last_len {
                 last_len = cur_len;
                 last_progress = Instant::now();
-            } else if self.playing && last_progress.elapsed() >= DRAIN_STALL_TIMEOUT {
+            } else if last_progress.elapsed() >= DRAIN_STALL_TIMEOUT {
                 warn!("Audio output buffer stalled (device likely disconnected); triggering hot-swap");
                 self.stream_broken.store(true, Ordering::SeqCst);
                 break;

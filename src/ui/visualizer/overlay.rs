@@ -32,12 +32,16 @@ impl SpotiflowApp {
             waveform: viz.waveform,
             particles: viz.particles,
             fluid: if viz.mode == VizMode::Fluid {
-                Some(std::sync::Arc::new(viz.fluid.snapshot()))
+                let mut guard = self.viz_fluid_snap.borrow_mut();
+                viz.fluid.snapshot_into(std::sync::Arc::make_mut(&mut *guard));
+                Some(std::sync::Arc::clone(&*guard))
             } else {
                 None
             },
             reaction: if viz.mode == VizMode::Reaction {
-                Some(std::sync::Arc::new(viz.reaction.snapshot()))
+                let mut guard = self.viz_reaction_snap.borrow_mut();
+                viz.reaction.snapshot_into(std::sync::Arc::make_mut(&mut *guard));
+                Some(std::sync::Arc::clone(&*guard))
             } else {
                 None
             },
@@ -182,7 +186,7 @@ impl SpotiflowApp {
             .child(
                 div().absolute().inset_0().size_full().child(
                     canvas(
-                        move |_bounds, _window, _cx| snapshot.clone(),
+                        move |_bounds, _window, _cx| snapshot,
                         move |bounds, snap, window, _cx| {
                             paint_visualizer_canvas(bounds, &snap, window);
                         },

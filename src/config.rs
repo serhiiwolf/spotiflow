@@ -95,20 +95,39 @@ impl AppConfig {
 }
 
 pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create directory {}", parent.display()))?;
         }
     }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp",
+        "{}.{}.{}.{}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("spotiflow")
+            .unwrap_or("spotiflow"),
+        std::process::id(),
+        stamp,
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
-    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err)
             .with_context(|| format!("Failed to write temp file {}", tmp_path.display()));
@@ -144,7 +163,16 @@ mod tests {
         let target = base.join("nested").join("file.json");
         atomic_write(&target, b"{\"ok\":true}").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"ok\":true}");
-        assert!(!target.with_file_name("file.json.tmp").exists());
+        let leftover_tmp = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.ends_with(".tmp"))
+                    .unwrap_or(false)
+            });
+        assert!(!leftover_tmp);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

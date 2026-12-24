@@ -515,6 +515,18 @@ impl NativePlayer {
             .map_err(|e| anyhow!("play_pause failed: {e}"))
     }
 
+    pub fn play(&self) -> Result<()> {
+        self.spirc
+            .play()
+            .map_err(|e| anyhow!("play failed: {e}"))
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        self.spirc
+            .pause()
+            .map_err(|e| anyhow!("pause failed: {e}"))
+    }
+
     pub fn next(&self) -> Result<()> {
         self.spirc
             .next()
@@ -755,7 +767,7 @@ pub async fn resolve_artist_radio_via_librespot(
                 cleaned_desc
             };
             let cover_url = extract_playlist_cover_url(&pl).or_else(|| artist.image_url.clone());
-            let track_count = (pl.contents.items.len() as u32).max(50);
+            let track_count = pl.contents.items.len() as u32;
             return Some(HomeMix {
                 playlist_id,
                 playlist_uri,
@@ -1047,14 +1059,33 @@ fn extract_first_playlist_id(raw_json: &str) -> Option<String> {
 
 fn strip_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
+    let mut tag_buf: Option<String> = None;
     for ch in input.chars() {
         match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
+            '<' => {
+                if let Some(buf) = tag_buf.take() {
+                    out.push('<');
+                    out.push_str(&buf);
+                }
+                tag_buf = Some(String::new());
+            }
+            '>' => {
+                if tag_buf.take().is_none() {
+                    out.push('>');
+                }
+            }
+            c => {
+                if let Some(ref mut buf) = tag_buf {
+                    buf.push(c);
+                } else {
+                    out.push(c);
+                }
+            }
         }
+    }
+    if let Some(buf) = tag_buf {
+        out.push('<');
+        out.push_str(&buf);
     }
     out.replace("&amp;", "&")
         .replace("&#x27;", "'")
@@ -1623,6 +1654,14 @@ mod tests {
         assert!(apply_move_queue_item(&mut snap, 2, 1));
         let ids: Vec<&str> = snap.queue.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "d", "c"]);
+    }
+
+    #[test]
+    fn strip_html_entities_preserves_unclosed_angle_brackets() {
+        assert_eq!(strip_html_entities("Hello <a href=\"x\">world</a>!"), "Hello world!");
+        assert_eq!(strip_html_entities("Rock < Pop &amp; Jazz"), "Rock < Pop & Jazz");
+        assert_eq!(strip_html_entities("A < B <a href=\"x\">ok</a>"), "A < B ok");
+        assert_eq!(strip_html_entities("A > B"), "A > B");
     }
 }
 

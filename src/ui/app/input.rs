@@ -425,25 +425,7 @@ impl SpotiflowApp {
                         cx.notify();
                         return;
                     }
-                    "Q" | "Й" => {
-                    self.queue_selected_track(cx);
-                    return;
-                }
-                "P" | "З" => {
-                    if let Some(track) = self.selected_or_playing_track() {
-                        self.open_add_to_playlist(track, cx);
-                    }
-                    return;
-                }
-                "J" | "О" if self.active_section == NavSection::Queue => {
-                    self.reorder_queue_item(1, cx);
-                    return;
-                }
-                "K" | "Л" if self.active_section == NavSection::Queue => {
-                    self.reorder_queue_item(-1, cx);
-                    return;
-                }
-                "-" => {
+                    "-" => {
                         let next = (self.playback.volume - 0.05).max(0.0);
                         self.playback.volume = next;
                         self.bridge.send(UiCommand::SetVolume(next));
