@@ -1,3 +1,4 @@
+use super::camelot_key_badge;
 use crate::models::{format_followers, ArtistAlbumFilter, GenreCluster, NavSection, UiCommand};
 use crate::ui::app::SpotiflowApp;
 use crate::ui::components::{cover_thumbnail, kbd_badge, MONO_FONT};
@@ -10,6 +11,11 @@ impl SpotiflowApp {
     pub(super) fn render_artist_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
         let profile = self.active_artist_profile.clone();
+        let playing_key = self
+            .playback
+            .current_track
+            .as_ref()
+            .and_then(|c| self.track_keys.get(&c.uri).copied());
 
         let back_label = match self.nav_history.last() {
             Some(NavSection::Artist { name, .. }) => format!("← Back to {name}"),
@@ -479,6 +485,11 @@ impl SpotiflowApp {
                                     .track_bpms
                                     .get(&track.uri)
                                     .map(|b| format!("{b} BPM"));
+                                let track_key = self.track_keys.get(&track.uri).copied();
+                                let key_slot_id =
+                                    SharedString::from(format!("art-key-{ix}-{}", track.id));
+                                let is_key_hovered =
+                                    self.hovered_key_slot.as_ref() == Some(&key_slot_id);
                                 let like_uri = track.uri.clone();
 
                                 div()
@@ -562,20 +573,38 @@ impl SpotiflowApp {
                                             .text_color(theme.text_secondary)
                                             .child(track.album.clone()),
                                     )
-                                    .when_some(bpm_tag, |d, tag| {
-                                        d.child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(theme.surface_elevated)
-                                                .font_family(MONO_FONT)
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme.text_secondary)
-                                                .child(tag),
-                                        )
+                                    .child(match bpm_tag {
+                                        Some(tag) => div()
+                                            .w(px(64.0))
+                                            .h(px(20.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text_secondary)
+                                            .child(tag)
+                                            .into_any_element(),
+                                        None => div()
+                                            .w(px(64.0))
+                                            .h(px(20.0))
+                                            .flex_shrink_0()
+                                            .into_any_element(),
                                     })
+                                    .child(camelot_key_badge(
+                                        key_slot_id,
+                                        track_key,
+                                        playing_key,
+                                        is_key_hovered,
+                                        theme,
+                                        cx,
+                                    ))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("artist-like-{ix}")))

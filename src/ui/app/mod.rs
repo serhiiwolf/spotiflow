@@ -10,8 +10,8 @@ use crate::bridge::CoreBridge;
 use crate::media_controls::OsMediaControls;
 use crate::models::{
     ArtistAlbumFilter, ArtistProfile, ArtistSummary, AudioOutputDevice, ConnectionState,
-    FeedbackEntry, GenreCluster, HomeMix, HomeMixFilter, NavSection, PlaybackSnapshot, Playlist,
-    SpotifyDevice, TasteSummary, Track, TrackLyrics, UiCommand,
+    FeedbackEntry, GenreCluster, HomeMix, HomeMixFilter, MusicalKey, NavSection, PlaybackSnapshot,
+    Playlist, SpotifyDevice, TasteSummary, Track, TrackLyrics, UiCommand,
 };
 use crate::tray::{SystemTray, TrayCommand};
 use crate::ui::components::UI_FONT;
@@ -178,6 +178,8 @@ pub struct SpotiflowApp {
     pub can_undo_feedback: bool,
     pub live_audio_vibe: Option<(u16, f32)>,
     pub track_bpms: HashMap<String, u16>,
+    pub track_keys: HashMap<String, MusicalKey>,
+    pub hovered_key_slot: Option<gpui::SharedString>,
     pub artist_genres: HashMap<String, GenreCluster>,
     pub taste_summary: Option<TasteSummary>,
     pub overlay_cursor: usize,
@@ -418,6 +420,8 @@ impl SpotiflowApp {
             can_undo_feedback: false,
             live_audio_vibe: None,
             track_bpms: HashMap::new(),
+            track_keys: HashMap::new(),
+            hovered_key_slot: None,
             artist_genres: HashMap::new(),
             taste_summary: None,
             overlay_cursor: 0,

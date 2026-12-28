@@ -30,8 +30,9 @@ use crate::spotify::api::SpotifyWebApi;
 use crate::spotify::auth;
 use crate::spotify::player::{
     fetch_album_tracks_via_librespot, fetch_artist_profile_via_librespot,
-    is_recoverable_player_error, resolve_artist_radio_via_librespot,
-    resolve_radio_mix_via_librespot, NativePlayer, PlayerInternalEvent,
+    fetch_radio_playlist_tracks_via_librespot, is_recoverable_player_error,
+    resolve_artist_radio_via_librespot, resolve_radio_mix_via_librespot, NativePlayer,
+    PlayerInternalEvent,
 };
 use crate::ui::theme::{load_saved_audio_output, save_audio_output_pref};
 use async_channel::{Receiver as EventReceiver, Sender as EventSender};
@@ -127,6 +128,13 @@ async fn run_core_loop(
         .unwrap_or(0);
     let mut home_cache_fresh = false;
 
+    // Unlock tracks already cached in Spotify algorithmic/radio playlists (`37i9d...`)
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(ref mut c) = *guard {
+            let _ = c.backfill_radio_playlists_into_rec_candidates(now_unix);
+        }
+    }
+
     let startup_payload = cache.lock().ok().and_then(|guard| {
         let c = guard.as_ref()?;
         let rec_data = load_rec_data_from_cache(c);
@@ -162,6 +170,11 @@ async fn run_core_loop(
             .filter(|(_, p)| p.bpm >= 50.0)
             .map(|(uri, p)| (uri.clone(), p.bpm.round() as u16))
             .collect();
+        let track_keys: Vec<(String, crate::models::MusicalKey)> = rec_data
+            .audio_profiles
+            .iter()
+            .filter_map(|(uri, p)| p.musical_key.map(|k| (uri.clone(), k)))
+            .collect();
         let artist_genres = rec_data.resolved_artist_clusters(unix_now());
 
         Some((
@@ -171,6 +184,7 @@ async fn run_core_loop(
             liked_out,
             startup_recent,
             track_bpms,
+            track_keys,
             artist_genres,
         ))
     });
@@ -182,6 +196,7 @@ async fn run_core_loop(
         liked_out,
         startup_recent,
         track_bpms,
+        track_keys,
         artist_genres,
     )) = startup_payload
     {
@@ -226,10 +241,11 @@ async fn run_core_loop(
                 .send(CoreEvent::RecentTracksLoaded(startup_recent))
                 .await;
         }
-        if !track_bpms.is_empty() || !artist_genres.is_empty() {
+        if !track_bpms.is_empty() || !track_keys.is_empty() || !artist_genres.is_empty() {
             let _ = event_tx
                 .send(CoreEvent::TrackMetadataSynced {
                     track_bpms,
+                    track_keys,
                     artist_genres,
                 })
                 .await;
@@ -247,22 +263,74 @@ async fn run_core_loop(
         45,
     );
 
-    // Background BPM/energy enrichment via ReccoBeats API (batch Spotify IDs) -> Deezer API fallback
+    // Background BPM/energy enrichment via ReccoBeats API (batch Spotify IDs) -> Deezer API fallback.
+    // Filter out already API-verified tracks FIRST and interleave unplayed discovery candidates
+    // 50/50 with library tracks so candidates are never starved behind Liked Songs.
     {
         let startup_tracks: Vec<Track> = if let Ok(guard) = cache.lock() {
             guard
                 .as_ref()
                 .map(|c| {
                     let rec = load_rec_data_from_cache(c);
+                    let existing_api_uris: HashSet<String> = rec
+                        .audio_profiles
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.sample_count >= MetadataCache::API_PROFILE_SAMPLE_COUNT
+                                && p.bpm >= 40.0
+                                && p.musical_key.is_some()
+                        })
+                        .map(|(uri, _)| uri.clone())
+                        .collect();
+                    let played_uris: HashSet<String> = rec
+                        .history
+                        .iter()
+                        .map(|h| h.track.uri.clone())
+                        .collect();
+                    let liked_uris: HashSet<String> =
+                        rec.liked_tracks.iter().map(|t| t.uri.clone()).collect();
+
                     let mut seen = HashSet::new();
-                    rec.top_tracks
+                    let unprofiled_candidates: Vec<Track> = rec
+                        .candidates
+                        .into_iter()
+                        .map(|(t, _, _)| t)
+                        .filter(|t| {
+                            !existing_api_uris.contains(&t.uri)
+                                && !liked_uris.contains(&t.uri)
+                                && !played_uris.contains(&t.uri)
+                                && seen.insert(t.uri.clone())
+                        })
+                        .take(120)
+                        .collect();
+                    let unprofiled_library: Vec<Track> = rec
+                        .top_tracks
                         .into_iter()
                         .chain(rec.recent_tracks)
                         .chain(rec.liked_tracks)
-                        .chain(rec.candidates.into_iter().map(|(t, _, _)| t))
-                        .filter(|t| seen.insert(t.uri.clone()))
-                        .take(240)
-                        .collect()
+                        .filter(|t| {
+                            !existing_api_uris.contains(&t.uri) && seen.insert(t.uri.clone())
+                        })
+                        .take(120)
+                        .collect();
+
+                    let mut out = Vec::with_capacity(
+                        unprofiled_candidates.len() + unprofiled_library.len(),
+                    );
+                    let mut c_iter = unprofiled_candidates.into_iter();
+                    let mut l_iter = unprofiled_library.into_iter();
+                    loop {
+                        match (c_iter.next(), l_iter.next()) {
+                            (Some(c), Some(l)) => {
+                                out.push(c);
+                                out.push(l);
+                            }
+                            (Some(c), None) => out.push(c),
+                            (None, Some(l)) => out.push(l),
+                            (None, None) => break,
+                        }
+                    }
+                    out
                 })
                 .unwrap_or_default()
         } else {
@@ -296,7 +364,14 @@ async fn run_core_loop(
     let mut autoplay_in_flight = false;
     let mut autoplay_gen: u64 = 0;
     let mut autoplay_in_flight_gen: Option<u64> = None;
+    let mut queue_hydrate_gen: u64 = 0;
+    let mut queue_hydrating = false;
+    let mut hydrate_track_changed = false;
+    let mut rec_rotation_salt: u64 = 0;
+    let mut session_played_uris: Vec<String> = Vec::new();
     let (autoplay_tx, mut autoplay_rx) = mpsc::unbounded_channel::<(String, Vec<Track>)>();
+    let (queue_hydrate_tx, mut queue_hydrate_rx) =
+        mpsc::unbounded_channel::<(u64, Vec<Track>)>();
     let mut staged_autoplay: Vec<Track> = Vec::new();
     let mut user_queued: Vec<Track> = Vec::new();
     let mut queue_reordered: bool = false;
@@ -399,6 +474,7 @@ async fn run_core_loop(
                                     cover_http.clone(),
                                     cover_sem.clone(),
                                     in_flight_covers.clone(),
+                                    in_flight_bpm.clone(),
                                     event_tx.clone(),
                                     home_gen.clone(),
                                     false,
@@ -476,6 +552,7 @@ async fn run_core_loop(
                                                     treble: pt,
                                                     sample_count: pcnt.min(MetadataCache::API_PROFILE_SAMPLE_COUNT - 1),
                                                     updated_at: unix_now(),
+                                                    musical_key: None,
                                                 });
                                             }
                                         }
@@ -547,6 +624,7 @@ async fn run_core_loop(
                                 cover_http.clone(),
                                 cover_sem.clone(),
                                 in_flight_covers.clone(),
+                                in_flight_bpm.clone(),
                                 event_tx.clone(),
                                 home_gen.clone(),
                                 false,
@@ -555,6 +633,22 @@ async fn run_core_loop(
                         }
                         Err(e) => {
                             let _ = event_tx.send(CoreEvent::ErrorMessage(e.to_string())).await;
+                        }
+                    }
+                }
+                continue;
+            }
+            maybe_hydrated = queue_hydrate_rx.recv() => {
+                if let Some((gen_id, tracks)) = maybe_hydrated {
+                    if gen_id == queue_hydrate_gen {
+                        queue_hydrating = false;
+                        if !tracks.is_empty() {
+                            if let Some(ref p) = player {
+                                let snap = p
+                                    .replace_queue_state(tracks, hydrate_track_changed)
+                                    .await;
+                                let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
+                            }
                         }
                     }
                 }
@@ -608,6 +702,9 @@ async fn run_core_loop(
                             if player.as_ref().map(|p| p.conn_id()) != Some(ev_conn_id) {
                                 continue;
                             }
+                            if queue_hydrating {
+                                hydrate_track_changed = true;
+                            }
                             let now_s = unix_now();
                             // 1. Finalize previous track history + passive audio profile + live Recent sync
                             if let Some((prev_track, timer)) = active_track_started.take() {
@@ -636,6 +733,12 @@ async fn run_core_loop(
                             // Remove played track from user_queued / staged_autoplay if it came from there
                             user_queued.retain(|t| t.uri != new_track.uri);
                             staged_autoplay.retain(|t| t.uri != new_track.uri);
+                            if session_played_uris.last().map(String::as_str) != Some(new_track.uri.as_str()) {
+                                session_played_uris.push(new_track.uri.clone());
+                                if session_played_uris.len() > 120 {
+                                    session_played_uris.remove(0);
+                                }
+                            }
                             if active_track_started.is_none() {
                                 active_track_started = Some((new_track.clone(), ActiveTrackTimer::new(now_s)));
                             }
@@ -669,7 +772,11 @@ async fn run_core_loop(
                             );
 
                             // 2. Check Autoplay low-watermark (remaining <= 2 tracks in queue)
-                            if autoplay_enabled && !autoplay_in_flight && resume.repeat_mode == RepeatMode::Off {
+                            if autoplay_enabled
+                                && !autoplay_in_flight
+                                && !queue_hydrating
+                                && resume.repeat_mode == RepeatMode::Off
+                            {
                                 if let Some(ref p) = player {
                                     let snap = p.snapshot().await;
                                     let remaining = snap
@@ -687,11 +794,18 @@ async fn run_core_loop(
                                             .queue
                                             .iter()
                                             .map(|t| t.uri.clone())
+                                            .chain(session_played_uris.iter().cloned())
                                             .chain(std::iter::once(new_track.uri.clone()))
                                             .collect();
+                                        let recent_uris = collect_autoplay_recent_uris(
+                                            &session_played_uris,
+                                            &snap.queue,
+                                            &cache,
+                                        );
                                         spawn_autoplay_fetch(
                                             seed,
                                             exclude,
+                                            recent_uris,
                                             Some(p.session()),
                                             web_api.clone(),
                                             cache.clone(),
@@ -912,6 +1026,7 @@ async fn run_core_loop(
                                     cover_http.clone(),
                                     cover_sem.clone(),
                                     in_flight_covers.clone(),
+                                    in_flight_bpm.clone(),
                                     event_tx.clone(),
                                     home_gen.clone(),
                                     false,
@@ -1007,6 +1122,9 @@ async fn run_core_loop(
                 queue_reordered = false;
                 user_queued.clear();
                 staged_autoplay.clear();
+                autoplay_gen = autoplay_gen.wrapping_add(1);
+                queue_hydrate_gen = queue_hydrate_gen.wrapping_add(1);
+                queue_hydrating = false;
                 ensure_player_ready(
                     &config,
                     &event_tx,
@@ -1078,6 +1196,10 @@ async fn run_core_loop(
                 queue_reordered = false;
                 user_queued.clear();
                 staged_autoplay.clear();
+                autoplay_gen = autoplay_gen.wrapping_add(1);
+                queue_hydrate_gen = queue_hydrate_gen.wrapping_add(1);
+                queue_hydrating = false;
+                hydrate_track_changed = false;
                 if uri.starts_with("rec:") {
                     let now_s = unix_now();
                     let cur_track = if let Some(ref p) = player {
@@ -1094,6 +1216,7 @@ async fn run_core_loop(
                         cur_vibe,
                         25,
                         false,
+                        rec_rotation_salt,
                     );
                     if tracks.is_empty() {
                         let _ = event_tx
@@ -1156,6 +1279,7 @@ async fn run_core_loop(
                 )
                 .await;
                 if let Some(ref p) = player {
+                    let mut play_ok = false;
                     if let Err(e) = p.play_uri(&uri) {
                         if is_recoverable_player_error(&e) {
                             warn!("PlayUri hit dead channel ({e}); reconnecting and retrying");
@@ -1164,7 +1288,7 @@ async fn run_core_loop(
                                 &config,
                                 &event_tx,
                                 &viz_tap,
-                    &audio_output,
+                                &audio_output,
                                 &mut player,
                                 &mut resume,
                                 conn_seq,
@@ -1181,6 +1305,7 @@ async fn run_core_loop(
                                             .await;
                                     } else {
                                         resume.needs_reload_on_play = false;
+                                        play_ok = true;
                                     }
                                 }
                             } else {
@@ -1191,16 +1316,108 @@ async fn run_core_loop(
                         }
                     } else {
                         resume.needs_reload_on_play = false;
-                        // If playing a cached playlist URI (e.g. Home Radio Mix), hydrate Queue immediately
-                        if let Some(pl_id) = uri.strip_prefix("spotify:playlist:") {
-                            let cached_pl_tracks = cache
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.as_ref().and_then(|c| c.load_tracks(&format!("playlist:{pl_id}")).ok()))
-                                .unwrap_or_default();
-                            if !cached_pl_tracks.is_empty() {
-                                let snap = p.replace_queue_state(cached_pl_tracks).await;
-                                let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
+                        play_ok = true;
+                    }
+
+                    if play_ok {
+                        if let Some(ref active_p) = player {
+                            if let Some(pl_id) = uri.strip_prefix("spotify:playlist:") {
+                                let cache_key = format!("playlist:{pl_id}");
+                                let cached_pl_tracks = cache
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().and_then(|c| c.load_tracks(&cache_key).ok()))
+                                    .unwrap_or_default();
+                                if !cached_pl_tracks.is_empty() {
+                                    spawn_bpm_enrichment(
+                                        cached_pl_tracks.iter().take(40).cloned().collect(),
+                                        cache.clone(),
+                                        cover_http.clone(),
+                                        in_flight_bpm.clone(),
+                                        event_tx.clone(),
+                                        false,
+                                    );
+                                    let snap = active_p
+                                        .replace_queue_state(cached_pl_tracks, false)
+                                        .await;
+                                    let _ = event_tx.send(CoreEvent::PlaybackUpdated(snap)).await;
+                                } else {
+                                    // Uncached playlist (e.g. fresh Track/Artist Radio): resolve full
+                                    // tracklist in background via librespot so Queue shows all ~50 tracks.
+                                    queue_hydrating = true;
+                                    let my_gen = queue_hydrate_gen;
+                                    let sess = active_p.session();
+                                    let pl_id_owned = pl_id.to_string();
+                                    let pl_uri_owned = uri.clone();
+                                    let cache_c = cache.clone();
+                                    let http_c = cover_http.clone();
+                                    let bpm_inflight_c = in_flight_bpm.clone();
+                                    let tx_ev = event_tx.clone();
+                                    let hydrate_tx = queue_hydrate_tx.clone();
+                                    tokio::spawn(async move {
+                                        let tracks = fetch_radio_playlist_tracks_via_librespot(
+                                            &sess,
+                                            &pl_id_owned,
+                                            50,
+                                        )
+                                        .await;
+                                        if !tracks.is_empty() {
+                                            if let Ok(mut guard) = cache_c.lock() {
+                                                if let Some(ref mut c) = *guard {
+                                                    let _ = c.save_tracks(&cache_key, &tracks);
+                                                    if pl_id_owned.starts_with("37i9d") {
+                                                        let _ = c.save_rec_candidates(
+                                                            &pl_uri_owned,
+                                                            "spotify_radio_playlist",
+                                                            &tracks,
+                                                            unix_now(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            spawn_bpm_enrichment(
+                                                tracks.iter().take(40).cloned().collect(),
+                                                cache_c,
+                                                http_c,
+                                                bpm_inflight_c,
+                                                tx_ev,
+                                                false,
+                                            );
+                                        }
+                                        let _ = hydrate_tx.send((my_gen, tracks));
+                                    });
+                                }
+                            } else if let Some(al_id) = uri.strip_prefix("spotify:album:") {
+                                queue_hydrating = true;
+                                let my_gen = queue_hydrate_gen;
+                                let sess = active_p.session();
+                                let al_id_owned = al_id.to_string();
+                                let cache_c = cache.clone();
+                                let http_c = cover_http.clone();
+                                let bpm_inflight_c = in_flight_bpm.clone();
+                                let tx_ev = event_tx.clone();
+                                let hydrate_tx = queue_hydrate_tx.clone();
+                                tokio::spawn(async move {
+                                    let tracks = fetch_album_tracks_via_librespot(
+                                        &sess,
+                                        &al_id_owned,
+                                        "",
+                                        None,
+                                    )
+                                    .await
+                                    .unwrap_or_default();
+                                    if !tracks.is_empty() {
+                                        spawn_bpm_enrichment(
+                                            tracks.iter().take(40).cloned().collect(),
+                                            cache_c,
+                                            http_c,
+                                            bpm_inflight_c,
+                                            tx_ev,
+                                            false,
+                                        );
+                                    }
+                                    let _ = hydrate_tx.send((my_gen, tracks));
+                                });
                             }
                         }
                     }
@@ -1705,14 +1922,25 @@ async fn run_core_loop(
                     if let Some(seed) = seed_opt {
                         autoplay_in_flight = true;
                         autoplay_in_flight_gen = Some(autoplay_gen);
-                        let exclude: HashSet<String> = if let Some(ref p) = player {
-                            p.snapshot().await.queue.into_iter().map(|t| t.uri).collect()
+                        let queue_tracks = if let Some(ref p) = player {
+                            p.snapshot().await.queue
                         } else {
-                            HashSet::new()
+                            Vec::new()
                         };
+                        let exclude: HashSet<String> = queue_tracks
+                            .iter()
+                            .map(|t| t.uri.clone())
+                            .chain(session_played_uris.iter().cloned())
+                            .collect();
+                        let recent_uris = collect_autoplay_recent_uris(
+                            &session_played_uris,
+                            &queue_tracks,
+                            &cache,
+                        );
                         spawn_autoplay_fetch(
                             seed,
                             exclude,
+                            recent_uris,
                             player.as_ref().filter(|p| p.is_alive()).map(|p| p.session()),
                             web_api.clone(),
                             cache.clone(),
@@ -1878,6 +2106,7 @@ async fn run_core_loop(
                     cur_vibe,
                     25,
                     force_regen,
+                    rec_rotation_salt,
                 );
 
                 if tracks.is_empty() {
@@ -2128,6 +2357,7 @@ async fn run_core_loop(
                         cur_vibe,
                         25,
                         false,
+                        rec_rotation_salt,
                     );
                     spawn_bpm_enrichment(
                         tracks.clone(),
@@ -2197,6 +2427,7 @@ async fn run_core_loop(
 
             UiCommand::LoadHomeMixes { force_refresh } => {
                 if force_refresh {
+                    rec_rotation_salt = rec_rotation_salt.wrapping_add(1);
                     if let Ok(mut guard) = cache.lock() {
                         if let Some(ref mut c) = *guard {
                             let _ = c.clear_rec_playlist_snapshots(None);
@@ -2237,6 +2468,7 @@ async fn run_core_loop(
                         cover_http.clone(),
                         cover_sem.clone(),
                         in_flight_covers.clone(),
+                        in_flight_bpm.clone(),
                         event_tx.clone(),
                         home_gen.clone(),
                         force_refresh,
@@ -2465,6 +2697,8 @@ async fn run_core_loop(
                     let http_c = cover_http.clone();
                     let sem_c = cover_sem.clone();
                     let inflight_c = in_flight_covers.clone();
+                    let cache_c = cache.clone();
+                    let bpm_inflight_c = in_flight_bpm.clone();
                     tokio::spawn(async move {
                         match api_clone.search_with_artists(&trimmed).await {
                             Ok(output) => {
@@ -2484,10 +2718,20 @@ async fn run_core_loop(
                                     spawn_cover_prefetch(
                                         urls,
                                         covers_dir,
-                                        http_c,
+                                        http_c.clone(),
                                         sem_c,
                                         inflight_c,
                                         tx.clone(),
+                                    );
+                                }
+                                if !output.tracks.is_empty() {
+                                    spawn_bpm_enrichment(
+                                        output.tracks.iter().take(40).cloned().collect(),
+                                        cache_c,
+                                        http_c,
+                                        bpm_inflight_c,
+                                        tx.clone(),
+                                        false,
                                     );
                                 }
                                 let _ = tx
@@ -2524,6 +2768,8 @@ async fn run_core_loop(
                 let http_c = cover_http.clone();
                 let sem_c = cover_sem.clone();
                 let inflight_c = in_flight_covers.clone();
+                let cache_c = cache.clone();
+                let bpm_inflight_c = in_flight_bpm.clone();
                 tokio::spawn(async move {
                     let mut profile = if let Some(ref sess) = sess_opt {
                         fetch_artist_profile_via_librespot(sess, &artist).await
@@ -2569,10 +2815,20 @@ async fn run_core_loop(
                         spawn_cover_prefetch(
                             urls,
                             covers_dir,
-                            http_c,
+                            http_c.clone(),
                             sem_c,
                             inflight_c,
                             tx.clone(),
+                        );
+                    }
+                    if !profile.top_tracks.is_empty() {
+                        spawn_bpm_enrichment(
+                            profile.top_tracks.clone(),
+                            cache_c,
+                            http_c,
+                            bpm_inflight_c,
+                            tx.clone(),
+                            false,
                         );
                     }
 
@@ -2916,6 +3172,8 @@ async fn run_core_loop(
                 let http_c = cover_http.clone();
                 let sem_c = cover_sem.clone();
                 let inflight_c = in_flight_covers.clone();
+                let cache_c = cache.clone();
+                let bpm_inflight_c = in_flight_bpm.clone();
                 tokio::spawn(async move {
                     let mut tracks = Vec::new();
                     if let Some(ref sess) = sess_opt {
@@ -2953,7 +3211,24 @@ async fn run_core_loop(
                         .take(4)
                         .collect();
                     if !urls.is_empty() {
-                        spawn_cover_prefetch(urls, covers_dir, http_c, sem_c, inflight_c, tx.clone());
+                        spawn_cover_prefetch(
+                            urls,
+                            covers_dir,
+                            http_c.clone(),
+                            sem_c,
+                            inflight_c,
+                            tx.clone(),
+                        );
+                    }
+                    if !tracks.is_empty() {
+                        spawn_bpm_enrichment(
+                            tracks.iter().take(40).cloned().collect(),
+                            cache_c,
+                            http_c,
+                            bpm_inflight_c,
+                            tx.clone(),
+                            false,
+                        );
                     }
                     let _ = tx
                         .send(CoreEvent::AlbumTracksLoaded { album_id, tracks })
@@ -2982,6 +3257,8 @@ async fn run_core_loop(
                 let http_c = cover_http.clone();
                 let sem_c = cover_sem.clone();
                 let inflight_c = in_flight_covers.clone();
+                let cache_c = cache.clone();
+                let bpm_inflight_c = in_flight_bpm.clone();
                 tokio::spawn(async move {
                     let Some(api) = api_opt else {
                         let _ = tx
@@ -3044,7 +3321,24 @@ async fn run_core_loop(
                         }
                     }
                     if !urls.is_empty() {
-                        spawn_cover_prefetch(urls, covers_dir, http_c, sem_c, inflight_c, tx.clone());
+                        spawn_cover_prefetch(
+                            urls,
+                            covers_dir,
+                            http_c.clone(),
+                            sem_c,
+                            inflight_c,
+                            tx.clone(),
+                        );
+                    }
+                    if !profile.top_tracks.is_empty() {
+                        spawn_bpm_enrichment(
+                            profile.top_tracks.clone(),
+                            cache_c,
+                            http_c,
+                            bpm_inflight_c,
+                            tx.clone(),
+                            false,
+                        );
                     }
                     let _ = tx.send(CoreEvent::ArtistProfileLoaded(profile)).await;
                 });
@@ -3061,11 +3355,15 @@ async fn run_core_loop(
                 autoplay_gen = autoplay_gen.wrapping_add(1);
                 autoplay_in_flight = false;
                 autoplay_in_flight_gen = None;
+                queue_hydrate_gen = queue_hydrate_gen.wrapping_add(1);
+                queue_hydrating = false;
                 viz_tap.reset_passive_profile();
                 viz_tap.reset();
                 queue_reordered = false;
                 active_track_started = None;
                 last_completed_seeds.clear();
+                session_played_uris.clear();
+                rec_rotation_salt = 0;
                 resume = PlaybackResumeState::default();
                 user_queued.clear();
                 staged_autoplay.clear();
@@ -3310,6 +3608,49 @@ async fn run_core_loop(
             }
         }
     }
+}
+
+/// Collects up to 40 deduplicated recent track URIs (most recent first) from the current
+/// session, active queue, and SQLite play history to pass to Spotify's native Autoplay API.
+fn collect_autoplay_recent_uris(
+    session_played: &[String],
+    queue: &[Track],
+    cache: &SharedCache,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(40);
+    for uri in session_played.iter().rev() {
+        if out.len() >= 40 {
+            return out;
+        }
+        if uri.starts_with("spotify:track:") && seen.insert(uri.clone()) {
+            out.push(uri.clone());
+        }
+    }
+    for t in queue {
+        if out.len() >= 40 {
+            return out;
+        }
+        if t.uri.starts_with("spotify:track:") && seen.insert(t.uri.clone()) {
+            out.push(t.uri.clone());
+        }
+    }
+    if let Ok(guard) = cache.lock() {
+        if let Some(ref c) = *guard {
+            if let Ok(hist) = c.load_play_history(40) {
+                for h in hist {
+                    if out.len() >= 40 {
+                        break;
+                    }
+                    if h.track.uri.starts_with("spotify:track:") && seen.insert(h.track.uri.clone())
+                    {
+                        out.push(h.track.uri);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

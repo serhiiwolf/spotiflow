@@ -438,12 +438,16 @@ impl SpotiflowApp {
             }
             CoreEvent::TrackMetadataSynced {
                 track_bpms,
+                track_keys,
                 artist_genres,
             } => {
                 for (uri, bpm) in track_bpms {
                     if bpm >= 50 {
                         self.track_bpms.insert(uri, bpm);
                     }
+                }
+                for (uri, key) in track_keys {
+                    self.track_keys.insert(uri, key);
                 }
                 for (artist_key, cluster) in artist_genres {
                     if cluster != GenreCluster::Unknown {

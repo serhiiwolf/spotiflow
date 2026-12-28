@@ -29,7 +29,10 @@ use librespot::{
         mixer::{self, MixerConfig},
         player::{Player, PlayerEvent},
     },
+    protocol::autoplay_context_request::AutoplayContextRequest,
 };
+use rand::seq::SliceRandom;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -572,16 +575,13 @@ impl NativePlayer {
         snap.clone()
     }
 
-    pub async fn replace_queue_state(&self, tracks: Vec<Track>) -> PlaybackSnapshot {
+    pub async fn replace_queue_state(
+        &self,
+        tracks: Vec<Track>,
+        preserve_current_if_missing: bool,
+    ) -> PlaybackSnapshot {
         let mut snap = self.state.lock().await;
-        if !tracks.is_empty() {
-            let pos = snap
-                .current_track
-                .as_ref()
-                .and_then(|cur| find_queue_index(&tracks, None, cur));
-            snap.queue = tracks;
-            snap.queue_index = pos.or(Some(0));
-        }
+        apply_replace_queue(&mut snap, tracks, preserve_current_if_missing);
         snap.clone()
     }
 
@@ -1095,6 +1095,60 @@ fn strip_html_entities(input: &str) -> String {
         .to_string()
 }
 
+/// Resolves a list of Spotify track URIs in bounded concurrent chunks while preserving order.
+async fn resolve_track_uris_chunked(
+    session: &Session,
+    uris: Vec<SpotifyUri>,
+    chunk_size: usize,
+) -> Vec<Track> {
+    let mut out = Vec::with_capacity(uris.len());
+    for chunk in uris.chunks(chunk_size.max(1)) {
+        let mut set = JoinSet::new();
+        for (idx, uri) in chunk.iter().cloned().enumerate() {
+            let sess = session.clone();
+            set.spawn(async move { (idx, resolve_single_uri(&sess, &uri).await) });
+        }
+        let mut ordered = Vec::with_capacity(chunk.len());
+        while let Some(joined) = set.join_next().await {
+            if let Ok(pair) = joined {
+                ordered.push(pair);
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        out.extend(ordered.into_iter().filter_map(|(_, t)| t));
+    }
+    out
+}
+
+/// Resolves up to `max_tracks` tracks from an already-known Spotify playlist ID via `librespot`.
+pub async fn fetch_radio_playlist_tracks_via_librespot(
+    session: &Session,
+    playlist_id: &str,
+    max_tracks: usize,
+) -> Vec<Track> {
+    let Ok(pl_sp_id) = SpotifyId::from_base62(playlist_id) else {
+        return Vec::new();
+    };
+    let pl_uri = SpotifyUri::Playlist {
+        user: None,
+        id: pl_sp_id,
+    };
+    let Ok(pl) = LibrespotPlaylist::get(session, &pl_uri).await else {
+        return Vec::new();
+    };
+
+    let uris: Vec<SpotifyUri> = pl
+        .contents
+        .items
+        .iter()
+        .map(|it| it.id.clone())
+        .filter(|u| matches!(u, SpotifyUri::Track { .. }))
+        .take(max_tracks)
+        .collect();
+
+    resolve_track_uris_chunked(session, uris, 16).await
+}
+
 /// Resolves up to `max_tracks` tracks from Spotify's personalized `spclient` radio
 /// (`/inspiredby-mix/v2/seed_to_playlist/...`) for a given seed track.
 pub async fn fetch_radio_tracks_via_librespot(
@@ -1119,39 +1173,233 @@ pub async fn fetch_radio_tracks_via_librespot(
     let Some(playlist_id) = extract_first_playlist_id(raw_json) else {
         return Vec::new();
     };
-    let Ok(pl_sp_id) = SpotifyId::from_base62(&playlist_id) else {
-        return Vec::new();
-    };
-    let pl_uri = SpotifyUri::Playlist {
-        user: None,
-        id: pl_sp_id,
-    };
-    let Ok(pl) = LibrespotPlaylist::get(session, &pl_uri).await else {
-        return Vec::new();
-    };
+    fetch_radio_playlist_tracks_via_librespot(session, &playlist_id, max_tracks).await
+}
 
-    let uris: Vec<SpotifyUri> = pl
-        .contents
-        .items
-        .iter()
-        .map(|it| it.id.clone())
-        .filter(|u| matches!(u, SpotifyUri::Track { .. }))
-        .take(max_tracks)
-        .collect();
-
-    let mut set = JoinSet::new();
-    for (idx, uri) in uris.into_iter().enumerate() {
-        let sess = session.clone();
-        set.spawn(async move { (idx, resolve_single_uri(&sess, &uri).await) });
+/// Fetches fresh autoplay continuation tracks via Spotify's native `/context-resolve/v1/autoplay`
+/// endpoint, passing `recent_track_uris` so Spotify actively avoids repeating recent songs.
+pub async fn fetch_autoplay_tracks_via_librespot(
+    session: &Session,
+    context_uri: &str,
+    recent_track_uris: &[String],
+    max_tracks: usize,
+) -> Vec<Track> {
+    if context_uri.is_empty() || max_tracks == 0 {
+        return Vec::new();
     }
-    let mut ordered = Vec::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok(pair) = joined {
-            ordered.push(pair);
+    let req = AutoplayContextRequest {
+        context_uri: Some(context_uri.to_string()),
+        recent_track_uri: recent_track_uris.iter().take(40).cloned().collect(),
+        ..Default::default()
+    };
+    let Ok(ctx) = session.spclient().get_autoplay_context(&req).await else {
+        return Vec::new();
+    };
+
+    let recent_set: HashSet<&str> = recent_track_uris.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut track_uris = Vec::new();
+
+    for page in &ctx.pages {
+        for item in &page.tracks {
+            let Some(uri_str) = item.uri.as_deref() else {
+                continue;
+            };
+            if recent_set.contains(uri_str) || !seen.insert(uri_str.to_string()) {
+                continue;
+            }
+            if let Some(id_str) = uri_str.strip_prefix("spotify:track:") {
+                if let Ok(sp_id) = SpotifyId::from_base62(id_str) {
+                    track_uris.push(SpotifyUri::Track { id: sp_id });
+                    if track_uris.len() >= max_tracks {
+                        break;
+                    }
+                }
+            }
+        }
+        if track_uris.len() >= max_tracks {
+            break;
         }
     }
-    ordered.sort_by_key(|(idx, _)| *idx);
-    ordered.into_iter().filter_map(|(_, t)| t).collect()
+
+    if track_uris.is_empty() {
+        return Vec::new();
+    }
+    resolve_track_uris_chunked(session, track_uris, 16).await
+}
+
+/// Picks a balanced spread of an artist's top tracks (signature hits + deeper catalog picks)
+/// instead of always returning only track #1.
+pub(crate) fn pick_diverse_artist_track_indices(len: usize, limit: usize) -> Vec<usize> {
+    if len == 0 || limit == 0 {
+        return Vec::new();
+    }
+    let preferred = [0usize, 2, 5, 1, 4, 7, 3, 6, 8, 9];
+    let mut out = Vec::with_capacity(limit.min(len));
+    for idx in preferred {
+        if idx < len {
+            out.push(idx);
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+    for idx in 10..len {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(idx);
+    }
+    out
+}
+
+/// Walks Spotify's native Related Artists graph (`LibrespotArtist::get` -> `meta.related`) from
+/// `seed_artist_ids`, prioritizes artists outside `skip_artist_keys`, and resolves up to
+/// `tracks_per_artist` tracks for each discovered neighbor. Returns `(Track, seed_artist_uri)`.
+pub async fn fetch_related_artist_tracks_via_librespot(
+    session: &Session,
+    seed_artist_ids: &[String],
+    skip_artist_keys: &HashSet<String>,
+    max_related_artists: usize,
+    tracks_per_artist: usize,
+) -> Vec<(Track, String)> {
+    if seed_artist_ids.is_empty() || max_related_artists == 0 || tracks_per_artist == 0 {
+        return Vec::new();
+    }
+
+    // 1. Fetch seed artist graphs in bounded batches of 4
+    let mut novel_neighbors: Vec<(SpotifyUri, String)> = Vec::new();
+    let mut fallback_neighbors: Vec<(SpotifyUri, String)> = Vec::new();
+    let mut seen_rel_uris: HashSet<String> = seed_artist_ids
+        .iter()
+        .map(|id| format!("spotify:artist:{id}"))
+        .collect();
+
+    for chunk in seed_artist_ids.chunks(4) {
+        let mut set = JoinSet::new();
+        for artist_id in chunk {
+            let Ok(sp_id) = SpotifyId::from_base62(artist_id) else {
+                continue;
+            };
+            let seed_uri = SpotifyUri::Artist { id: sp_id };
+            let seed_uri_str = format!("spotify:artist:{artist_id}");
+            let sess = session.clone();
+            set.spawn(async move {
+                let meta = LibrespotArtist::get(&sess, &seed_uri).await.ok()?;
+                Some((seed_uri_str, meta.related.0))
+            });
+        }
+
+        while let Some(res) = set.join_next().await {
+            let Ok(Some((seed_uri_str, related))) = res else {
+                continue;
+            };
+            for rel in related {
+                let Ok(rel_uri_str) = rel.id.to_uri() else {
+                    continue;
+                };
+                if !seen_rel_uris.insert(rel_uri_str) {
+                    continue;
+                }
+                let name_key = rel.name.trim().to_lowercase();
+                if !name_key.is_empty() && skip_artist_keys.contains(&name_key) {
+                    fallback_neighbors.push((rel.id, seed_uri_str.clone()));
+                } else {
+                    novel_neighbors.push((rel.id, seed_uri_str.clone()));
+                }
+            }
+        }
+    }
+
+    // Rotate neighbor order each refresh so repeated refreshes explore different branches
+    {
+        let mut rng = rand::thread_rng();
+        novel_neighbors.shuffle(&mut rng);
+        fallback_neighbors.shuffle(&mut rng);
+    }
+
+    let mut chosen: Vec<(SpotifyUri, String)> = novel_neighbors
+        .into_iter()
+        .take(max_related_artists)
+        .collect();
+    if chosen.len() < max_related_artists {
+        let rem = max_related_artists - chosen.len();
+        chosen.extend(fallback_neighbors.into_iter().take(rem));
+    }
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Fetch each neighbor's top tracks and pick a spread of hits + deeper cuts
+    let mut track_requests: Vec<(SpotifyUri, String)> = Vec::new();
+    let mut seen_tracks: HashSet<String> = HashSet::new();
+    for chunk in chosen.chunks(4) {
+        let mut set = JoinSet::new();
+        for (rel_uri, seed_uri_str) in chunk {
+            let sess = session.clone();
+            let rel_u = rel_uri.clone();
+            let seed_s = seed_uri_str.clone();
+            set.spawn(async move {
+                let meta = LibrespotArtist::get(&sess, &rel_u).await.ok()?;
+                let name_key = meta.name.trim().to_lowercase();
+                let buckets: Vec<(String, Vec<SpotifyUri>)> = meta
+                    .top_tracks
+                    .0
+                    .iter()
+                    .map(|b| (b.country.clone(), b.tracks.0.clone()))
+                    .collect();
+                let top = select_country_top_tracks(&buckets);
+                Some((name_key, top, seed_s))
+            });
+        }
+
+        while let Some(res) = set.join_next().await {
+            let Ok(Some((name_key, top, seed_s))) = res else {
+                continue;
+            };
+            if !name_key.is_empty() && skip_artist_keys.contains(&name_key) && chosen.len() > 4 {
+                continue;
+            }
+            for idx in pick_diverse_artist_track_indices(top.len(), tracks_per_artist) {
+                let uri = &top[idx];
+                if let Ok(u_str) = uri.to_uri() {
+                    if seen_tracks.insert(u_str) {
+                        track_requests.push((uri.clone(), seed_s.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if track_requests.is_empty() {
+        return Vec::new();
+    }
+
+    // 3. Resolve full track metadata in bounded batches of 16
+    let mut out = Vec::with_capacity(track_requests.len());
+    for chunk in track_requests.chunks(16) {
+        let mut set = JoinSet::new();
+        for (idx, (uri, seed_s)) in chunk.iter().enumerate() {
+            let sess = session.clone();
+            let u = uri.clone();
+            let s = seed_s.clone();
+            set.spawn(async move { (idx, resolve_single_uri(&sess, &u).await, s) });
+        }
+        let mut ordered = Vec::with_capacity(chunk.len());
+        while let Some(joined) = set.join_next().await {
+            if let Ok(triple) = joined {
+                ordered.push(triple);
+            }
+        }
+        ordered.sort_by_key(|(idx, _, _)| *idx);
+        for (_, track_opt, seed_s) in ordered {
+            if let Some(track) = track_opt {
+                out.push((track, seed_s));
+            }
+        }
+    }
+
+    out
 }
 
 /// Fetches ALL tracks of ANY playlist (including Spotify editorial / third-party 403 playlists)
@@ -1662,6 +1910,82 @@ mod tests {
         assert_eq!(strip_html_entities("Rock < Pop &amp; Jazz"), "Rock < Pop & Jazz");
         assert_eq!(strip_html_entities("A < B <a href=\"x\">ok</a>"), "A < B ok");
         assert_eq!(strip_html_entities("A > B"), "A > B");
+    }
+
+    #[test]
+    fn pick_diverse_artist_track_indices_spreads_across_catalog() {
+        assert_eq!(super::pick_diverse_artist_track_indices(10, 3), vec![0, 2, 5]);
+        assert_eq!(super::pick_diverse_artist_track_indices(2, 3), vec![0, 1]);
+        assert!(super::pick_diverse_artist_track_indices(0, 3).is_empty());
+    }
+
+    #[test]
+    fn replace_queue_preserves_playing_track_when_hydrating_radio() {
+        let seed = sample_track("seed", "Seed Track", "Artist A", 200_000);
+        let t1 = sample_track("r1", "Radio 1", "Artist B", 210_000);
+        let t2 = sample_track("r2", "Radio 2", "Artist C", 220_000);
+
+        // Case 1: current track is inside hydrated radio list -> selects its exact index
+        let mut snap = PlaybackSnapshot {
+            current_track: Some(t2.clone()),
+            queue: vec![t2.clone()],
+            queue_index: Some(0),
+            ..Default::default()
+        };
+        super::apply_replace_queue(&mut snap, vec![t1.clone(), t2.clone()], true);
+        assert_eq!(snap.queue.len(), 2);
+        assert_eq!(snap.queue_index, Some(1));
+
+        // Case 2: current track is NOT in hydrated list (after TrackChanged) -> keeps it at index 0
+        let mut snap2 = PlaybackSnapshot {
+            current_track: Some(seed.clone()),
+            queue: vec![seed.clone()],
+            queue_index: Some(0),
+            ..Default::default()
+        };
+        super::apply_replace_queue(&mut snap2, vec![t1.clone(), t2.clone()], true);
+        assert_eq!(snap2.queue.len(), 3);
+        assert_eq!(snap2.queue[0].uri, seed.uri);
+        assert_eq!(snap2.queue[1].uri, t1.uri);
+        assert_eq!(snap2.queue_index, Some(0));
+
+        // Case 3: preserve_current_if_missing=false (before TrackChanged) -> does not prepend stale old track
+        let mut snap3 = PlaybackSnapshot {
+            current_track: Some(seed),
+            queue: vec![],
+            queue_index: None,
+            ..Default::default()
+        };
+        super::apply_replace_queue(&mut snap3, vec![t1.clone(), t2.clone()], false);
+        assert_eq!(snap3.queue.len(), 2);
+        assert_eq!(snap3.queue[0].uri, t1.uri);
+        assert_eq!(snap3.queue_index, Some(0));
+    }
+}
+
+fn apply_replace_queue(
+    snap: &mut PlaybackSnapshot,
+    mut tracks: Vec<Track>,
+    preserve_current_if_missing: bool,
+) {
+    if tracks.is_empty() {
+        return;
+    }
+    if let Some(ref cur) = snap.current_track {
+        if let Some(pos) = find_queue_index(&tracks, None, cur) {
+            snap.queue = tracks;
+            snap.queue_index = Some(pos);
+        } else if preserve_current_if_missing {
+            tracks.insert(0, cur.clone());
+            snap.queue = tracks;
+            snap.queue_index = Some(0);
+        } else {
+            snap.queue = tracks;
+            snap.queue_index = Some(0);
+        }
+    } else {
+        snap.queue = tracks;
+        snap.queue_index = Some(0);
     }
 }
 

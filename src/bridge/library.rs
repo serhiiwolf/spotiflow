@@ -366,6 +366,18 @@ pub(super) fn spawn_playlist_tracks_pagination(
                 Ok(tracks) if !tracks.is_empty() => {
                     if playlist_gen.load(Ordering::Relaxed) == my_gen {
                         save_cached_tracks(&cache, &cache_key, &tracks);
+                        if playlist_id.starts_with("37i9d") {
+                            if let Ok(mut guard) = cache.lock() {
+                                if let Some(ref mut c) = *guard {
+                                    let _ = c.save_rec_candidates(
+                                        &format!("spotify:playlist:{playlist_id}"),
+                                        "spotify_radio_playlist",
+                                        &tracks,
+                                        super::mixes::unix_now(),
+                                    );
+                                }
+                            }
+                        }
                     }
                     return;
                 }

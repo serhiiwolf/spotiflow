@@ -7,7 +7,9 @@ use crate::models::{
 };
 use crate::recommendations::{classify_play, RecEngineData};
 use crate::spotify::api::SpotifyWebApi;
-use crate::spotify::player::fetch_radio_tracks_via_librespot;
+use crate::spotify::player::{
+    fetch_autoplay_tracks_via_librespot, fetch_radio_tracks_via_librespot,
+};
 use async_channel::Sender as EventSender;
 use librespot::core::session::Session;
 use std::collections::HashSet;
@@ -181,6 +183,7 @@ pub(super) async fn finalize_played_track(
                         treble,
                         sample_count: sample_count.min(MetadataCache::API_PROFILE_SAMPLE_COUNT - 1),
                         updated_at: now_s,
+                        musical_key: None,
                     });
                     if bpm >= 50.0 {
                         saved_bpm = Some((prev_track.uri.clone(), bpm.round() as u16));
@@ -197,6 +200,7 @@ pub(super) async fn finalize_played_track(
         let _ = event_tx
             .send(CoreEvent::TrackMetadataSynced {
                 track_bpms: vec![(uri, bpm_u16)],
+                track_keys: Vec::new(),
                 artist_genres: Vec::new(),
             })
             .await;
@@ -211,14 +215,14 @@ pub(super) fn load_rec_data_from_cache(c: &MetadataCache) -> RecEngineData {
         .map(|p| (p.track_uri.clone(), p))
         .collect();
     RecEngineData {
-        history: c.load_play_history(800).unwrap_or_default(),
+        history: c.load_play_history(2_000).unwrap_or_default(),
         feedback: c.load_feedback().unwrap_or_default(),
         audio_profiles,
         artist_genres: c.load_artist_genres().unwrap_or_default(),
         liked_tracks: c.load_tracks("liked").unwrap_or_default(),
         top_tracks: c.load_tracks("top").unwrap_or_default(),
         recent_tracks: c.load_tracks("recent").unwrap_or_default(),
-        candidates: c.load_rec_candidates(800).unwrap_or_default(),
+        candidates: c.load_rec_candidates(3_500).unwrap_or_default(),
     }
 }
 
@@ -239,9 +243,11 @@ pub(super) fn feedback_event_from_entries(entries: &[FeedbackEntry]) -> CoreEven
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_autoplay_fetch(
     seed: Track,
     exclude_uris: HashSet<String>,
+    recent_track_uris: Vec<String>,
     session_opt: Option<Session>,
     web_api_opt: Option<SpotifyWebApi>,
     cache: SharedCache,
@@ -250,17 +256,53 @@ pub(super) fn spawn_autoplay_fetch(
 ) {
     tokio::spawn(async move {
         let mut raw_candidates = Vec::new();
+        let mut seen_raw: HashSet<String> = HashSet::new();
+
         if let Some(ref sess) = session_opt {
-            raw_candidates = fetch_radio_tracks_via_librespot(sess, &seed, 20).await;
-            if !raw_candidates.is_empty() {
+            // 1. Primary: Spotify's native `/context-resolve/v1/autoplay` (actively avoids recent_track_uris)
+            let native = fetch_autoplay_tracks_via_librespot(
+                sess,
+                &seed.uri,
+                &recent_track_uris,
+                30,
+            )
+            .await;
+            if !native.is_empty() {
                 if let Ok(mut guard) = cache.lock() {
                     if let Some(ref mut c) = *guard {
                         let _ = c.save_rec_candidates(
                             &seed.uri,
-                            "autoplay_radio",
-                            &raw_candidates,
+                            "autoplay_context",
+                            &native,
                             unix_now(),
                         );
+                    }
+                }
+                for t in native {
+                    if seen_raw.insert(t.uri.clone()) {
+                        raw_candidates.push(t);
+                    }
+                }
+            }
+
+            // 2. Supplement with deeper radio playlist if native autoplay returned few tracks
+            if raw_candidates.len() < 14 {
+                let radio = fetch_radio_tracks_via_librespot(sess, &seed, 35).await;
+                if !radio.is_empty() {
+                    if let Ok(mut guard) = cache.lock() {
+                        if let Some(ref mut c) = *guard {
+                            let _ = c.save_rec_candidates(
+                                &seed.uri,
+                                "autoplay_radio",
+                                &radio,
+                                unix_now(),
+                            );
+                        }
+                    }
+                    for t in radio {
+                        if seen_raw.insert(t.uri.clone()) {
+                            raw_candidates.push(t);
+                        }
                     }
                 }
             }

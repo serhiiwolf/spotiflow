@@ -5,7 +5,9 @@ use crate::models::{
 use std::collections::{HashMap, HashSet};
 
 const HALF_LIFE_SECS: f64 = 14.0 * 86_400.0;
-const RECENT_COOLDOWN_SECS: i64 = 4 * 3600;
+const AUTOPLAY_COOLDOWN_SECS: i64 = 24 * 3600;
+const AUTOPLAY_FALLBACK_COOLDOWN_SECS: i64 = 6 * 3600;
+const RECENT_SESSION_ARTIST_WINDOW_SECS: i64 = 3 * 3600;
 
 #[derive(Debug, Clone, Default)]
 pub struct RecEngineData {
@@ -25,7 +27,10 @@ pub struct TasteProfile {
     pub artist_display_names: HashMap<String, String>,
     pub artist_avg_audio: HashMap<String, (f32, f32, f32, f32, f32)>,
     pub artist_clusters: HashMap<String, GenreCluster>,
+    pub cluster_affinity: HashMap<GenreCluster, f32>,
     pub top_clusters: Vec<GenreCluster>,
+    pub candidate_seed_affinity: HashMap<String, f32>,
+    pub candidate_source: HashMap<String, String>,
     pub track_last_played: HashMap<String, i64>,
     pub track_play_counts: HashMap<String, u32>,
     pub track_skip_counts: HashMap<String, u32>,
@@ -285,7 +290,46 @@ impl RecEngineData {
         }
         let mut ranked_clusters: Vec<(GenreCluster, f32)> = cluster_weights.into_iter().collect();
         ranked_clusters.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let max_cluster_weight = ranked_clusters
+            .first()
+            .map(|(_, w)| *w)
+            .filter(|w| *w > 0.0)
+            .unwrap_or(1.0);
+        for &(c, w) in &ranked_clusters {
+            profile
+                .cluster_affinity
+                .insert(c, (w / max_cluster_weight).clamp(0.0, 1.0));
+        }
         profile.top_clusters = ranked_clusters.into_iter().map(|(c, _)| c).collect();
+
+        // 4. Attach seed-relevance and discovery source metadata to candidates so brand-new
+        //    artists inherit taste relevance from the favorite track/artist/cluster that seeded them.
+        for (track, seed_uri, source_kind) in &self.candidates {
+            profile
+                .candidate_source
+                .entry(track.uri.clone())
+                .or_insert_with(|| source_kind.clone());
+
+            let seed_rel = if let Some(seed_artist) = uri_to_artist.get(seed_uri) {
+                let aff = profile.artist_affinity.get(seed_artist).copied().unwrap_or(0.0);
+                (aff / 6.0).clamp(0.0, 1.2)
+            } else if let Some(&c) = seed_dominant.get(seed_uri) {
+                profile.cluster_affinity.get(&c).copied().unwrap_or(0.4) * 0.9
+            } else if source_kind == "related_artist" || source_kind == "autoplay_context" {
+                0.75
+            } else {
+                0.35
+            };
+            profile
+                .candidate_seed_affinity
+                .entry(track.uri.clone())
+                .and_modify(|prev| {
+                    if seed_rel > *prev {
+                        *prev = seed_rel;
+                    }
+                })
+                .or_insert(seed_rel);
+        }
 
         profile
     }
@@ -633,6 +677,16 @@ impl RecEngineData {
                 })
         };
 
+        let unplayed_discoveries = self
+            .candidates
+            .iter()
+            .filter(|(t, _, _)| {
+                !profile.liked_uris.contains(&t.uri)
+                    && profile.track_play_counts.get(&t.uri).copied().unwrap_or(0) == 0
+                    && !self.is_blocked(t, &profile)
+            })
+            .count();
+
         let mut mixes = vec![
             HomeMix {
                 playlist_id: "rec:daily-1".to_string(),
@@ -641,7 +695,7 @@ impl RecEngineData {
                 subtitle: if daily1_artists.is_empty() {
                     "Personalized blend from your taste graph & radio".to_string()
                 } else {
-                    format!("{daily1_artists} and similar vibes")
+                    format!("{daily1_artists} and fresh discoveries")
                 },
                 seed_badge: daily1_badge,
                 tag_label: "DAILY MIX · 01".to_string(),
@@ -657,7 +711,7 @@ impl RecEngineData {
                 subtitle: if daily2_artists.is_empty() {
                     "Second personal cluster with fresh rotation".to_string()
                 } else {
-                    format!("{daily2_artists} and related radio")
+                    format!("{daily2_artists} and related artists")
                 },
                 seed_badge: daily2_badge,
                 tag_label: "DAILY MIX · 02".to_string(),
@@ -671,8 +725,12 @@ impl RecEngineData {
                 playlist_uri: "rec:discover".to_string(),
                 title: "Discover Weekly".to_string(),
                 subtitle: format!(
-                    "Unplayed picks from {} radio candidates · zero repeats",
-                    self.candidates.len()
+                    "Unplayed picks from {} fresh discoveries · zero repeats",
+                    if unplayed_discoveries > 0 {
+                        unplayed_discoveries
+                    } else {
+                        self.candidates.len()
+                    }
                 ),
                 seed_badge: "◈ Local AI".to_string(),
                 tag_label: "DISCOVER · NEW".to_string(),
@@ -777,6 +835,7 @@ impl RecEngineData {
     }
 
     /// Generates an ordered, diversity-guarded tracklist for any `rec:*` virtual playlist.
+    #[cfg(test)]
     pub fn generate_virtual_playlist(
         &self,
         playlist_id: &str,
@@ -785,9 +844,31 @@ impl RecEngineData {
         current_vibe: Option<(u16, f32)>,
         count: usize,
     ) -> Vec<Track> {
+        self.generate_virtual_playlist_with_salt(
+            playlist_id,
+            now_secs,
+            current_track,
+            current_vibe,
+            count,
+            0,
+        )
+    }
+
+    /// Generates a virtual playlist using an explicit `rotation_salt` (incremented on manual
+    /// Home refresh) so refreshing produces a genuinely fresh rotation with guaranteed discovery
+    /// quotas instead of recycling the same top-affinity familiar tracks.
+    pub fn generate_virtual_playlist_with_salt(
+        &self,
+        playlist_id: &str,
+        now_secs: i64,
+        current_track: Option<&Track>,
+        current_vibe: Option<(u16, f32)>,
+        count: usize,
+        rotation_salt: u64,
+    ) -> Vec<Track> {
         let profile = self.build_taste_profile(now_secs);
         let pool = self.unified_pool();
-        if pool.is_empty() {
+        if pool.is_empty() || count == 0 {
             return Vec::new();
         }
 
@@ -808,10 +889,12 @@ impl RecEngineData {
         let daily1_cluster = profile.top_clusters.first().copied();
         let daily2_cluster = profile.top_clusters.get(1).copied();
 
-        // Deterministic daily seed so mixes feel fresh each day without jittering every click
         let day_bucket = (now_secs / 86_400) as u64;
+        let salt = day_bucket ^ rotation_salt.wrapping_mul(0x517cc1b727220a95);
 
-        let mut scored: Vec<(Track, f32)> = Vec::with_capacity(pool.len());
+        let mut discovery_scored: Vec<(Track, f32)> = Vec::new();
+        let mut familiar_scored: Vec<(Track, f32)> = Vec::new();
+
         for track in pool {
             if self.is_blocked(&track, &profile) {
                 continue;
@@ -820,21 +903,29 @@ impl RecEngineData {
             let cluster = self.resolve_genre_cluster(&track, &profile);
             let artist_aff = profile.artist_affinity.get(&artist_key).copied().unwrap_or(0.0);
             let norm_aff = (artist_aff / 6.0).clamp(-1.0, 2.0);
+            let cluster_fit = profile.cluster_affinity.get(&cluster).copied().unwrap_or(0.0);
+            let seed_rel = profile
+                .candidate_seed_affinity
+                .get(&track.uri)
+                .copied()
+                .unwrap_or(0.0);
+            let source_bonus = match profile.candidate_source.get(&track.uri).map(String::as_str) {
+                Some("related_artist") => 0.60,
+                Some("autoplay_context") => 0.50,
+                Some("spclient_radio") | Some("spotify_radio_playlist") => 0.25,
+                _ => 0.0,
+            };
+
             let is_liked = profile.liked_uris.contains(&track.uri);
             let play_count = profile.track_play_counts.get(&track.uri).copied().unwrap_or(0);
             let skip_count = profile.track_skip_counts.get(&track.uri).copied().unwrap_or(0);
             let last_played = profile.track_last_played.get(&track.uri).copied().unwrap_or(0);
-            let recently_played = last_played > 0 && (now_secs - last_played) < RECENT_COOLDOWN_SECS;
+            let is_discovery = !is_liked && play_count == 0;
+            let is_new_artist = artist_aff <= 0.5;
 
-            let freshness = if recently_played {
-                -1.35
-            } else if play_count == 0 {
-                0.55
-            } else {
-                0.20
-            };
-            let skip_penalty = (skip_count as f32) * 0.95;
-            let jitter = deterministic_jitter(&track.uri, day_bucket) * 0.28;
+            let fatigue = recency_fatigue_penalty(last_played, play_count, now_secs);
+            let skip_penalty = (skip_count as f32) * 1.05;
+            let jitter = deterministic_jitter(&track.uri, salt) * 0.65;
 
             let score = if let Some(mood_slug) = playlist_id.strip_prefix("rec:mood:") {
                 let mood = MoodPreset::from_slug(mood_slug).unwrap_or(MoodPreset::Focus);
@@ -843,8 +934,7 @@ impl RecEngineData {
                 if matches!(mood, MoodPreset::Chill | MoodPreset::Focus) && cluster.is_heavy() {
                     continue;
                 }
-                // Hard BPM gate for profiled tracks so out-of-range songs (e.g. 170 BPM in Chill
-                // or 92 BPM Slowed in High Energy) never leak into a mood playlist.
+                // Hard BPM gate for profiled tracks so out-of-range songs never leak into a mood
                 let known_bpm = self
                     .audio_profiles
                     .get(&track.uri)
@@ -857,106 +947,164 @@ impl RecEngineData {
                             continue;
                         }
                         if (lo..=hi).contains(&bpm) {
-                            verified_bpm_bonus = 1.25;
+                            verified_bpm_bonus = 0.35;
                         }
                     } else if let Some((target_bpm, _, _, _, _)) = live_vibe_tuple {
                         if target_bpm >= 55.0 && (bpm - target_bpm).abs() > 28.0 {
                             continue;
                         }
                         if target_bpm >= 55.0 && (bpm - target_bpm).abs() <= 15.0 {
-                            verified_bpm_bonus = 1.1;
+                            verified_bpm_bonus = 0.35;
                         }
                     }
                 }
                 let fit = Self::mood_fit(feat, mood, live_vibe_tuple);
                 let genre_bonus = genre_mood_bonus(cluster, feat.1, mood, current_cluster);
-                // Emphasize mood & genre fit strongly so high artist affinity never leaks metal into Chill
-                fit * 3.6
-                    + genre_bonus
-                    + verified_bpm_bonus
-                    + norm_aff * 0.42
-                    + freshness * 0.55
-                    - skip_penalty
-                    + jitter
+                if is_discovery {
+                    let artist_nov = if is_new_artist {
+                        0.30
+                    } else {
+                        norm_aff.clamp(-1.0, 0.40)
+                    };
+                    fit * 3.6
+                        + genre_bonus
+                        + verified_bpm_bonus
+                        + cluster_fit * 0.55
+                        + seed_rel * 0.55
+                        + source_bonus * 0.60
+                        + artist_nov
+                        - skip_penalty
+                        + jitter
+                } else {
+                    fit * 3.6
+                        + genre_bonus
+                        + verified_bpm_bonus
+                        + norm_aff * 0.35
+                        - fatigue
+                        - skip_penalty
+                        + jitter
+                }
             } else {
                 match playlist_id {
                     "rec:discover" => {
-                        // Strongly prefer unplayed, non-liked radio candidates
-                        let novelty = if !is_liked && play_count == 0 {
-                            2.4
-                        } else if play_count == 0 {
-                            1.1
+                        if is_discovery {
+                            let artist_novelty = if is_new_artist {
+                                0.85
+                            } else {
+                                0.15 + norm_aff.clamp(-1.0, 0.35)
+                            };
+                            artist_novelty
+                                + cluster_fit * 1.35
+                                + seed_rel * 0.90
+                                + source_bonus
+                                - skip_penalty
+                                + jitter
                         } else {
-                            -1.2
-                        };
-                        novelty + norm_aff * 1.15 + freshness - skip_penalty + jitter
+                            // Only used as fallback if discovery pool is smaller than `count`
+                            norm_aff.clamp(-1.0, 0.6) - fatigue - skip_penalty + jitter - 2.0
+                        }
                     }
                     "rec:fresh" => {
-                        let low_plays = if play_count <= 1 { 1.5 } else { -0.5 };
-                        low_plays + norm_aff * 1.35 + freshness - skip_penalty + jitter
+                        if is_discovery {
+                            let artist_novelty = if is_new_artist {
+                                0.65
+                            } else {
+                                0.35 + norm_aff.clamp(-1.0, 0.50)
+                            };
+                            artist_novelty
+                                + cluster_fit * 1.10
+                                + seed_rel * 0.85
+                                + source_bonus * 1.35
+                                - skip_penalty
+                                + jitter
+                        } else {
+                            let low_play_bonus = if play_count <= 1 { 0.8 } else { -0.6 };
+                            low_play_bonus + norm_aff * 0.65 - fatigue - skip_penalty + jitter
+                        }
                     }
                     "rec:daily-2" => {
-                        // Prefer dominant genre cluster #2 when available, else fallback to odd artist hash
-                        let cluster_bonus = if let (Some(c1), Some(c2)) = (daily1_cluster, daily2_cluster) {
-                            if cluster == c2 {
-                                2.4
-                            } else if cluster == c1 {
-                                -2.2
-                            } else if cluster != GenreCluster::Unknown {
-                                -0.35
-                            } else if fnv1a_hash(&artist_key) % 2 == 1 {
-                                0.35
+                        let cluster_bonus =
+                            daily_cluster_bonus(cluster, &artist_key, daily2_cluster, daily1_cluster, 1);
+                        if is_discovery {
+                            let artist_term = if is_new_artist {
+                                0.45
                             } else {
-                                -0.35
-                            }
-                        } else if fnv1a_hash(&artist_key) % 2 == 1 {
-                            1.25
+                                norm_aff.clamp(-1.0, 0.70)
+                            };
+                            cluster_bonus
+                                + cluster_fit * 0.85
+                                + seed_rel * 0.95
+                                + source_bonus
+                                + artist_term
+                                - skip_penalty
+                                + jitter
                         } else {
-                            -0.45
-                        };
-                        cluster_bonus
-                            + norm_aff * 1.40
-                            + if is_liked { 0.45 } else { 0.15 }
-                            + freshness
-                            - skip_penalty
-                            + jitter
+                            cluster_bonus
+                                + norm_aff * 1.10
+                                + if is_liked { 0.25 } else { 0.0 }
+                                - fatigue
+                                - skip_penalty
+                                + jitter
+                        }
                     }
                     _ => {
                         // rec:daily-1 default: dominant genre cluster #1 when available
-                        let cluster_bonus = if let (Some(c1), Some(c2)) = (daily1_cluster, daily2_cluster) {
-                            if cluster == c1 {
-                                2.4
-                            } else if cluster == c2 {
-                                -2.2
-                            } else if cluster != GenreCluster::Unknown {
-                                -0.35
-                            } else if fnv1a_hash(&artist_key) % 2 == 0 {
-                                0.35
+                        let cluster_bonus =
+                            daily_cluster_bonus(cluster, &artist_key, daily1_cluster, daily2_cluster, 0);
+                        if is_discovery {
+                            let artist_term = if is_new_artist {
+                                0.45
                             } else {
-                                -0.35
-                            }
-                        } else if fnv1a_hash(&artist_key) % 2 == 0 {
-                            1.25
+                                norm_aff.clamp(-1.0, 0.70)
+                            };
+                            cluster_bonus
+                                + cluster_fit * 0.85
+                                + seed_rel * 0.95
+                                + source_bonus
+                                + artist_term
+                                - skip_penalty
+                                + jitter
                         } else {
-                            -0.45
-                        };
-                        cluster_bonus
-                            + norm_aff * 1.45
-                            + if is_liked { 0.50 } else { 0.15 }
-                            + freshness
-                            - skip_penalty
-                            + jitter
+                            cluster_bonus
+                                + norm_aff * 1.10
+                                + if is_liked { 0.25 } else { 0.0 }
+                                - fatigue
+                                - skip_penalty
+                                + jitter
+                        }
                     }
                 }
             };
 
-            scored.push((track, score));
+            if is_discovery {
+                discovery_scored.push((track, score));
+            } else {
+                familiar_scored.push((track, score));
+            }
         }
 
-        apply_diversity_ranking(scored, count, 2)
+        let (target_discovery, max_per_artist) = if playlist_id.starts_with("rec:mood:") {
+            ((count + 1) / 2, 2)
+        } else {
+            match playlist_id {
+                "rec:discover" => (count, 1),
+                "rec:fresh" => ((count * 4).div_ceil(5), 1),
+                _ => ((count * 55 + 50) / 100, 2),
+            }
+        };
+
+        interleave_with_quota(
+            discovery_scored,
+            familiar_scored,
+            count,
+            target_discovery,
+            max_per_artist,
+        )
     }
 
-    /// Ranks candidates for endless Smart Queue (Autoplay).
+    /// Ranks candidates for endless Smart Queue (Autoplay), prioritizing fresh tracks returned
+    /// by the live Spotify Autoplay / radio request over stale cached candidates and enforcing
+    /// a 24-hour repeat cooldown + artist variety across batches.
     pub fn rank_autoplay_candidates(
         &self,
         raw_candidates: &[Track],
@@ -966,49 +1114,282 @@ impl RecEngineData {
         count: usize,
     ) -> Vec<Track> {
         let profile = self.build_taste_profile(now_secs);
-        let mut seen = HashSet::new();
-        let mut scored = Vec::new();
-
-        for track in raw_candidates
+        let live_uris: HashSet<&str> = raw_candidates.iter().map(|t| t.uri.as_str()).collect();
+        let recent_session_artists: HashSet<String> = self
+            .history
             .iter()
-            .chain(self.candidates.iter().map(|(t, _, _)| t))
-        {
-            if !track.uri.starts_with("spotify:track:")
-                || exclude_uris.contains(&track.uri)
-                || !seen.insert(track.uri.clone())
-                || self.is_blocked(track, &profile)
+            .filter(|h| (now_secs - h.started_at).max(0) < RECENT_SESSION_ARTIST_WINDOW_SECS)
+            .map(|h| primary_artist_key(&h.track.artists))
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        let score_with_cooldown = |cooldown_secs: i64| -> Vec<(Track, f32)> {
+            let mut seen = HashSet::new();
+            let mut scored = Vec::new();
+            for track in raw_candidates
+                .iter()
+                .chain(self.candidates.iter().map(|(t, _, _)| t))
             {
-                continue;
+                if !track.uri.starts_with("spotify:track:")
+                    || exclude_uris.contains(&track.uri)
+                    || !seen.insert(track.uri.clone())
+                    || self.is_blocked(track, &profile)
+                {
+                    continue;
+                }
+
+                let last_played = profile.track_last_played.get(&track.uri).copied().unwrap_or(0);
+                if last_played > 0 && (now_secs - last_played) < cooldown_secs {
+                    continue;
+                }
+
+                let artist_key = primary_artist_key(&track.artists);
+                let cluster = self.resolve_genre_cluster(track, &profile);
+                let artist_aff = profile.artist_affinity.get(&artist_key).copied().unwrap_or(0.0);
+                let norm_aff = (artist_aff / 6.0).clamp(-1.0, 0.65);
+                let cluster_fit = profile.cluster_affinity.get(&cluster).copied().unwrap_or(0.0);
+                let seed_rel = profile
+                    .candidate_seed_affinity
+                    .get(&track.uri)
+                    .copied()
+                    .unwrap_or(0.0);
+                let is_liked = profile.liked_uris.contains(&track.uri);
+                let play_count = profile.track_play_counts.get(&track.uri).copied().unwrap_or(0);
+                let skip_count = profile.track_skip_counts.get(&track.uri).copied().unwrap_or(0);
+                let vibe_fit = if current_vibe.is_some() {
+                    let feat = self.resolve_audio_features(track, &profile);
+                    Self::mood_fit(feat, MoodPreset::MatchCurrent, current_vibe)
+                } else {
+                    0.5
+                };
+                let live_bonus = if live_uris.contains(track.uri.as_str()) {
+                    1.25
+                } else {
+                    0.0
+                };
+                let novelty = if !is_liked && play_count == 0 {
+                    1.15
+                } else if play_count == 0 {
+                    0.50
+                } else {
+                    0.0
+                };
+                let artist_repeat_penalty = if recent_session_artists.contains(&artist_key) {
+                    0.75
+                } else {
+                    0.0
+                };
+                let fatigue = recency_fatigue_penalty(last_played, play_count, now_secs) * 0.75;
+                let jitter = deterministic_jitter(&track.uri, (now_secs / 600) as u64) * 0.55;
+
+                let score = live_bonus
+                    + novelty
+                    + norm_aff * 0.65
+                    + cluster_fit * 0.65
+                    + seed_rel * 0.45
+                    + vibe_fit * 1.50
+                    - fatigue
+                    - artist_repeat_penalty
+                    - (skip_count as f32) * 1.20
+                    + jitter;
+                scored.push((track.clone(), score));
             }
+            scored
+        };
 
-            let last_played = profile.track_last_played.get(&track.uri).copied().unwrap_or(0);
-            if last_played > 0 && (now_secs - last_played) < RECENT_COOLDOWN_SECS {
-                continue;
-            }
-
-            let artist_key = primary_artist_key(&track.artists);
-            let artist_aff = profile.artist_affinity.get(&artist_key).copied().unwrap_or(0.0);
-            let norm_aff = (artist_aff / 6.0).clamp(-1.0, 2.0);
-            let skip_count = profile.track_skip_counts.get(&track.uri).copied().unwrap_or(0);
-            let vibe_fit = if current_vibe.is_some() {
-                let feat = self.resolve_audio_features(track, &profile);
-                Self::mood_fit(feat, MoodPreset::MatchCurrent, current_vibe)
-            } else {
-                0.5
-            };
-            let novelty = if profile.track_play_counts.get(&track.uri).copied().unwrap_or(0) == 0 {
-                0.45
-            } else {
-                0.10
-            };
-            let jitter = deterministic_jitter(&track.uri, (now_secs / 600) as u64) * 0.25;
-
-            let score = norm_aff * 1.2 + vibe_fit * 1.6 + novelty - (skip_count as f32) * 1.1 + jitter;
-            scored.push((track.clone(), score));
+        let mut scored = score_with_cooldown(AUTOPLAY_COOLDOWN_SECS);
+        if scored.len() < count {
+            scored = score_with_cooldown(AUTOPLAY_FALLBACK_COOLDOWN_SECS);
         }
 
-        apply_diversity_ranking(scored, count, 2)
+        apply_diversity_ranking(scored, count, 1)
     }
+}
+
+fn daily_cluster_bonus(
+    cluster: GenreCluster,
+    artist_key: &str,
+    preferred: Option<GenreCluster>,
+    other: Option<GenreCluster>,
+    fallback_parity: u64,
+) -> f32 {
+    if let (Some(pref), Some(oth)) = (preferred, other) {
+        if cluster == pref {
+            2.4
+        } else if cluster == oth {
+            -2.2
+        } else if cluster != GenreCluster::Unknown {
+            -0.35
+        } else if fnv1a_hash(artist_key) % 2 == fallback_parity {
+            0.35
+        } else {
+            -0.35
+        }
+    } else if fnv1a_hash(artist_key) % 2 == fallback_parity {
+        1.25
+    } else {
+        -0.45
+    }
+}
+
+fn recency_fatigue_penalty(last_played: i64, play_count: u32, now_secs: i64) -> f32 {
+    let recency = if last_played > 0 {
+        let age = (now_secs - last_played).max(0);
+        if age < 6 * 3600 {
+            2.80
+        } else if age < 24 * 3600 {
+            1.80
+        } else if age < 3 * 86_400 {
+            1.10
+        } else if age < 7 * 86_400 {
+            0.55
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    recency + (play_count as f32).ln_1p() * 0.45
+}
+
+fn sort_scored_desc(scored: &mut [(Track, f32)]) {
+    scored.sort_by(|a, b| {
+        let sa = if a.1.is_finite() { a.1 } else { f32::NEG_INFINITY };
+        let sb = if b.1.is_finite() { b.1 } else { f32::NEG_INFINITY };
+        sb.total_cmp(&sa)
+    });
+}
+
+/// Selects up to `count` tracks combining `discovery` (truly unplayed, non-liked tracks) and
+/// `familiar` tracks so at least `target_discovery` slots go to fresh discoveries (falling back
+/// gracefully if either bucket runs short), interleaving them evenly while enforcing
+/// `max_per_artist` and avoiding back-to-back tracks by the same primary artist.
+fn interleave_with_quota(
+    mut discovery: Vec<(Track, f32)>,
+    mut familiar: Vec<(Track, f32)>,
+    count: usize,
+    target_discovery: usize,
+    max_per_artist: usize,
+) -> Vec<Track> {
+    if count == 0 {
+        return Vec::new();
+    }
+    sort_scored_desc(&mut discovery);
+    sort_scored_desc(&mut familiar);
+
+    let target_d = target_discovery.min(count);
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut picked_d: Vec<Track> = Vec::with_capacity(target_d);
+    let mut leftover_d: Vec<Track> = Vec::new();
+    for (t, _) in discovery {
+        let artist = primary_artist_key(&t.artists);
+        let cur = artist_counts.get(&artist).copied().unwrap_or(0);
+        if picked_d.len() < target_d && cur < max_per_artist {
+            *artist_counts.entry(artist).or_insert(0) += 1;
+            picked_d.push(t);
+        } else {
+            leftover_d.push(t);
+        }
+    }
+
+    let target_f = count.saturating_sub(picked_d.len());
+    let mut picked_f: Vec<Track> = Vec::with_capacity(target_f);
+    let mut leftover_f: Vec<Track> = Vec::new();
+    for (t, _) in familiar {
+        let artist = primary_artist_key(&t.artists);
+        let cur = artist_counts.get(&artist).copied().unwrap_or(0);
+        if picked_f.len() < target_f && cur < max_per_artist {
+            *artist_counts.entry(artist).or_insert(0) += 1;
+            picked_f.push(t);
+        } else {
+            leftover_f.push(t);
+        }
+    }
+
+    // Backfill remaining slots from discovery first, then familiar
+    if picked_d.len() + picked_f.len() < count {
+        for t in leftover_d {
+            if picked_d.len() + picked_f.len() >= count {
+                break;
+            }
+            let artist = primary_artist_key(&t.artists);
+            let cur = artist_counts.get(&artist).copied().unwrap_or(0);
+            if cur < max_per_artist {
+                *artist_counts.entry(artist).or_insert(0) += 1;
+                picked_d.push(t);
+            }
+        }
+    }
+    if picked_d.len() + picked_f.len() < count {
+        for t in leftover_f {
+            if picked_d.len() + picked_f.len() >= count {
+                break;
+            }
+            let artist = primary_artist_key(&t.artists);
+            let cur = artist_counts.get(&artist).copied().unwrap_or(0);
+            if cur < max_per_artist {
+                *artist_counts.entry(artist).or_insert(0) += 1;
+                picked_f.push(t);
+            }
+        }
+    }
+
+    // Evenly interleave discovery & familiar while avoiding back-to-back same primary artist
+    let mut out: Vec<Track> = Vec::with_capacity(picked_d.len() + picked_f.len());
+    let mut d_iter = std::collections::VecDeque::from(picked_d);
+    let mut f_iter = std::collections::VecDeque::from(picked_f);
+    let mut last_artist = String::new();
+    let total_d = d_iter.len();
+    let total_f = f_iter.len();
+    let mut used_d = 0usize;
+    let mut used_f = 0usize;
+
+    let pop_avoiding_artist =
+        |q: &mut std::collections::VecDeque<Track>, avoid: &str| -> Option<Track> {
+            if !avoid.is_empty() {
+                if let Some(pos) = q
+                    .iter()
+                    .position(|t| primary_artist_key(&t.artists) != avoid)
+                {
+                    return q.remove(pos);
+                }
+            }
+            q.pop_front()
+        };
+
+    while !d_iter.is_empty() || !f_iter.is_empty() {
+        let prefer_discovery = if f_iter.is_empty() {
+            true
+        } else if d_iter.is_empty() {
+            false
+        } else {
+            // Bresenham-style proportional interleaving
+            used_d * total_f <= used_f * total_d
+        };
+
+        let next = if prefer_discovery {
+            if let Some(t) = pop_avoiding_artist(&mut d_iter, &last_artist) {
+                used_d += 1;
+                Some(t)
+            } else {
+                used_f += 1;
+                pop_avoiding_artist(&mut f_iter, &last_artist)
+            }
+        } else if let Some(t) = pop_avoiding_artist(&mut f_iter, &last_artist) {
+            used_f += 1;
+            Some(t)
+        } else {
+            used_d += 1;
+            pop_avoiding_artist(&mut d_iter, &last_artist)
+        };
+
+        if let Some(track) = next {
+            last_artist = primary_artist_key(&track.artists);
+            out.push(track);
+        }
+    }
+
+    out
 }
 
 /// Greedy MMR-lite diversity pass:
@@ -1019,11 +1400,7 @@ fn apply_diversity_ranking(
     count: usize,
     max_per_artist: usize,
 ) -> Vec<Track> {
-    scored.sort_by(|a, b| {
-        let sa = if a.1.is_finite() { a.1 } else { f32::NEG_INFINITY };
-        let sb = if b.1.is_finite() { b.1 } else { f32::NEG_INFINITY };
-        sb.total_cmp(&sa)
-    });
+    sort_scored_desc(&mut scored);
 
     let mut out: Vec<Track> = Vec::with_capacity(count);
     let mut artist_counts: HashMap<String, usize> = HashMap::new();
@@ -1332,6 +1709,7 @@ mod tests {
             treble: 0.5,
             sample_count: 10_000,
             updated_at: 100_000,
+            musical_key: None,
         };
         data.audio_profiles
             .insert(slow.uri.clone(), mk_prof(&slow.uri, 76.0, 0.25));
@@ -1353,5 +1731,178 @@ mod tests {
         assert!(hi_uris.contains(energy.uri.as_str()));
         assert!(!hi_uris.contains(mid_slow.uri.as_str()));
         assert!(!hi_uris.contains(slow.uri.as_str()));
+    }
+
+    #[test]
+    fn daily_mix_enforces_discovery_quota_even_with_heavy_liked_affinity() {
+        let mut data = RecEngineData::default();
+        let now = 1_700_000_000;
+        // 15 heavily played liked tracks by top artists
+        for i in 0..15 {
+            let t = mk_track(&format!("liked{i}"), &format!("Fav {i}"), &format!("TopBand {i}"));
+            data.liked_tracks.push(t.clone());
+            data.top_tracks.push(t.clone());
+            data.artist_genres
+                .insert(format!("topband {i}"), vec!["indie rock".into()]);
+            for p in 0..5 {
+                data.history.push(PlayHistoryEntry {
+                    track: t.clone(),
+                    started_at: now - 3600 * (p + 2),
+                    listened_ms: 200_000,
+                    completed: true,
+                    skipped_early: false,
+                    source_context: "liked".into(),
+                });
+            }
+        }
+        // 15 brand-new unplayed candidates from new artists in the same genre cluster
+        for i in 0..15 {
+            let t = mk_track(
+                &format!("new{i}"),
+                &format!("Fresh Song {i}"),
+                &format!("NewBand {i}"),
+            );
+            data.candidates
+                .push((t, "spotify:track:liked0".into(), "related_artist".into()));
+            data.artist_genres
+                .insert(format!("newband {i}"), vec!["indie pop".into()]);
+        }
+
+        let dm1 = data.generate_virtual_playlist("rec:daily-1", now, None, None, 20);
+        assert_eq!(dm1.len(), 20);
+        let new_count = dm1.iter().filter(|t| t.id.starts_with("new")).count();
+        assert!(
+            new_count >= 10,
+            "Daily Mix should include at least 50% fresh discoveries, got {new_count}/20"
+        );
+    }
+
+    #[test]
+    fn discover_weekly_picks_new_artists_in_taste_cluster_without_liked_leaks() {
+        let mut data = RecEngineData::default();
+        let now = 1_700_000_000;
+        let fav = mk_track("fav1", "Favorite Hit", "KnownBand");
+        data.liked_tracks.push(fav.clone());
+        data.top_tracks.push(fav.clone());
+        data.artist_genres
+            .insert("knownband".into(), vec!["synthwave".into()]);
+
+        let known_unplayed = mk_track("ku1", "B-Side", "KnownBand");
+        let new_matching = mk_track("nm1", "Neon Drive", "FreshSynth");
+        let new_offgenre = mk_track("no1", "Country Road", "RandomFolk");
+        data.candidates = vec![
+            (known_unplayed.clone(), fav.uri.clone(), "spclient_radio".into()),
+            (new_matching.clone(), fav.uri.clone(), "related_artist".into()),
+            (new_offgenre.clone(), "other".into(), "spclient_radio".into()),
+        ];
+        data.artist_genres
+            .insert("freshsynth".into(), vec!["synthwave".into()]);
+        data.artist_genres
+            .insert("randomfolk".into(), vec!["folk".into()]);
+
+        let disc = data.generate_virtual_playlist("rec:discover", now, None, None, 3);
+        assert_eq!(disc[0].uri, new_matching.uri);
+        assert!(!disc.iter().any(|t| t.uri == fav.uri));
+    }
+
+    #[test]
+    fn mood_mix_enforces_discovery_quota_even_when_candidates_lack_bpm() {
+        let mut data = RecEngineData::default();
+        let now = 1_700_000_000;
+        for i in 0..12 {
+            let t = mk_track(&format!("l{i}"), &format!("Liked Energy {i}"), &format!("LBand {i}"));
+            data.liked_tracks.push(t.clone());
+            data.artist_genres
+                .insert(format!("lband {i}"), vec!["electronic".into()]);
+            data.audio_profiles.insert(
+                t.uri.clone(),
+                TrackAudioProfile {
+                    track_uri: t.uri.clone(),
+                    bpm: 136.0,
+                    energy: 0.85,
+                    bass: 0.8,
+                    mid: 0.5,
+                    treble: 0.65,
+                    sample_count: 10_000,
+                    updated_at: now,
+                    musical_key: None,
+                },
+            );
+        }
+        for i in 0..12 {
+            let t = mk_track(&format!("c{i}"), &format!("New Energy {i}"), &format!("CBand {i}"));
+            data.candidates
+                .push((t, "spotify:track:l0".into(), "related_artist".into()));
+            data.artist_genres
+                .insert(format!("cband {i}"), vec!["electronic".into()]);
+        }
+
+        let energy = data.generate_virtual_playlist("rec:mood:energy", now, None, None, 12);
+        let new_count = energy.iter().filter(|t| t.id.starts_with('c')).count();
+        assert!(
+            new_count >= 6,
+            "Mood mix should include >=50% unplayed discoveries even without BPM profiles, got {new_count}/12"
+        );
+    }
+
+    #[test]
+    fn rotation_salt_varies_playlist_order_on_refresh() {
+        let mut data = RecEngineData::default();
+        let now = 1_700_000_000;
+        for i in 0..30 {
+            let t = mk_track(&format!("t{i}"), &format!("Song {i}"), &format!("Band {i}"));
+            data.candidates
+                .push((t, "seed".into(), "spclient_radio".into()));
+            data.artist_genres
+                .insert(format!("band {i}"), vec!["indie".into()]);
+        }
+        let run1: Vec<String> = data
+            .generate_virtual_playlist_with_salt("rec:discover", now, None, None, 10, 0)
+            .into_iter()
+            .map(|t| t.uri)
+            .collect();
+        let run2: Vec<String> = data
+            .generate_virtual_playlist_with_salt("rec:discover", now, None, None, 10, 1)
+            .into_iter()
+            .map(|t| t.uri)
+            .collect();
+        assert_ne!(run1, run2);
+    }
+
+    #[test]
+    fn autoplay_prefers_live_candidates_and_respects_24h_cooldown() {
+        let mut data = RecEngineData::default();
+        let now = 1_700_000_000;
+        let stale_fav = mk_track("sf1", "Old Fav", "MegaArtist");
+        let played_8h_ago = mk_track("p8", "Played Earlier", "MegaArtist");
+        let live_fresh = mk_track("lf1", "Fresh Continuation", "NewArtist");
+
+        data.top_tracks.push(stale_fav.clone());
+        data.liked_tracks.push(stale_fav.clone());
+        data.candidates = vec![
+            (stale_fav.clone(), "seed".into(), "autoplay_radio".into()),
+            (played_8h_ago.clone(), "seed".into(), "autoplay_radio".into()),
+        ];
+        data.history.push(PlayHistoryEntry {
+            track: played_8h_ago.clone(),
+            started_at: now - 8 * 3600,
+            listened_ms: 200_000,
+            completed: true,
+            skipped_early: false,
+            source_context: "queue".into(),
+        });
+
+        let ranked = data.rank_autoplay_candidates(
+            std::slice::from_ref(&live_fresh),
+            &HashSet::new(),
+            now,
+            None,
+            2,
+        );
+        assert_eq!(ranked[0].uri, live_fresh.uri);
+        assert!(
+            !ranked.iter().any(|t| t.uri == played_8h_ago.uri),
+            "track played 8h ago must stay inside 24h autoplay cooldown"
+        );
     }
 }

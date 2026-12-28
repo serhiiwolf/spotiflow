@@ -1,6 +1,6 @@
 use crate::models::{
-    FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, LyricsKind, PlayHistoryEntry, Playlist,
-    Track, TrackAudioProfile, TrackLyrics,
+    FeedbackEntry, FeedbackKind, HomeMix, HomeMixSource, LyricsKind, MusicalKey, PlayHistoryEntry,
+    Playlist, Track, TrackAudioProfile, TrackLyrics,
 };
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
@@ -95,7 +95,9 @@ impl MetadataCache {
                 mid REAL NOT NULL,
                 treble REAL NOT NULL,
                 sample_count INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                musical_key INTEGER,
+                musical_mode INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS track_waveforms (
@@ -142,6 +144,33 @@ impl MetadataCache {
             );
             ",
         )?;
+
+        // Backwards-compatible migration for existing SQLite databases without musical key columns
+        let mut has_musical_key = false;
+        let mut has_musical_mode = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(track_audio_profile)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols.flatten() {
+                if col == "musical_key" {
+                    has_musical_key = true;
+                } else if col == "musical_mode" {
+                    has_musical_mode = true;
+                }
+            }
+        }
+        if !has_musical_key {
+            conn.execute(
+                "ALTER TABLE track_audio_profile ADD COLUMN musical_key INTEGER",
+                [],
+            )?;
+        }
+        if !has_musical_mode {
+            conn.execute(
+                "ALTER TABLE track_audio_profile ADD COLUMN musical_mode INTEGER",
+                [],
+            )?;
+        }
 
         Ok(Self { conn })
     }
@@ -570,21 +599,25 @@ impl MetadataCache {
         Ok(())
     }
 
-    /// Saves an authoritative external API BPM/energy profile (ReccoBeats / Deezer).
+    /// Saves an authoritative external API BPM/energy/musical-key profile (ReccoBeats / Deezer).
     /// Overwrites any prior passive PCM estimate and marks `sample_count >= 10_000`.
     pub fn upsert_api_audio_profile(
         &mut self,
         track_uri: &str,
         bpm: f32,
         energy: Option<f32>,
+        musical_key: Option<MusicalKey>,
         updated_at: i64,
     ) -> Result<()> {
         let finite_energy = energy.filter(|v| v.is_finite());
         let energy_val = finite_energy.unwrap_or(0.55).clamp(0.05, 1.0);
         let has_energy = if finite_energy.is_some() { 1 } else { 0 };
+        let key_col: Option<i64> = musical_key.map(|k| k.key as i64);
+        let mode_col: Option<i64> = musical_key.map(|k| k.mode as i64);
         self.conn.execute(
-            "INSERT INTO track_audio_profile (track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at)
-             VALUES (?1, ?2, ?3, 0.5, 0.5, 0.5, ?4, ?5)
+            "INSERT INTO track_audio_profile
+             (track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at, musical_key, musical_mode)
+             VALUES (?1, ?2, ?3, 0.5, 0.5, 0.5, ?4, ?5, ?7, ?8)
              ON CONFLICT(track_uri) DO UPDATE SET
                 bpm = CASE
                     WHEN excluded.bpm >= 40.0 THEN excluded.bpm
@@ -595,7 +628,9 @@ impl MetadataCache {
                     ELSE track_audio_profile.energy
                 END,
                 sample_count = MAX(track_audio_profile.sample_count, ?4),
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                musical_key = COALESCE(excluded.musical_key, track_audio_profile.musical_key),
+                musical_mode = COALESCE(excluded.musical_mode, track_audio_profile.musical_mode)",
             params![
                 track_uri,
                 bpm,
@@ -603,6 +638,8 @@ impl MetadataCache {
                 Self::API_PROFILE_SAMPLE_COUNT,
                 updated_at,
                 has_energy,
+                key_col,
+                mode_col,
             ],
         )?;
         Ok(())
@@ -709,10 +746,16 @@ impl MetadataCache {
 
     pub fn load_audio_profiles(&self) -> Result<Vec<TrackAudioProfile>> {
         let mut stmt = self.conn.prepare(
-            "SELECT track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at
+            "SELECT track_uri, bpm, energy, bass, mid, treble, sample_count, updated_at, musical_key, musical_mode
              FROM track_audio_profile",
         )?;
         let rows = stmt.query_map([], |row| {
+            let key_opt: Option<i64> = row.get(8)?;
+            let mode_opt: Option<i64> = row.get(9)?;
+            let musical_key = match (key_opt, mode_opt) {
+                (Some(k), Some(m)) => MusicalKey::from_reccobeats(k, m),
+                _ => None,
+            };
             Ok(TrackAudioProfile {
                 track_uri: row.get(0)?,
                 bpm: row.get(1)?,
@@ -722,6 +765,7 @@ impl MetadataCache {
                 treble: row.get(5)?,
                 sample_count: row.get(6)?,
                 updated_at: row.get(7)?,
+                musical_key,
             })
         })?;
         let mut out = Vec::new();
@@ -731,12 +775,53 @@ impl MetadataCache {
         Ok(out)
     }
 
+    const MAX_REC_CANDIDATES: i64 = 4_000;
+
+    fn prune_rec_candidates_tx(tx: &rusqlite::Transaction<'_>, max_rows: i64) -> Result<()> {
+        // Keep candidate pool bounded while prioritizing unplayed, non-liked discoveries
+        // so repeated plays of known tracks never evict fresh discoveries.
+        tx.execute(
+            "DELETE FROM rec_candidates WHERE track_uri NOT IN (
+                SELECT rc.track_uri FROM rec_candidates rc
+                LEFT JOIN (SELECT DISTINCT track_uri FROM play_history) ph
+                    ON ph.track_uri = rc.track_uri
+                LEFT JOIN (
+                    SELECT DISTINCT uri FROM collection_tracks WHERE collection_key = 'liked'
+                ) lk ON lk.uri = rc.track_uri
+                ORDER BY
+                    (ph.track_uri IS NULL AND lk.uri IS NULL) DESC,
+                    (ph.track_uri IS NULL) DESC,
+                    rc.fetched_at DESC
+                LIMIT ?1
+            )",
+            params![max_rows],
+        )?;
+        Ok(())
+    }
+
     pub fn save_rec_candidates(
         &mut self,
         seed_uri: &str,
         source_kind: &str,
         tracks: &[Track],
         fetched_at: i64,
+    ) -> Result<()> {
+        self.save_rec_candidates_with_limit(
+            seed_uri,
+            source_kind,
+            tracks,
+            fetched_at,
+            Self::MAX_REC_CANDIDATES,
+        )
+    }
+
+    fn save_rec_candidates_with_limit(
+        &mut self,
+        seed_uri: &str,
+        source_kind: &str,
+        tracks: &[Track],
+        fetched_at: i64,
+        max_rows: i64,
     ) -> Result<()> {
         if tracks.is_empty() {
             return Ok(());
@@ -766,15 +851,32 @@ impl MetadataCache {
                 ])?;
             }
         }
-        // Keep candidate pool bounded to the 1,200 freshest tracks
-        tx.execute(
-            "DELETE FROM rec_candidates WHERE track_uri NOT IN (
-                SELECT track_uri FROM rec_candidates ORDER BY fetched_at DESC LIMIT 1200
-            )",
-            [],
-        )?;
+        Self::prune_rec_candidates_tx(&tx, max_rows)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Backfills tracks from cached Spotify algorithmic/radio playlists (`playlist:37i9d...`)
+    /// into `rec_candidates` without overwriting existing entries.
+    pub fn backfill_radio_playlists_into_rec_candidates(&mut self, fetched_at: i64) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO rec_candidates
+             (track_uri, track_id, name, artists, album, duration_ms, cover_url, seed_uri, source_kind, fetched_at)
+             SELECT uri, id, name, artists, album, duration_ms, cover_url,
+                    'spotify:playlist:' || substr(collection_key, 10),
+                    'spotify_radio_playlist',
+                    ?1
+             FROM collection_tracks
+             WHERE collection_key LIKE 'playlist:37i9d%'
+               AND uri LIKE 'spotify:track:%'",
+            params![fetched_at],
+        )?;
+        if inserted > 0 {
+            Self::prune_rec_candidates_tx(&tx, Self::MAX_REC_CANDIDATES)?;
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     pub fn load_rec_candidates(&self, limit: usize) -> Result<Vec<(Track, String, String)>> {
@@ -1003,6 +1105,7 @@ mod tests {
             treble: 0.42,
             sample_count: 20,
             updated_at: 1_700_000_300,
+            musical_key: None,
         };
         cache.upsert_audio_profile(&prof).unwrap();
         let loaded_profs = cache.load_audio_profiles().unwrap();
@@ -1014,13 +1117,21 @@ mod tests {
             .unwrap();
         assert_eq!(cache.load_rec_candidates(10).unwrap().len(), 1);
 
-        // API BPM profile must upgrade passive PCM BPM and resist subsequent passive overwrites
+        // API BPM + musical key profile must upgrade passive PCM BPM and resist passive overwrites
+        let expected_key = crate::models::MusicalKey::from_reccobeats(9, 0); // 8A / Am
         cache
-            .upsert_api_audio_profile("spotify:track:t1", 128.5, Some(0.81), 1_700_000_500)
+            .upsert_api_audio_profile(
+                "spotify:track:t1",
+                128.5,
+                Some(0.81),
+                expected_key,
+                1_700_000_500,
+            )
             .unwrap();
         let after_api = cache.load_audio_profiles().unwrap();
         assert!((after_api[0].bpm - 128.5).abs() < 0.01);
         assert!(after_api[0].sample_count >= MetadataCache::API_PROFILE_SAMPLE_COUNT);
+        assert_eq!(after_api[0].musical_key, expected_key);
 
         cache
             .upsert_audio_profile(&crate::models::TrackAudioProfile {
@@ -1032,10 +1143,12 @@ mod tests {
                 treble: 0.40,
                 sample_count: 15,
                 updated_at: 1_700_000_600,
+                musical_key: None,
             })
             .unwrap();
         let after_passive = cache.load_audio_profiles().unwrap();
         assert!((after_passive[0].bpm - 128.5).abs() < 0.01);
+        assert_eq!(after_passive[0].musical_key, expected_key);
 
         // Virtual playlist snapshot persists for the same day_bucket and invalidates on day change / clear
         cache
@@ -1142,6 +1255,7 @@ mod tests {
                     treble: 0.4,
                     sample_count: 2_500,
                     updated_at: 100,
+                    musical_key: None,
                 })
                 .unwrap();
         }
@@ -1169,6 +1283,7 @@ mod tests {
                 treble: 0.5,
                 sample_count: MetadataCache::API_PROFILE_SAMPLE_COUNT,
                 updated_at: 200,
+                musical_key: None,
             })
             .unwrap();
         let locked = cache
@@ -1178,6 +1293,95 @@ mod tests {
             .find(|p| p.track_uri == uri)
             .unwrap();
         assert_eq!(locked.sample_count, MetadataCache::API_PROFILE_SAMPLE_COUNT);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rec_candidates_eviction_preserves_unplayed_discoveries_and_backfills_radio() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotiflow_rec_evict_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = MetadataCache::open(&dir.join("test.db")).unwrap();
+
+        let mk = |id: &str| Track {
+            id: id.into(),
+            uri: format!("spotify:track:{id}"),
+            name: format!("Song {id}"),
+            artists: format!("Artist {id}"),
+            album: "Album".into(),
+            duration_ms: 200_000,
+            cover_url: None,
+        };
+
+        let old_unplayed = mk("unplayed_old");
+        let recent_played = mk("played_recent");
+        let newer_unplayed = mk("unplayed_new");
+
+        cache
+            .record_play(&crate::models::PlayHistoryEntry {
+                track: recent_played.clone(),
+                started_at: 2_000,
+                listened_ms: 180_000,
+                completed: true,
+                skipped_early: false,
+                source_context: "queue".into(),
+            })
+            .unwrap();
+
+        // Save older unplayed candidate, then newer played + unplayed candidates with limit=2.
+        // Played candidate must be evicted before the older unplayed discovery!
+        cache
+            .save_rec_candidates_with_limit("seed", "related_artist", &[old_unplayed.clone()], 100, 2)
+            .unwrap();
+        cache
+            .save_rec_candidates_with_limit(
+                "seed",
+                "autoplay_radio",
+                &[recent_played.clone(), newer_unplayed.clone()],
+                500,
+                2,
+            )
+            .unwrap();
+
+        let kept: Vec<String> = cache
+            .load_rec_candidates(10)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _, _)| t.uri)
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&old_unplayed.uri));
+        assert!(kept.contains(&newer_unplayed.uri));
+        assert!(!kept.contains(&recent_played.uri));
+
+        // Backfill Spotify algorithmic playlist (`37i9d...`) but NOT user playlists
+        let radio_track = mk("radio_gem");
+        let user_track = mk("user_track");
+        cache
+            .save_tracks("playlist:37i9dQZF1E8TEST123", &[radio_track.clone()])
+            .unwrap();
+        cache
+            .save_tracks("playlist:user_pl_123", &[user_track.clone()])
+            .unwrap();
+
+        let inserted = cache.backfill_radio_playlists_into_rec_candidates(900).unwrap();
+        assert_eq!(inserted, 1);
+        let all_uris: Vec<String> = cache
+            .load_rec_candidates(10)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _, _)| t.uri)
+            .collect();
+        assert!(all_uris.contains(&radio_track.uri));
+        assert!(!all_uris.contains(&user_track.uri));
+
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }

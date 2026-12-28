@@ -581,6 +581,58 @@ impl MoodPreset {
     }
 }
 
+/// Pitch-class musical key (0=C .. 11=B) + mode (0=minor, 1=major) from ReccoBeats audio-features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MusicalKey {
+    pub key: u8,
+    pub mode: u8,
+}
+
+impl MusicalKey {
+    pub fn from_reccobeats(key: i64, mode: i64) -> Option<Self> {
+        if (0..=11).contains(&key) && (0..=1).contains(&mode) {
+            Some(Self {
+                key: key as u8,
+                mode: mode as u8,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Standard Camelot Wheel notation (`1A`–`12B`).
+    pub fn camelot(self) -> &'static str {
+        const MINOR: [&str; 12] = [
+            "5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A",
+        ];
+        const MAJOR: [&str; 12] = [
+            "8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B",
+        ];
+        let idx = (self.key as usize).min(11);
+        if self.mode == 1 {
+            MAJOR[idx]
+        } else {
+            MINOR[idx]
+        }
+    }
+
+    /// Compact classical key notation (`Am`, `C`, `F#m`, `Eb`) — max 3 chars to fit fixed 40px pill.
+    pub fn classic(self) -> &'static str {
+        const MINOR: [&str; 12] = [
+            "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "Abm", "Am", "Bbm", "Bm",
+        ];
+        const MAJOR: [&str; 12] = [
+            "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+        ];
+        let idx = (self.key as usize).min(11);
+        if self.mode == 1 {
+            MAJOR[idx]
+        } else {
+            MINOR[idx]
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackAudioProfile {
     pub track_uri: String,
@@ -591,6 +643,8 @@ pub struct TrackAudioProfile {
     pub treble: f32,
     pub sample_count: u32,
     pub updated_at: i64,
+    #[serde(default)]
+    pub musical_key: Option<MusicalKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +1002,7 @@ pub enum CoreEvent {
     CurrentAudioProfileUpdated { bpm: u16, energy: f32 },
     TrackMetadataSynced {
         track_bpms: Vec<(String, u16)>,
+        track_keys: Vec<(String, MusicalKey)>,
         artist_genres: Vec<(String, GenreCluster)>,
     },
     TrackLikeUpdated { uri: String, liked: bool },
@@ -1058,5 +1113,35 @@ mod tests {
             assert!(!classified.display_name().is_empty());
         }
         assert_eq!(GenreCluster::classify(&[]), GenreCluster::Unknown);
+    }
+
+    #[test]
+    fn musical_key_maps_all_24_camelot_and_classic_labels_within_3_chars() {
+        assert_eq!(MusicalKey::from_reccobeats(-1, 0), None);
+        assert_eq!(MusicalKey::from_reccobeats(12, 1), None);
+        assert_eq!(MusicalKey::from_reccobeats(0, 2), None);
+
+        let a_minor = MusicalKey::from_reccobeats(9, 0).unwrap();
+        assert_eq!(a_minor.camelot(), "8A");
+        assert_eq!(a_minor.classic(), "Am");
+
+        let c_major = MusicalKey::from_reccobeats(0, 1).unwrap();
+        assert_eq!(c_major.camelot(), "8B");
+        assert_eq!(c_major.classic(), "C");
+
+        let f_sharp_minor = MusicalKey::from_reccobeats(6, 0).unwrap();
+        assert_eq!(f_sharp_minor.camelot(), "11A");
+        assert_eq!(f_sharp_minor.classic(), "F#m");
+
+        let mut seen_camelot = std::collections::HashSet::new();
+        for mode in 0..=1 {
+            for key in 0..=11 {
+                let mk = MusicalKey::from_reccobeats(key, mode).unwrap();
+                assert!(seen_camelot.insert(mk.camelot()));
+                assert!(mk.camelot().len() <= 3);
+                assert!(mk.classic().len() <= 3);
+            }
+        }
+        assert_eq!(seen_camelot.len(), 24);
     }
 }

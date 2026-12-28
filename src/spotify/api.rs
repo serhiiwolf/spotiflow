@@ -450,8 +450,18 @@ impl SpotifyWebApi {
     }
 
     pub async fn top_tracks(&self, limit: usize) -> Result<Vec<Track>> {
+        self.top_tracks_with_range(limit, "medium_term").await
+    }
+
+    pub async fn top_tracks_with_range(
+        &self,
+        limit: usize,
+        time_range: &str,
+    ) -> Result<Vec<Track>> {
         let page_size = limit.clamp(1, 50);
-        let path = format!("/me/top/tracks?limit={page_size}");
+        let encoded_range =
+            url::form_urlencoded::byte_serialize(time_range.as_bytes()).collect::<String>();
+        let path = format!("/me/top/tracks?limit={page_size}&time_range={encoded_range}");
         let (status, body) = self.get_raw(&path).await?;
         if status == StatusCode::FORBIDDEN {
             return Err(anyhow!(

@@ -1,3 +1,4 @@
+use super::camelot_key_badge;
 use crate::models::{GenreCluster, NavSection, UiCommand};
 use crate::recommendations::primary_artist_key;
 use crate::ui::app::SpotiflowApp;
@@ -38,8 +39,23 @@ impl SpotiflowApp {
                     .child(div().w(px(28.0)).flex_shrink_0().child("#"))
                     .child(div().w(px(36.0)).flex_shrink_0())
                     .child(div().flex_1().min_w(px(0.0)).child("TITLE"))
-                    .child(div().w(px(156.0)).flex_shrink_0().child("ALBUM"))
-                    .child(div().w(px(148.0)).flex_shrink_0().child("TAG · BPM"))
+                    .child(div().w(px(144.0)).flex_shrink_0().child("ALBUM"))
+                    .child(
+                        div()
+                            .w(px(200.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w(px(0.0)).child("TAG · BPM"))
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .flex_shrink_0()
+                                    .text_center()
+                                    .child("KEY"),
+                            ),
+                    )
                     .when(!is_queue_header, |d| d.child(div().w(px(28.0)).flex_shrink_0()))
                     .child(div().w(px(20.0)).flex_shrink_0())
                     .child(div().w(px(20.0)).flex_shrink_0())
@@ -103,6 +119,9 @@ impl SpotiflowApp {
                                 }
 
                                 let current_track = this.playback.current_track.clone();
+                                let playing_key = current_track
+                                    .as_ref()
+                                    .and_then(|ct| this.track_keys.get(&ct.uri).copied());
                                 let tracks = this.visible_tracks();
 
                                 range
@@ -168,6 +187,11 @@ impl SpotiflowApp {
                                             },
                                         );
 
+                                        let track_key = this.track_keys.get(&t.uri).copied();
+                                        let key_slot_id =
+                                            SharedString::from(format!("tbl-key-{ix}-{}", t.id));
+                                        let is_key_hovered =
+                                            this.hovered_key_slot.as_ref() == Some(&key_slot_id);
                                         let track_for_ctx = t.clone();
                                         let track_for_more = t.clone();
                                         let is_queue_view =
@@ -346,10 +370,10 @@ impl SpotiflowApp {
                                                         .child(artists)
                                                 }),
                                         )
-                                        // 4. Album (156px)
+                                        // 4. Album (144px)
                                         .child(
                                             div()
-                                                .w(px(156.0))
+                                                .w(px(144.0))
                                                 .flex_shrink_0()
                                                 .text_size(px(12.0))
                                                 .line_height(px(16.0))
@@ -358,50 +382,66 @@ impl SpotiflowApp {
                                                 .overflow_hidden()
                                                 .child(album),
                                         )
-                                        // 4b. Genre Tag Pill + Measured PCM BPM (148px)
+                                        // 4b. Genre Tag Pill + BPM + Fixed 40px Camelot Key (200px)
                                         .child(
                                             div()
-                                                .w(px(148.0))
+                                                .w(px(200.0))
                                                 .flex_shrink_0()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .overflow_hidden()
-                                                .when(!genre_label.is_empty(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(3.0))
-                                                            .bg(theme.surface_panel)
-                                                            .border_1()
-                                                            .border_color(genre_color)
-                                                            .font_family(MONO_FONT)
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_size(px(9.0))
-                                                            .line_height(px(12.0))
-                                                            .text_color(genre_color)
-                                                            .whitespace_nowrap()
-                                                            .child(genre_label),
-                                                    )
-                                                })
-                                                .when_some(track_bpm, |d, bpm| {
-                                                    d.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .font_family(MONO_FONT)
-                                                            .text_size(px(11.0))
-                                                            .line_height(px(14.0))
-                                                            .text_color(if is_playing {
-                                                                theme.accent_primary
-                                                            } else {
-                                                                theme.text_secondary
-                                                            })
-                                                            .whitespace_nowrap()
-                                                            .child(format!("{bpm} BPM")),
-                                                    )
-                                                }),
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .overflow_hidden()
+                                                        .when(!genre_label.is_empty(), |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(3.0))
+                                                                    .bg(theme.surface_panel)
+                                                                    .border_1()
+                                                                    .border_color(genre_color)
+                                                                    .font_family(MONO_FONT)
+                                                                    .font_weight(FontWeight::BOLD)
+                                                                    .text_size(px(9.0))
+                                                                    .line_height(px(12.0))
+                                                                    .text_color(genre_color)
+                                                                    .whitespace_nowrap()
+                                                                    .child(genre_label),
+                                                            )
+                                                        })
+                                                        .when_some(track_bpm, |d, bpm| {
+                                                            d.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .font_family(MONO_FONT)
+                                                                    .text_size(px(11.0))
+                                                                    .line_height(px(14.0))
+                                                                    .text_color(if is_playing {
+                                                                        theme.accent_primary
+                                                                    } else {
+                                                                        theme.text_secondary
+                                                                    })
+                                                                    .whitespace_nowrap()
+                                                                    .child(format!("{bpm} BPM")),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(camelot_key_badge(
+                                                    key_slot_id,
+                                                    track_key,
+                                                    playing_key,
+                                                    is_key_hovered,
+                                                    theme,
+                                                    cx,
+                                                )),
                                         )
                                         // 5. Add to Queue (+Q) + Liked Heart (15×15) + Dislike/Remove (✕)
                                         .when(this.active_section != NavSection::Queue, |r| {
