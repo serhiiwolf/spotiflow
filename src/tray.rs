@@ -1,3 +1,8 @@
+//! System tray integration and single-instance guard.
+//!
+//! Currently implemented for Windows only (`Win32` Shell tray icon and named mutex).
+//! On non-Windows platforms this module provides safe no-op stubs.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     Quit,

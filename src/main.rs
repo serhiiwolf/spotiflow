@@ -105,7 +105,13 @@ fn main() {
         Some(guard) => guard,
         None => return,
     };
-    let config = AppConfig::load().expect("Failed to initialize Spotiflow configuration");
+    let config = match AppConfig::load() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Failed to initialize Spotiflow configuration: {err:#}");
+            return;
+        }
+    };
     init_logging(&config.log_path());
     let device_name = config.device_name.clone();
     let ui_prefs_path = config.ui_prefs_path();
@@ -158,10 +164,15 @@ fn main() {
             let ui_bridge = bridge.clone();
             let ui_device_name = device_name.clone();
             let prefs = ui_prefs_path.clone();
-            cx.open_window(options, move |window, cx| {
+            let open_bridge = bridge.clone();
+            if let Err(err) = cx.open_window(options, move |window, cx| {
                 cx.new(|cx| SpotiflowApp::new(ui_bridge, ui_device_name, prefs, window, cx))
-            })
-            .expect("Failed to open Spotiflow window");
+            }) {
+                tracing::error!("Failed to open Spotiflow window: {err:#}");
+                open_bridge.send(UiCommand::Shutdown);
+                cx.quit();
+                return;
+            }
 
             cx.activate(true);
         });

@@ -226,7 +226,7 @@ fn lrclib_client() -> Result<&'static Client> {
         .build()
         .context("Failed to build HTTP client for LRCLIB")?;
     let _ = CLIENT.set(built);
-    Ok(CLIENT.get().expect("LRCLIB client initialized"))
+    CLIENT.get().context("LRCLIB client was not initialized")
 }
 
 /// Fetches synced or plain lyrics for `track` from `lrclib.net` (no Spotify Dev Mode limits).
