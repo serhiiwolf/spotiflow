@@ -50,6 +50,7 @@ A lightweight, keyboard-first native Spotify desktop client (Windows & Linux) bu
 - **OS Keyring Credential Storage:** Spotify Web API OAuth tokens and `librespot` credentials are stored securely in the OS keyring (`Windows Credential Manager`, Linux `Secret Service`, macOS `Keychain`) via `keyring 3.6`, with one-time migration from legacy plaintext files, automatic disk fallback when unavailable, and full cleanup on `:logout`.
 - **Playlist Editing & Track Context Menu:** Create playlists (`Sidebar +` / `:pl new <name>`), add tracks via the `Add to playlist` picker (`P` / `:pl-add`), remove tracks (`Del`) or delete owned playlists (`Delete` button in header / `:pl delete`), and right-click (or click `⋯`) any track for quick actions (`Play next`, `Add to queue`, `Add to playlist`, `Start radio`, `Go to artist`).
 - **Windows System Tray & Single-Instance Guard:** Native tray icon with playback menu (`Show`, `Play/Pause`, `Next`, `Prev`, `Quit`), `Minimize to tray` toggle in Settings, and automatic window focus on relaunch.
+- **Playback Session Persistence:** Automatically saves the active track, playback position, context, and upcoming queue (up to 200 tracks centered around the active item) to SQLite (`playback_session`), restoring your last session paused on startup and clearing it on `:logout`.
 - **Queue Management & Smooth Scrubbing:** Add (`Q` / `:queue-add`), remove (`Del`), clear (`:queue-clear`), and reorder upcoming tracks (`Shift+J`/`Shift+K`, `Shift+↑/↓`, or drag the `⋮⋮` handle); continuous drag-to-scrub with hover timestamp preview and mouse-wheel volume control.
 - **Unified Search (Search v2):** Single search input in the TopBar (`/` or `Ctrl+K`) with filter chips (`All`, `-s`, `-a`, `-p`, `-b`), `Load more` pagination, and full cursor editing (`←/→`, `Home/End`, `Ctrl+Backspace`, `Ctrl+U/K`).
 - **Home v2 & Local Recommendation Engine:**
@@ -79,7 +80,7 @@ A lightweight, keyboard-first native Spotify desktop client (Windows & Linux) bu
 │  • librespot 0.8 (WASAPI + Spotify Connect / Spirc + PCM Tap)      │
 │  • Spotify Web API client (reqwest + OAuth 2.0 PKCE + OS keyring)  │
 │  • Local Recommendation Engine (Taste Profile, Moods, Smart Queue) │
-│  • SQLite cache (library, lyrics, waveforms) + LRU cover art cache │
+│  • SQLite cache (library, session, lyrics, waveforms) + LRU covers │
 └────────────────────────────────────────────────────────────────────┘
 ```
 

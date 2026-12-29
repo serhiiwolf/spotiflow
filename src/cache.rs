@@ -142,6 +142,16 @@ impl MetadataCache {
                 kind_json TEXT NOT NULL,
                 fetched_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS playback_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                track_uri TEXT,
+                context_uri TEXT,
+                position_ms INTEGER NOT NULL,
+                queue_json TEXT NOT NULL,
+                queue_index INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -1014,6 +1024,87 @@ impl MetadataCache {
         }
         Ok(None)
     }
+
+    pub fn save_playback_session(&mut self, session: &SavedPlaybackSession) -> Result<()> {
+        const MAX_SAVED_QUEUE: usize = 200;
+        let (sliced_queue, sliced_index) = if session.queue.len() > MAX_SAVED_QUEUE {
+            let idx = session
+                .queue_index
+                .min(session.queue.len().saturating_sub(1));
+            let start = idx
+                .saturating_sub(MAX_SAVED_QUEUE / 4)
+                .min(session.queue.len() - MAX_SAVED_QUEUE);
+            (&session.queue[start..start + MAX_SAVED_QUEUE], idx - start)
+        } else {
+            (session.queue.as_slice(), session.queue_index)
+        };
+        let queue_json = serde_json::to_string(sliced_queue)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO playback_session
+             (id, track_uri, context_uri, position_ms, queue_json, queue_index, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session.track_uri,
+                session.context_uri,
+                session.position_ms as i64,
+                queue_json,
+                sliced_index as i64,
+                session.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_playback_session(&self) -> Result<Option<SavedPlaybackSession>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_uri, context_uri, position_ms, queue_json, queue_index, updated_at
+             FROM playback_session
+             WHERE id = 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let track_uri: Option<String> = row.get(0)?;
+            let context_uri: Option<String> = row.get(1)?;
+            let position_ms: i64 = row.get(2)?;
+            let queue_json: String = row.get(3)?;
+            let queue_index: i64 = row.get(4)?;
+            let updated_at: i64 = row.get(5)?;
+            let queue: Vec<Track> = serde_json::from_str(&queue_json).unwrap_or_default();
+            let clamped_index = if queue.is_empty() {
+                0
+            } else {
+                (queue_index.max(0) as usize).min(queue.len() - 1)
+            };
+            if track_uri.is_none() && queue.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(SavedPlaybackSession {
+                track_uri,
+                context_uri,
+                position_ms: position_ms.max(0) as u32,
+                queue,
+                queue_index: clamped_index,
+                updated_at,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn clear_playback_session(&mut self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM playback_session WHERE id = 1", [])?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPlaybackSession {
+    pub track_uri: Option<String>,
+    pub context_uri: Option<String>,
+    pub position_ms: u32,
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub updated_at: i64,
 }
 
 #[cfg(test)]
@@ -1381,6 +1472,52 @@ mod tests {
             .collect();
         assert!(all_uris.contains(&radio_track.uri));
         assert!(!all_uris.contains(&user_track.uri));
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_and_caps_playback_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotiflow-session-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("cache.db");
+
+        let mut cache = MetadataCache::open(&db).unwrap();
+        assert!(cache.load_playback_session().unwrap().is_none());
+
+        let mk = |i: usize| Track {
+            id: format!("id_{i}"),
+            uri: format!("spotify:track:id_{i}"),
+            name: format!("Track {i}"),
+            artists: "Artist".into(),
+            album: "Album".into(),
+            duration_ms: 180_000,
+            cover_url: None,
+        };
+        let queue: Vec<Track> = (0..260).map(mk).collect();
+        let active = queue[180].clone();
+        let session = super::SavedPlaybackSession {
+            track_uri: Some(active.uri.clone()),
+            context_uri: Some("spotify:playlist:abc".into()),
+            position_ms: 64_250,
+            queue,
+            queue_index: 180,
+            updated_at: 1_700_000_000,
+        };
+        cache.save_playback_session(&session).unwrap();
+        let loaded = cache.load_playback_session().unwrap().unwrap();
+        assert_eq!(loaded.track_uri, Some(active.uri.clone()));
+        assert_eq!(loaded.context_uri, Some("spotify:playlist:abc".into()));
+        assert_eq!(loaded.position_ms, 64_250);
+        assert_eq!(loaded.queue.len(), 200);
+        assert_eq!(loaded.queue[loaded.queue_index].uri, active.uri);
+
+        cache.clear_playback_session().unwrap();
+        assert!(cache.load_playback_session().unwrap().is_none());
 
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
