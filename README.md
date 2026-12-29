@@ -95,7 +95,7 @@ A lightweight, keyboard-first native Spotify desktop client (Windows & Linux) bu
 
 ## Install / Download
 
-Prebuilt archives for **Windows (`x86_64`)** and **Linux (`x86_64`)** are published on [GitHub Releases](https://github.com/serhiiwolf/spotiflow/releases) alongside `SHA256SUMS` checksums, `LICENSE`, and `THIRD_PARTY_NOTICES.txt`.
+Prebuilt archives for **Windows (`x86_64`)** and **Linux (`x86_64`)** are published on [GitHub Releases](https://github.com/serhiiwolf/spotiflow/releases) alongside `SHA256SUMS` checksums, `LICENSE`, and `THIRD_PARTY_NOTICES.txt`. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for signing and privacy details.
 
 ## Requirements (Build from Source)
 
